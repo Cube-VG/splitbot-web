@@ -1,0 +1,18 @@
+{
+  "name": "splitbot",
+  "version": "4.2.0",
+  "private": true,
+  "description": "Free, open-source Telegram bot that splits group expenses. Runs in your own Google Sheet: no server, no app.",
+  "scripts": {
+    "test": "node --test test/money-simplify.test.js test/parser-ledger.test.js test/import-hmac.test.js test/bot-e2e.test.js test/miniapp-api.test.js test/gas-bundle.test.js test/core-properties.test.js",
+    "build:gas": "node scripts/build-gas.js",
+    "check:gas": "node scripts/check-syntax.js",
+    "serve": "node scripts/local-server.js",
+    "release": "scripts/publish.sh"
+  },
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cube-VG/splitbot-web.git"
+  }
+}

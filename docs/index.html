@@ -13,8 +13,9 @@
       <a class="brand" href="index.html">SplitBot</a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#how-it-works">How it works</a>
-        <a href="#pricing">Free vs Pro</a>
-        <a href="setup.html">5-Min Setup</a>
+        <a href="#included">What's included</a>
+        <a href="setup.html">Make your own</a>
+        <a href="https://github.com/Cube-VG/splitbot-web" rel="noopener">GitHub</a>
         <a class="btn primary sm" href="app.html?demo=1">Open Demo App</a>
       </nav>
     </div>
@@ -22,14 +23,14 @@
 
   <main id="main" class="shell" tabindex="-1">
     <section class="card" style="padding: 1.75rem 1.35rem;">
-      <span class="pill good">No app install · ₹0 server cost · Your Google Sheet</span>
+      <span class="pill good">Free &amp; open source · No app install · Your own Google Sheet</span>
       <h1 style="margin-top: 0.65rem;">Split group expenses right inside Telegram.</h1>
       <p class="muted" style="font-size: 1.05rem; max-inline-size: 62ch;">
         Chat as usual. Tell the bot what you spent by text, Hinglish voice note, or bill photo.
         It simplifies debts, explains the maths with a <strong>Why?</strong> button, and nudges friends with one-tap UPI links.
       </p>
       <div class="row-actions" style="margin-top: 1.1rem;">
-        <a class="btn primary" href="setup.html">Set Up in 5 Minutes</a>
+        <a class="btn primary" href="setup.html">Make your own SplitBot</a>
         <a class="btn" href="app.html?demo=1">Try Goa Trip Mini App</a>
         <a class="btn" href="pay.html?to=Rahul&pa=rahul@okicici&am=1050&tn=Goa+trip">See UPI Pay Page</a>
       </div>
@@ -101,31 +102,38 @@
       </table>
     </section>
 
-    <section class="grid-cards" id="pricing">
-      <article class="card">
-        <span class="pill good">Free · ₹0 forever</span>
-        <h2 style="margin-top: 0.5rem;">Core Telegram Bot + Mini App</h2>
-        <ul>
-          <li>Unlimited expenses, groups, and members</li>
-          <li>Simple text format (equal, except, exact, shares, %)</li>
-          <li>Simplified debts + "Why?" explainer</li>
-          <li>UPI pay page (GPay, PhonePe, Paytm + Copy fallback)</li>
-          <li>👍 Payment confirmations, Undo &amp; Edit</li>
-          <li>Recurring expenses, reminders, nightly summary, CSV import/export</li>
-        </ul>
-      </article>
-      <article class="card" style="border-color: var(--accent);">
-        <span class="pill">Pro · ₹299 once per organiser</span>
-        <h2 style="margin-top: 0.5rem;">AI + Trip Mode (with your free Gemini key)</h2>
-        <ul>
-          <li>🎤 Voice notes in any language, including Hinglish</li>
-          <li>📷 Bill photos with interactive "Tap your items" splitting</li>
-          <li>📲 Forwarded GPay / PhonePe / Paytm UPI screenshots</li>
-          <li>✈️ Trip mode: 80% budget alerts, shared kitty, active days, standing rules ("Amit doesn't drink")</li>
-          <li>💱 Multi-currency conversion &amp; natural Q&amp;A ("how much on food?")</li>
-          <li>🎨 Monthly report &amp; shareable end-of-trip summary card</li>
-        </ul>
-      </article>
+    <section class="card" id="included">
+      <span class="pill good">Free · Open source (AGPL-3.0)</span>
+      <h2 style="margin-top: 0.5rem;">Everything is included. No Pro tier, no limits.</h2>
+      <div class="grid-cards" style="margin-top: 0.75rem;">
+        <div>
+          <h3>Works without AI</h3>
+          <ul>
+            <li>Unlimited expenses, groups and members</li>
+            <li>Equal, except, exact, shares and % splits</li>
+            <li>Simplified debts with a "Why?" explainer</li>
+            <li>UPI pay page (GPay, PhonePe, Paytm + copy fallback)</li>
+            <li>👍 Payment confirmations, Undo &amp; Edit</li>
+            <li>Recurring expenses, reminders, nightly summary, Splitwise CSV import/export</li>
+          </ul>
+        </div>
+        <div>
+          <h3>With your own free AI key</h3>
+          <ul>
+            <li>🎤 Voice notes in any language, including Hinglish</li>
+            <li>📷 Bill photos with "Tap your items" splitting</li>
+            <li>📲 Forwarded GPay / PhonePe / Paytm screenshots</li>
+            <li>💬 Everyday sentences and questions ("how much on food?")</li>
+            <li>🔎 Prices looked up online, saved only after ✅ Save</li>
+            <li>✈️ Trip mode: budget alerts, shared kitty, multi-currency</li>
+          </ul>
+          <p class="hint">A free <a href="https://console.groq.com/keys" rel="noopener">Groq</a> or <a href="https://aistudio.google.com/apikey" rel="noopener">Gemini</a> key, no card needed.</p>
+        </div>
+      </div>
+      <div class="row-actions" style="margin-top: 1rem;">
+        <a class="btn primary" href="setup.html">Make your own SplitBot</a>
+        <a class="btn" href="https://github.com/Cube-VG/splitbot-web" rel="noopener">See the code on GitHub</a>
+      </div>
     </section>
 
     <section class="card">

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Step-by-step setup guide
+    url: https://cube-vg.github.io/splitbot-web/setup.html
+    about: Most setup questions are answered here, including "If something goes wrong".

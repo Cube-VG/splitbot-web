@@ -1,0 +1,1959 @@
+/**
+ * Telegram webhook update router, commands, inline callbacks, media handlers,
+ * and scheduled daily tasks (recurring expenses, nightly summary, reminders).
+ */
+if (typeof Money === 'undefined' && typeof require === 'function') {
+  var Money = require('./01_Money.js');
+  var Ledger = require('./02_Ledger.js');
+  var Simplify = require('./03_Simplify.js');
+  var Parser = require('./04_Parser.js');
+  var ImportExport = require('./05_ImportExport.js');
+  var AI = require('./07_AI.js');
+  var Storage = require('./08_Storage.js');
+  var Telegram = require('./09_Telegram.js');
+}
+
+var Bot = (function () {
+  function memberName(state, id) {
+    var m = state.members[String(id)];
+    return m ? m.name : String(id);
+  }
+
+  function firstName(name) {
+    return String(name || '').split(/\s+/)[0];
+  }
+
+  function displayNameFromTg(user) {
+    if (!user) return 'Friend';
+    var full = [user.first_name, user.last_name].filter(Boolean).join(' ').trim();
+    return full || user.username || ('User ' + user.id);
+  }
+
+  function botTag(props) {
+    var u = props.get('BOT_USERNAME');
+    return u ? '@' + u.replace(/^@/, '') : '@bot';
+  }
+
+  var WELCOME_INTRO = "Hi! I keep this group's money straight. Tap \"I'm in ✋\" so I can include you in splits.";
+
+  function welcomeMessage(props, state) {
+    var names = state.memberOrder.map(function (id) { return state.members[id].name; });
+    var lines = [WELCOME_INTRO];
+    if (names.length) lines.push('Joined: ' + names.join(', '));
+    lines.push('Then add expenses like: ' + botTag(props) + ' dinner 2400 I paid');
+    return {
+      text: lines.join('\n'),
+      extra: { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }
+    };
+  }
+
+  // Button data is capped at 64 bytes by Telegram, so long ids (offline members
+  // like "off_grandma_x1z") are sent as their position in the member list.
+  function memberRef(state, id) {
+    var sid = String(id);
+    if (/^\d{1,15}$/.test(sid)) return sid;
+    var idx = state.memberOrder.indexOf(sid);
+    return idx === -1 ? sid : 'm' + idx;
+  }
+
+  function refToId(state, ref) {
+    var m = /^m(\d+)$/.exec(String(ref));
+    if (m && state.memberOrder[Number(m[1])]) return state.memberOrder[Number(m[1])];
+    return String(ref);
+  }
+
+  function transferData(kind, state, p) {
+    return kind + ':' + memberRef(state, p.from) + ':' + memberRef(state, p.to) + ':' + p.amount;
+  }
+
+  function miniAppUrl(props, groupId, extraHash) {
+    var webUrl = props.get('MINIAPP_URL');
+    var apiUrl = props.get('WEBAPP_URL');
+    if (!webUrl) return '';
+    var u = webUrl + (webUrl.indexOf('?') === -1 ? '?' : '&') + 'group=' + encodeURIComponent(groupId);
+    if (apiUrl) u += '&api=' + encodeURIComponent(apiUrl);
+    if (extraHash) u += '#' + extraHash;
+    return u;
+  }
+
+  // The Mini App only learns who is using it from a web_app button, and Telegram allows
+  // those in private chats only. So a group gets a link into the private chat with the
+  // bot ("/start <payload>"), and the bot answers there with the web_app button.
+  // "start" payloads may be 64 characters, "startapp" ones 512.
+  function appStartPayload(groupId, extraHash, maxLen) {
+    var base = 'g' + String(groupId).replace(/^-/, 'n');
+    var m = /^(edit|bill)=(.+)$/.exec(extraHash || '');
+    var p = m ? base + '_' + m[1].charAt(0) + '_' + m[2] : extraHash === 'report' ? base + '_r' : base;
+    return p.length <= (maxLen || 64) && /^[A-Za-z0-9_-]+$/.test(p) ? p : base;
+  }
+
+  function parseAppStartPayload(payload) {
+    var m = /^g(n?)(\d+)(?:_(r)|_(e|b)_([A-Za-z0-9_-]+))?$/.exec(String(payload || ''));
+    if (!m) return null;
+    var hash = m[3] ? 'report' : m[4] ? (m[4] === 'e' ? 'edit=' : 'bill=') + m[5] : '';
+    return { groupId: (m[1] ? '-' : '') + m[2], hash: hash };
+  }
+
+  // With the bot's Main Mini App switched on in @BotFather (MAIN_APP_ON), a t.me "startapp"
+  // link opens the app right inside the group, signed, with the payload as start_param.
+  function appButton(props, chatId, groupId, text, extraHash) {
+    if (!props.get('MINIAPP_URL')) return null;
+    if (/^\d+$/.test(String(chatId))) {
+      return { text: text, web_app: { url: miniAppUrl(props, groupId, extraHash) } };
+    }
+    var bot = String(props.get('BOT_USERNAME') || '').replace(/^@/, '');
+    if (!bot) return null;
+    var inGroup = props.get('MAIN_APP_ON') === '1';
+    return { text: text, url: 'https://t.me/' + bot + '?' + (inGroup ? 'startapp' : 'start') + '=' + appStartPayload(groupId, extraHash, inGroup ? 512 : 64) };
+  }
+
+  // Notices within half an hour when the organiser switches on the Main Mini App in @BotFather.
+  function refreshMainApp(store, token, http) {
+    if (!token || store.props.get('MAIN_APP_ON') === '1' || store.cache.get('main_app_chk')) return;
+    store.cache.put('main_app_chk', '1', 1800);
+    var me = Telegram.apiCall(token, 'getMe', {}, http);
+    if (me && me.ok && me.result && me.result.has_main_web_app) store.props.set('MAIN_APP_ON', '1');
+  }
+
+  // Groups this person has joined, for the private-chat app buttons.
+  function groupsOfMember(store, actorId) {
+    var byGroup = {};
+    store.listEvents().forEach(function (ev) {
+      if (String(ev.group_id) === String(actorId)) return;
+      (byGroup[ev.group_id] = byGroup[ev.group_id] || []).push(ev);
+    });
+    return Object.keys(byGroup).map(function (gid) {
+      var st = Ledger.reduceGroup(byGroup[gid], gid);
+      return st.members[String(actorId)] ? { id: gid, title: st.settings.title || 'your group' } : null;
+    }).filter(Boolean);
+  }
+
+  // ---- Group approval. Once the owner's Telegram username is saved in Connect, a group can
+  // only use the bot (its Sheet and AI keys) after the owner taps Allow in a private chat.
+
+  var WAITING_TEXT = "👋 Hi! I need my owner's OK before I can work in this group. I've asked them, and I'll post here as soon as they decide.";
+
+  function ownerUsername(props) {
+    return String(props.get('OWNER_USERNAME') || '').replace(/^@/, '').toLowerCase();
+  }
+
+  function lockOn(props) {
+    return Boolean(ownerUsername(props) || props.get('OWNER_ID'));
+  }
+
+  // The username is only used to learn the owner's id; after that the id decides, so a
+  // stranger who later takes a username the owner gave up gets nothing.
+  function isOwner(props, user) {
+    if (!user || user.is_bot) return false;
+    var oid = String(props.get('OWNER_ID') || '');
+    if (oid) return String(user.id) === oid;
+    var uname = ownerUsername(props);
+    if (!uname || String(user.username || '').toLowerCase() !== uname) return false;
+    props.set('OWNER_ID', String(user.id));
+    return true;
+  }
+
+  function readJsonProp(props, key, fallback) {
+    try {
+      var v = props.get(key);
+      return v ? JSON.parse(v) : fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  // Every chat that already has entries when the lock first runs stays allowed.
+  function approvedGroups(store) {
+    var list = readJsonProp(store.props, 'APPROVED_GROUPS', null);
+    if (!list) {
+      list = store.listGroupIds().map(String);
+      store.props.set('APPROVED_GROUPS', JSON.stringify(list));
+    }
+    return list;
+  }
+
+  function isApproved(store, chatId) {
+    return approvedGroups(store).indexOf(String(chatId)) !== -1;
+  }
+
+  function setApproved(store, chatId, on) {
+    var list = approvedGroups(store).filter(function (g) { return g !== String(chatId); });
+    if (on) list.push(String(chatId));
+    store.props.set('APPROVED_GROUPS', JSON.stringify(list));
+  }
+
+  function groupRequests(props) {
+    return readJsonProp(props, 'GROUP_REQUESTS', {});
+  }
+
+  // Keeps the newest 20, so a flood of strangers adding the bot can't overflow the property.
+  function saveGroupRequests(props, reqs) {
+    var ids = Object.keys(reqs).sort(function (a, b) { return (reqs[a].at || 0) - (reqs[b].at || 0); });
+    while (ids.length > 20) delete reqs[ids.shift()];
+    props.set('GROUP_REQUESTS', JSON.stringify(reqs));
+  }
+
+  function requestText(req) {
+    return '🔔 Someone wants to use your bot in a new group\n\n' +
+      'Group: ' + (req.title || 'Untitled group') + '\n' +
+      'Added by: ' + (req.by || 'someone') + (req.by_username ? ' (@' + req.by_username + ')' : '') + '\n\n' +
+      'If you allow it, its expenses are saved in your Sheet, and its voice notes, bill photos and AI replies use your AI keys.';
+  }
+
+  // Sends the Allow / Decline message; it fails until the owner has tapped Start in a private chat.
+  function sendRequestToOwner(store, gid, req, token, http) {
+    var oid = store.props.get('OWNER_ID');
+    if (!oid) return false;
+    var res = Telegram.apiCall(token, 'sendMessage', {
+      chat_id: oid,
+      text: requestText(req),
+      reply_markup: { inline_keyboard: [[
+        { text: '✅ Allow', callback_data: 'gok:' + gid },
+        { text: '❌ Decline', callback_data: 'gno:' + gid }
+      ]] }
+    }, http);
+    if (!res || !res.ok) return false;
+    req.msg_id = res.result && res.result.message_id;
+    return true;
+  }
+
+  var DECLINED_TEXT = "Sorry, my owner didn't allow this group, so I'm leaving. 👋";
+
+  function askOwner(store, chat, from, token, http) {
+    var gid = String(chat.id);
+    // Re-adding the bot right after a Decline leaves again without bothering the owner.
+    if (store.cache.get('declined_' + gid)) {
+      Telegram.sendMessage(token, gid, DECLINED_TEXT, {}, http);
+      Telegram.apiCall(token, 'leaveChat', { chat_id: gid }, http);
+      return;
+    }
+    var reqs = groupRequests(store.props);
+    var req = { title: chat.title || '', by: from ? displayNameFromTg(from) : 'someone', by_username: (from && from.username) || '', at: Date.now() };
+    req.asked = sendRequestToOwner(store, gid, req, token, http);
+    reqs[gid] = req;
+    saveGroupRequests(store.props, reqs);
+    store.cache.put('wait_' + gid, '1', 600);
+    Telegram.sendMessage(token, gid, WAITING_TEXT, {}, http);
+  }
+
+  // Requests made before the owner had a private chat with the bot are sent once they do.
+  function deliverPendingRequests(store, token, http) {
+    var reqs = groupRequests(store.props);
+    var changed = false;
+    Object.keys(reqs).forEach(function (gid) {
+      if (reqs[gid].asked) return;
+      reqs[gid].asked = sendRequestToOwner(store, gid, reqs[gid], token, http);
+      changed = changed || reqs[gid].asked;
+    });
+    if (changed) saveGroupRequests(store.props, reqs);
+  }
+
+  // Closes an open request and updates the owner's Allow / Decline message to say what happened.
+  function closeRequest(store, gid, note, token, http) {
+    var reqs = groupRequests(store.props);
+    var req = reqs[gid];
+    if (!req) return null;
+    delete reqs[gid];
+    saveGroupRequests(store.props, reqs);
+    if (note && req.msg_id && store.props.get('OWNER_ID')) {
+      Telegram.editMessageText(token, store.props.get('OWNER_ID'), req.msg_id, note, {}, http);
+    }
+    return req;
+  }
+
+  function quoted(title) {
+    return title ? '"' + title + '"' : 'that group';
+  }
+
+  function allowGroup(store, gid, title, token, http) {
+    setApproved(store, gid, true);
+    if (title) store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: 'bot', payload: { title: title } });
+    var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(gid), gid));
+    return Telegram.sendMessage(token, gid, wel.text, wel.extra, http);
+  }
+
+  function handleApprovalTap(store, cq, token, http) {
+    var data = String(cq.data || '');
+    var allow = data.indexOf('gok:') === 0;
+    var gid = data.slice(4);
+    var msg = cq.message || {};
+    if (!isOwner(store.props, cq.from)) {
+      Telegram.answerCallback(token, cq.id, 'Only the bot owner can decide this.', true, http);
+      return;
+    }
+    var req = closeRequest(store, gid, '', token, http);
+    var title = req ? req.title : '';
+    var note;
+    if (!req) {
+      Telegram.answerCallback(token, cq.id, isApproved(store, gid) ? 'Already allowed ✓' : 'This request is already closed.', false, http);
+      if (msg.message_id) Telegram.apiCall(token, 'editMessageReplyMarkup', { chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } }, http);
+      return;
+    }
+    if (allow) {
+      var sent = allowGroup(store, gid, title, token, http);
+      note = sent && sent.ok
+        ? '✅ Allowed ' + quoted(title) + '. I said hi there, so they can start adding expenses.'
+        : '✅ Allowed ' + quoted(title) + ", but I'm no longer in that group. If they add me again, I'll work there straight away.";
+      Telegram.answerCallback(token, cq.id, 'Allowed ✓', false, http);
+    } else {
+      setApproved(store, gid, false);
+      store.cache.put('declined_' + gid, '1', 21600);
+      Telegram.sendMessage(token, gid, DECLINED_TEXT, {}, http);
+      Telegram.apiCall(token, 'leaveChat', { chat_id: gid }, http);
+      note = '❌ Declined ' + quoted(title) + '. I left that group, and nothing from it was saved.';
+      Telegram.answerCallback(token, cq.id, 'Declined', false, http);
+    }
+    if (msg.message_id) Telegram.editMessageText(token, msg.chat.id, msg.message_id, note, {}, http);
+  }
+
+  // The owner using the bot in a group counts as allowing it.
+  function ownerAllows(store, chat, token, http) {
+    var gid = String(chat.id);
+    if (isApproved(store, gid)) return;
+    setApproved(store, gid, true);
+    closeRequest(store, gid, '✅ Allowed ' + quoted(chat.title) + ' (you used me there).', token, http);
+  }
+
+  // Decides whether a message may go on to be saved or read by AI. Replies itself when not.
+  function chatAllowed(store, msg, botUser, token, http) {
+    var chat = msg.chat;
+    var gid = String(chat.id);
+    if (isOwner(store.props, msg.from)) {
+      if (chat.type === 'private') deliverPendingRequests(store, token, http);
+      else ownerAllows(store, chat, token, http);
+      return true;
+    }
+    if (isApproved(store, gid)) return true;
+    if (chat.type === 'private') {
+      var inAllowedGroup = groupsOfMember(store, String(msg.from.id)).some(function (g) { return isApproved(store, g.id); });
+      if (inAllowedGroup) return true;
+      Telegram.sendMessage(token, gid, "Hi! I split a group's expenses. Add me to your Telegram group: my owner approves each new group, and then everyone there can use me.", {}, http);
+      return false;
+    }
+    if (!shouldBotHandleGroupMsg(msg, botUser, { settings: {} })) return false;
+    var req = groupRequests(store.props)[gid];
+    if (!req) {
+      askOwner(store, chat, msg.from, token, http);
+    } else if (!store.cache.get('wait_' + gid)) {
+      store.cache.put('wait_' + gid, '1', 600);
+      Telegram.sendMessage(token, gid, "⏳ Still waiting for my owner's OK for this group.", {}, http);
+    }
+    return false;
+  }
+
+  function payUrlForTransfer(props, state, p) {
+    var base = props.get('PAY_PAGE_URL');
+    if (!base) return '';
+    var receiver = state.members[p.to];
+    var payer = state.members[p.from];
+    return ImportExport.buildPayPageUrl(base, {
+      to: receiver ? receiver.name : p.to,
+      from: payer ? payer.name : p.from,
+      pa: receiver ? receiver.upi_id : '',
+      am: p.amount,
+      tn: state.settings.title || 'Group split'
+    });
+  }
+
+  function paymentRowButtons(props, state, p) {
+    var row = [];
+    var pUrl = payUrlForTransfer(props, state, p);
+    // Name both people so rows in a multi-payment plan can be told apart.
+    var payText = '💸 ' + firstName(memberName(state, p.from)) + ' pays';
+    if (pUrl) {
+      row.push({ text: payText, url: pUrl });
+    } else {
+      row.push({ text: payText, callback_data: transferData('payinfo', state, p) });
+    }
+    row.push({ text: 'Why?', callback_data: transferData('why', state, p) });
+    row.push({ text: '👍 ' + firstName(memberName(state, p.to)) + ' got it', callback_data: transferData('gotit', state, p) });
+    return row;
+  }
+
+  function expenseButtons(props, groupId, eventId) {
+    // With the Main Mini App on, Edit opens the app on this expense in one tap.
+    var edit = props.get('MAIN_APP_ON') === '1' && appButton(props, groupId, groupId, 'Edit', 'edit=' + eventId);
+    var row = [
+      { text: 'Undo', callback_data: 'undo:' + eventId },
+      edit || { text: 'Edit', callback_data: 'edit:' + eventId }
+    ];
+    var open = appButton(props, groupId, groupId, '📊 Open');
+    if (open) row.push(open);
+    return [row];
+  }
+
+  function checkBudgetAlerts(store, state, newAmountPaise, chatId, token, http) {
+    var budget = state.settings.budget_paise || 0;
+    if (!budget) return;
+    var spent = Ledger.totalSpentPaise(state) + newAmountPaise;
+    var cur = state.settings.base_currency || 'INR';
+    if (spent >= budget && !state.settings.budget_alert_100_sent) {
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: 'bot', payload: { budget_alert_100_sent: true } });
+      Telegram.sendMessage(token, chatId, '🚨 Trip budget reached! Spent ' + Money.formatPaise(spent, cur) + ' of ' + Money.formatPaise(budget, cur) + '.', {}, http);
+    } else if (spent >= budget * 0.8 && !state.settings.budget_alert_80_sent) {
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: 'bot', payload: { budget_alert_80_sent: true } });
+      Telegram.sendMessage(token, chatId, '⚠️ Heads up: 80% of trip budget used (' + Money.formatPaise(spent, cur) + ' of ' + Money.formatPaise(budget, cur) + ').', {}, http);
+    }
+  }
+
+  function commitExpense(store, state, actorId, parsed, chatId, token, http) {
+    var cur = state.settings.base_currency || 'INR';
+    // A new expense after "settle up" means the trip goes on: turn nightly summaries back on.
+    if (state.settings.trip_closed) {
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { trip_closed: false } });
+    }
+    var ev = store.appendEvent({
+      group_id: state.group_id,
+      type: 'expense',
+      actor_id: actorId,
+      payload: {
+        desc: parsed.desc,
+        category: parsed.category || 'general',
+        amount_paise: parsed.amount_paise,
+        orig_amount_paise: parsed.orig_amount_paise || parsed.amount_paise,
+        orig_currency: parsed.orig_currency || cur,
+        fx_rate: parsed.fx_rate || 1,
+        payer_id: parsed.from_kitty ? '' : parsed.payer_id,
+        shares: parsed.shares,
+        split_mode: parsed.split_mode || 'equal',
+        trip_day: state.settings.trip_day || 1,
+        from_kitty: Boolean(parsed.from_kitty),
+        source: parsed.source || 'text'
+      }
+    });
+
+    var fresh = Ledger.reduceGroup(store.listEvents(state.group_id), state.group_id);
+    var summary = Simplify.describeExpense(fresh.expensesById[ev.event_id], function (id) { return memberName(fresh, id); }, cur);
+    var ruleNote = '';
+    if (parsed.excluded_by_rule && parsed.excluded_by_rule.length) {
+      ruleNote = '\n(Rule applied: skipped ' + parsed.excluded_by_rule.map(function (x) {
+        return memberName(fresh, x.id) + ' [' + x.rule + ']';
+      }).join(', ') + ')';
+    }
+    var keyboard = expenseButtons(store.props, state.group_id, ev.event_id);
+    if (parsed.missing_note) {
+      ruleNote += '\n' + parsed.missing_note;
+      keyboard.push([{ text: "I'm in ✋", callback_data: 'join' }]);
+    }
+    Telegram.sendMessage(token, chatId, '✅ ' + summary + ruleNote, {
+      reply_markup: { inline_keyboard: keyboard }
+    }, http);
+    checkBudgetAlerts(store, state, parsed.amount_paise, chatId, token, http);
+    store.rebuildTabs();
+    return ev;
+  }
+
+  function commitPayment(store, state, actorId, parsed, chatId, token, http) {
+    var cur = state.settings.base_currency || 'INR';
+    var ev = store.appendEvent({
+      group_id: state.group_id,
+      type: 'payment',
+      actor_id: actorId,
+      payload: {
+        from_id: parsed.from_id,
+        to_id: parsed.to_id,
+        amount_paise: parsed.amount_paise,
+        status: 'confirmed',
+        confirmed_by: String(actorId),
+        method: parsed.method || 'chat'
+      }
+    });
+    var text = '💸 Recorded: ' + memberName(state, parsed.from_id) + ' paid ' +
+      memberName(state, parsed.to_id) + ' ' + Money.formatPaise(parsed.amount_paise, cur) + '.';
+    Telegram.sendMessage(token, chatId, text, {
+      reply_markup: { inline_keyboard: [[{ text: 'Undo', callback_data: 'undo:' + ev.event_id }]] }
+    }, http);
+    store.rebuildTabs();
+    return ev;
+  }
+
+  // Built from the settle plan itself, so "You owe" always matches the payments asked for.
+  function formatMemberBalanceReply(props, state, memberId) {
+    var cur = state.settings.base_currency || 'INR';
+    var me = String(memberId);
+    var plan = Simplify.settlePlan(state);
+    var myPays = plan.filter(function (p) { return p.from === me; });
+    var owedToMe = plan.filter(function (p) { return p.to === me; });
+    if (!myPays.length && !owedToMe.length) return { text: "You're all settled up! (₹0)", keyboard: [] };
+
+    var sum = function (list) { return list.reduce(function (acc, p) { return acc + p.amount; }, 0); };
+    var net = sum(owedToMe) - sum(myPays);
+    var lines = [net < 0 ? 'You owe ' + Money.formatRupees(-net, cur) + ' overall.'
+      : net > 0 ? 'You get back ' + Money.formatRupees(net, cur) + ' overall.'
+        : 'Overall you are even.'];
+    var buttons = [];
+    myPays.forEach(function (p) {
+      lines.push('Pay ' + memberName(state, p.to) + ' ' + Money.formatRupees(p.amount, cur) + '.');
+      var pUrl = payUrlForTransfer(props, state, p);
+      var row = [];
+      if (pUrl) row.push({ text: 'Pay ' + memberName(state, p.to) + ' with UPI', url: pUrl });
+      row.push({ text: 'Why?', callback_data: transferData('why', state, p) });
+      buttons.push(row);
+    });
+    owedToMe.forEach(function (p) {
+      lines.push('• ' + memberName(state, p.from) + ' owes you ' + Money.formatRupees(p.amount, cur));
+      buttons.push([
+        { text: 'Why?', callback_data: transferData('why', state, p) },
+        { text: '👍 Got it from ' + memberName(state, p.from), callback_data: transferData('gotit', state, p) }
+      ]);
+    });
+    return { text: lines.join('\n'), keyboard: buttons };
+  }
+
+  function handleQuery(props, state, actorId, parsedQuery, chatId, token, http) {
+    var cur = state.settings.base_currency || 'INR';
+    if (parsedQuery.query === 'my_balance') {
+      var reply = formatMemberBalanceReply(props, state, actorId);
+      var fullView = appButton(props, chatId, state.group_id, '📊 Open full view');
+      if (fullView) reply.keyboard.push([fullView]);
+      return Telegram.sendMessage(token, chatId, reply.text, reply.keyboard.length ? { reply_markup: { inline_keyboard: reply.keyboard } } : {}, http);
+    }
+
+    if (parsedQuery.query === 'group_balances') {
+      var plan = Simplify.settlePlan(state);
+      if (!plan.length) return Telegram.sendMessage(token, chatId, '✅ Everyone is settled up!', {}, http);
+      var modeLabel = state.settings.simplify === false ? 'Direct debts' : 'Simplified payments';
+      var lines = ['📊 ' + modeLabel + ' (' + plan.length + '):'];
+      var kb = [];
+      plan.forEach(function (p) {
+        lines.push('• ' + memberName(state, p.from) + ' → ' + memberName(state, p.to) + '  ' + Money.formatRupees(p.amount, cur));
+        kb.push(paymentRowButtons(props, state, p));
+      });
+      return Telegram.sendMessage(token, chatId, lines.join('\n'), { reply_markup: { inline_keyboard: kb } }, http);
+    }
+
+    if (parsedQuery.query === 'total_spent') {
+      var spent = Ledger.totalSpentPaise(state);
+      return Telegram.sendMessage(token, chatId, 'Total spent so far: ' + Money.formatPaise(spent, cur), {}, http);
+    }
+
+    if (parsedQuery.query === 'spend_category') {
+      var topic = String(parsedQuery.topic || '').toLowerCase();
+      var sum = 0;
+      var count = 0;
+      Ledger.activeExpenses(state).forEach(function (e) {
+        if (e.category === topic || e.desc.toLowerCase().indexOf(topic) !== -1) {
+          sum += e.amount_paise;
+          count += 1;
+        }
+      });
+      return Telegram.sendMessage(token, chatId, 'Spent on "' + parsedQuery.topic + '": ' + Money.formatPaise(sum, cur) + ' (' + count + ' expenses)', {}, http);
+    }
+
+    if (parsedQuery.query === 'top_spender') {
+      var rep = ImportExport.buildSummaryReport(state);
+      if (!rep.top_spender) return Telegram.sendMessage(token, chatId, 'No expenses logged yet.', {}, http);
+      return Telegram.sendMessage(token, chatId, 'Top spender: ' + rep.top_spender.name + ' (' + Money.formatPaise(rep.top_spender.amount_paise, cur) + ')', {}, http);
+    }
+  }
+
+  // People in the chat who never tapped "I'm in" are silently left out of "all" splits; say so.
+  function missingMembersNote(state, chatId, token, http) {
+    var res = Telegram.apiCall(token, 'getChatMemberCount', { chat_id: chatId }, http);
+    if (!res || !res.ok || typeof res.result !== 'number') return '';
+    var onTelegram = state.memberOrder.filter(function (id) { return !state.members[id].is_offline; }).length;
+    var missing = res.result - 1 - onTelegram;
+    if (missing <= 0) return '';
+    return 'ℹ️ ' + missing + (missing === 1 ? ' person here hasn\'t' : ' people here haven\'t') + " tapped I'm in yet, so they're not in this split.";
+  }
+
+  function savePendingDraft(store, kind, payload) {
+    var tok = Math.random().toString(36).slice(2, 9);
+    store.cache.put('pend_' + tok, JSON.stringify({ kind: kind, payload: payload }), 1800);
+    return tok;
+  }
+
+  var CATEGORY_EMOJI = { stay: '🏨', food: '🍽', drinks: '🍻', travel: '🚕', bills: '🧾' };
+  function categoryEmoji(outcome) { return CATEGORY_EMOJI[outcome.category] || '🧾'; }
+
+  function listNames(names) {
+    return names.length <= 1 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  }
+
+  // "paid by Riya, split by Riya and Charan" without amounts, for a price not known yet.
+  function splitWords(state, outcome) {
+    var ids = Object.keys(outcome.weights || outcome.shares || {}).filter(function (id) { return (outcome.weights || outcome.shares)[id] > 0; });
+    var names = ids.map(function (id) { return memberName(state, id); });
+    var payer = outcome.from_kitty ? 'the shared kitty' : memberName(state, outcome.payer_id);
+    return 'paid by ' + payer + ', ' + (ids.length === 1 ? 'for ' + names[0] : 'split by ' + listNames(names));
+  }
+
+  // A price the AI found online ("🔎 …") or only knows as typical: one tap saves it, or the
+  // real amount replaces it.
+  function priceCard(store, state, actorId, outcome, chatId, token, http) {
+    var cur = state.settings.base_currency || 'INR';
+    var tok = savePendingDraft(store, 'ai_confirm', { groupId: state.group_id, actorId: actorId, parsed: outcome });
+    var shown = Money.formatPaise(outcome.orig_amount_paise || outcome.amount_paise, outcome.orig_currency || cur);
+    var head = outcome.typical
+      ? categoryEmoji(outcome) + " I couldn't check the price online just now. A typical price is about " + shown + '.'
+      : '🔎 ' + (outcome.source_note || 'I looked up the price: about ' + shown + '.');
+    var descText = Simplify.describeExpense(outcome, function (id) { return memberName(state, id); }, cur);
+    Telegram.sendMessage(token, chatId, head + '\n\nSave it like this?\n' + descText, {
+      reply_markup: {
+        inline_keyboard: [[
+          { text: '✅ Save', callback_data: 'aiconf:' + tok + ':yes' },
+          { text: '✏️ Other amount', callback_data: 'amtask:' + tok },
+          { text: '❌ Cancel', callback_data: 'aiconf:' + tok + ':no' }
+        ]]
+      }
+    }, http);
+  }
+
+  // "How much was the Marriott, 1 night?" Telegram opens a reply box for the person who asked;
+  // their reply (or a message that is only an amount) completes the entry.
+  function askAmount(store, state, actorId, draft, chatId, token, http) {
+    var base = state.settings.base_currency || 'INR';
+    var cur = draft.orig_currency || base;
+    var tok = savePendingDraft(store, 'amount', { groupId: state.group_id, actorId: actorId, parsed: draft });
+    var what = String(draft.desc || 'it');
+    var text = categoryEmoji(draft) + ' How much was ' + (what === 'Expense' ? 'it' : 'the ' + what) + '? Reply with the amount' +
+      (cur !== base ? ' in ' + cur + ' (or add the currency, like ' + Money.formatPaise(1200000, base) + ')' : '') + '.\n' +
+      "I'll save it " + splitWords(state, draft) + '.';
+    var extra = {
+      reply_markup: { force_reply: true, selective: true, input_field_placeholder: 'Amount, like 4500 ' + cur }
+    };
+    if (draft.source_msg_id) extra.reply_parameters = { message_id: draft.source_msg_id, allow_sending_without_reply: true };
+    var res = Telegram.sendMessage(token, chatId, text, extra, http);
+    var mid = res && res.result && res.result.message_id;
+    if (mid) store.cache.put('amtmsg_' + chatId + '_' + mid, tok, 1800);
+    store.cache.put('amtlast_' + chatId + '_' + actorId, tok, 900);
+  }
+
+  // The reply to "How much was it?", or a bare amount sent soon after by the same person.
+  function completeAmount(store, state, actorId, msg, clean, chatId, token, http) {
+    var replyTo = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.is_bot ? msg.reply_to_message.message_id : null;
+    var tok = replyTo ? store.cache.get('amtmsg_' + chatId + '_' + replyTo) : null;
+    var amt = Parser.readAmount(clean);
+    if (!tok && amt) tok = store.cache.get('amtlast_' + chatId + '_' + actorId);
+    if (!tok) return false;
+    var rawPend = store.cache.get('pend_' + tok);
+    if (!rawPend) {
+      if (!replyTo) return false;
+      Telegram.sendMessage(token, chatId, 'That question has expired. Send it again with the amount, like: ' + botTag(store.props) + ' hotel 9000', {}, http);
+      return true;
+    }
+    if (!amt) {
+      Telegram.sendMessage(token, chatId, 'Send just the amount, like 4500 or 4500 LKR.', {}, http);
+      return true;
+    }
+    var pend = JSON.parse(rawPend).payload;
+    var d = pend.parsed;
+    var base = state.settings.base_currency || 'INR';
+    var cur = amt.currency || d.orig_currency || base;
+    var fx = cur === base ? 1 : Money.getFxRate(cur, base);
+    var basePaise = cur === base ? amt.amount_paise : Money.convertPaise(amt.amount_paise, fx);
+    var outcome = Object.assign({}, d, {
+      kind: 'expense',
+      amount_paise: basePaise,
+      orig_amount_paise: amt.amount_paise,
+      orig_currency: cur,
+      fx_rate: fx,
+      shares: Money.splitByWeights(basePaise, d.weights || d.shares),
+      estimated: false,
+      typical: false,
+      source_note: ''
+    });
+    delete outcome.weights;
+    store.cache.remove('pend_' + tok);
+    store.cache.remove('amtlast_' + chatId + '_' + pend.actorId);
+    commitExpense(store, state, pend.actorId, outcome, chatId, token, http);
+    return true;
+  }
+
+  function handleParsedOutcome(store, state, actorId, outcome, chatId, token, http) {
+    if (!outcome) return false;
+    if (outcome.status === 'error') {
+      Telegram.sendMessage(token, chatId, '⚠️ ' + outcome.message, {}, http);
+      return true;
+    }
+    if (outcome.kind === 'query') {
+      handleQuery(store.props, state, actorId, outcome, chatId, token, http);
+      return true;
+    }
+    if (outcome.status === 'disambiguate') {
+      var tok = savePendingDraft(store, 'disambiguate', {
+        actorId: actorId,
+        groupId: state.group_id,
+        role: outcome.role,
+        query: outcome.query,
+        draft: outcome.draft
+      });
+      var btns = outcome.candidates.slice(0, 4).map(function (c) {
+        return { text: c.name, callback_data: 'disamb:' + tok + ':' + c.id };
+      });
+      btns.push({ text: 'New person', callback_data: 'newmem:' + tok });
+      Telegram.sendMessage(token, chatId, 'Which "' + outcome.query + '" did you mean?', {
+        reply_markup: { inline_keyboard: [btns] }
+      }, http);
+      return true;
+    }
+    if (outcome.status === 'unknown_member') {
+      var uTok = savePendingDraft(store, 'disambiguate', {
+        actorId: actorId,
+        groupId: state.group_id,
+        role: outcome.role,
+        query: outcome.query,
+        draft: outcome.draft
+      });
+      Telegram.sendMessage(token, chatId, 'I don\'t see "' + outcome.query + '" in this group yet.', {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: 'Add "' + outcome.query + '"', callback_data: 'newmem:' + uTok },
+            { text: 'Cancel', callback_data: 'cancel:' + uTok }
+          ]]
+        }
+      }, http);
+      return true;
+    }
+
+    if (outcome.kind === 'payment') {
+      commitPayment(store, state, actorId, outcome, chatId, token, http);
+      return true;
+    }
+
+    if (outcome.kind === 'answer') {
+      var footer = outcome.web ? '\n\n🔎 From a web search just now.'
+        : outcome.from_memory ? "\n\n(From memory: I couldn't check online just now.)" : '';
+      Telegram.sendMessage(token, chatId, outcome.text + footer, {}, http);
+      return true;
+    }
+
+    if (outcome.kind === 'needs_amount') {
+      askAmount(store, state, actorId, outcome, chatId, token, http);
+      return true;
+    }
+
+    if (outcome.kind === 'expense') {
+      if (outcome.split_all) {
+        var joined = Object.keys(outcome.shares || {}).length;
+        if (joined <= 1) {
+          Telegram.sendMessage(token, chatId,
+            "Only you have joined so far, so there's nobody to split with yet. Everyone taps I'm in ✋ below, then send it again.",
+            { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }, http);
+          return true;
+        }
+        outcome.missing_note = missingMembersNote(state, chatId, token, http);
+      }
+      var limit = state.settings.confirm_over_paise || 500000;
+      // A price the AI looked up or guessed is never saved without a tap.
+      if (outcome.ai_generated && outcome.estimated) {
+        priceCard(store, state, actorId, outcome, chatId, token, http);
+        return true;
+      }
+      if (outcome.ai_generated && outcome.amount_paise > limit) {
+        var cTok = savePendingDraft(store, 'ai_confirm', { groupId: state.group_id, actorId: actorId, parsed: outcome });
+        var cur = state.settings.base_currency || 'INR';
+        var descText = Simplify.describeExpense(outcome, function (id) { return memberName(state, id); }, cur);
+        Telegram.sendMessage(token, chatId, '🤔 Is this right?\n' + descText, {
+          reply_markup: {
+            inline_keyboard: [[
+              { text: '✅ Save', callback_data: 'aiconf:' + cTok + ':yes' },
+              { text: '❌ Cancel', callback_data: 'aiconf:' + cTok + ':no' }
+            ]]
+          }
+        }, http);
+        return true;
+      }
+      commitExpense(store, state, actorId, outcome, chatId, token, http);
+      return true;
+    }
+    return false;
+  }
+
+  function handleCommand(store, state, actorId, cleanText, chatId, token, http, rawMsg) {
+    var low = cleanText.toLowerCase().trim();
+    var cur = state.settings.base_currency || 'INR';
+
+    if (/^\/?(start|hello|hi)\b/.test(low)) {
+      if (rawMsg.chat.type === 'private') {
+        var target = parseAppStartPayload((cleanText.match(/^\/?start\s+(\S+)/i) || [])[1]);
+        var myGroups = groupsOfMember(store, actorId);
+        if (target) {
+          myGroups = myGroups.filter(function (g) { return g.id === target.groupId; });
+          if (!myGroups.length) {
+            Telegram.sendMessage(token, chatId, 'You haven\'t joined that group yet. Tap "I\'m in ✋" in the group first, then try again.', {}, http);
+            return true;
+          }
+        }
+        var appRows = myGroups.slice(0, 8).map(function (g) {
+          return [appButton(store.props, chatId, g.id, '📊 ' + g.title, target ? target.hash : '')];
+        }).filter(function (row) { return row[0]; });
+        var cg = Ledger.crossGroupTotals(store.listEvents());
+        var my = cg[String(actorId)];
+        var msg = target ? 'Tap below to open ' + myGroups[0].title + '.'
+          : my ? 'Hi ' + displayNameFromTg(rawMsg.from) + '! Across all your groups, your net balance is ' + Money.formatPaise(my.net_paise, cur) + '.'
+            : 'Hi ' + displayNameFromTg(rawMsg.from) + '! Tap "I\'m in" inside a group to start splitting, and I can send you private reminders here.';
+        if (!target && lockOn(store.props) && isOwner(store.props, rawMsg.from)) {
+          msg = "🔐 You're my owner. When someone adds me to a new group, I'll ask you here before it can use me or your AI keys.\n\n" + msg;
+        }
+        Telegram.sendMessage(token, chatId, msg, appRows.length ? { reply_markup: { inline_keyboard: appRows } } : {}, http);
+      } else {
+        var wel = welcomeMessage(store.props, state);
+        Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
+      }
+      return true;
+    }
+
+    if (/^\/?help\b/.test(low)) {
+      var tag = botTag(store.props);
+      Telegram.sendMessage(token, chatId, [
+        'Add an expense (mention me first):',
+        '• ' + tag + ' dinner 2400 I paid',
+        '• ' + tag + ' cab 600 Riya paid, split with Amit',
+        '• ' + tag + ' hotel 9000 I paid, everyone except Amit',
+        '• ' + tag + ' drinks 3000, Rahul 2 shares Priya 1 share',
+        '• ' + tag + ' snacks 500, put on Charan only',
+        'Money back: ' + tag + ' Amit paid me 500',
+        'Check: /balances  |  /me  |  ' + tag + ' total spent',
+        'Fix: /undo  |  Settle: /settle  |  Simplify: ' + tag + ' simplify off',
+        'Friend without Telegram: ' + tag + ' add Mom',
+        'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
+        'Your UPI for pay links: ' + tag + ' upi yourid@okbank'
+      ].concat(helpAiLines(store.props, tag)).join('\n'), {}, http);
+      return true;
+    }
+
+    if (/^\/?undo$/.test(low)) {
+      undoLastEntry(store, state, actorId, chatId, token, http);
+      return true;
+    }
+
+    // @splitbot add <Name>
+    var addMatch = cleanText.match(/^\/?add\s+([A-Za-z][A-Za-z0-9\s._-]{0,30})$/i);
+    if (addMatch && !/\d/.test(addMatch[1])) {
+      var newName = addMatch[1].trim();
+      var offlineId = 'off_' + newName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+      store.appendEvent({
+        group_id: state.group_id,
+        type: 'member_join',
+        actor_id: actorId,
+        payload: { id: offlineId, name: newName, is_offline: true }
+      });
+      Telegram.sendMessage(token, chatId, '✅ Added ' + newName + ' (non-Telegram member). When settling, I\'ll create a ready-made WhatsApp message for them.', {}, http);
+      store.rebuildTabs();
+      return true;
+    }
+
+    // @splitbot upi <id>
+    var upiMatch = cleanText.match(/^\/?upi\s+([^\s]+@[^\s]+)$/i);
+    if (upiMatch) {
+      store.appendEvent({
+        group_id: state.group_id,
+        type: 'member_update',
+        actor_id: actorId,
+        payload: { id: String(actorId), upi_id: upiMatch[1].trim() }
+      });
+      Telegram.sendMessage(token, chatId, '✅ Saved your UPI ID: ' + upiMatch[1].trim(), {}, http);
+      store.rebuildTabs();
+      return true;
+    }
+
+    // simplify on/off
+    var simpMatch = low.match(/^\/?simplify\s+(on|off)$/);
+    if (simpMatch) {
+      var on = simpMatch[1] === 'on';
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { simplify: on } });
+      Telegram.sendMessage(token, chatId, 'Debt simplification is now ' + (on ? 'ON' : 'OFF (showing direct debts)') + '.', {}, http);
+      return true;
+    }
+
+    // summary on/off
+    var sumMatch = low.match(/^\/?(?:nightly\s+)?summary\s+(on|off)$/);
+    if (sumMatch) {
+      var sOn = sumMatch[1] === 'on';
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { nightly_summary: sOn } });
+      Telegram.sendMessage(token, chatId, 'Nightly summary is now ' + (sOn ? 'ON' : 'OFF') + '.', {}, http);
+      return true;
+    }
+
+    // voice all / reply
+    var vMatch = low.match(/^\/?voice\s+(all|reply)$/);
+    if (vMatch) {
+      var allOn = vMatch[1] === 'all';
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { hear_all_voice: allOn } });
+      Telegram.sendMessage(token, chatId, allOn ? '🎙️ Bot will process all voice notes in this group (requires BotFather Group Privacy OFF).' : '🎙️ Voice notes work when replying to the bot.', {}, http);
+      return true;
+    }
+
+    // budget / trip start
+    var budMatch = cleanText.match(/^\/?(?:trip\s+start\s+)?budget\s+(\d[\d,]*)$/i);
+    if (budMatch) {
+      var bPaise = Money.parseAmount(budMatch[1]);
+      store.appendEvent({
+        group_id: state.group_id,
+        type: 'group_settings',
+        actor_id: actorId,
+        payload: { trip_mode: true, budget_paise: bPaise, budget_alert_80_sent: false, budget_alert_100_sent: false }
+      });
+      Telegram.sendMessage(token, chatId, '✈️ Trip mode ON. Budget set to ' + Money.formatPaise(bPaise, cur) + ' (alert at 80%).', {}, http);
+      return true;
+    }
+
+    // trip day N
+    var dayMatch = low.match(/^\/?(?:trip\s+)?day\s+(\d+)$/);
+    if (dayMatch) {
+      var dayNum = parseInt(dayMatch[1], 10);
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { trip_mode: true, trip_day: dayNum } });
+      Telegram.sendMessage(token, chatId, '📅 Trip day set to Day ' + dayNum + '.', {}, http);
+      return true;
+    }
+
+    // days Priya 2-5
+    var memDaysMatch = cleanText.match(/^\/?days\s+([A-Za-z@][A-Za-z0-9_.\s]{0,20}?)\s+(\d+)\s*-\s*(\d+)$/i);
+    if (memDaysMatch) {
+      var mList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var rDay = Parser.resolveName(memDaysMatch[1], mList, actorId);
+      if (rDay.status !== 'exact') {
+        Telegram.sendMessage(token, chatId, 'Could not find member "' + memDaysMatch[1] + '".', {}, http);
+        return true;
+      }
+      var dFrom = parseInt(memDaysMatch[2], 10), dTo = parseInt(memDaysMatch[3], 10);
+      store.appendEvent({
+        group_id: state.group_id,
+        type: 'member_update',
+        actor_id: actorId,
+        payload: { id: rDay.member.id, active_days: [dFrom, dTo] }
+      });
+      Telegram.sendMessage(token, chatId, '📅 ' + rDay.member.name + ' active on trip days ' + dFrom + '–' + dTo + '.', {}, http);
+      return true;
+    }
+
+    // rule Amit no drinks  |  rule Amit clear
+    var ruleMatch = cleanText.match(/^\/?rule\s+([A-Za-z@][A-Za-z0-9_.]{0,20})\s+(.+)$/i);
+    if (ruleMatch) {
+      var rList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var rm = Parser.resolveName(ruleMatch[1], rList, actorId);
+      if (rm.status !== 'exact') {
+        Telegram.sendMessage(token, chatId, 'Could not find member "' + ruleMatch[1] + '".', {}, http);
+        return true;
+      }
+      var ruleBody = ruleMatch[2].trim().toLowerCase();
+      if (ruleBody === 'clear' || ruleBody === 'none') {
+        store.appendEvent({ group_id: state.group_id, type: 'member_update', actor_id: actorId, payload: { id: rm.member.id, rules: [] } });
+        Telegram.sendMessage(token, chatId, '🧹 Cleared standing rules for ' + rm.member.name + '.', {}, http);
+      } else {
+        store.appendEvent({ group_id: state.group_id, type: 'member_update', actor_id: actorId, payload: { id: rm.member.id, add_rule: ruleBody } });
+        Telegram.sendMessage(token, chatId, '📝 Standing rule added: ' + rm.member.name + ' → "' + ruleBody + '".', {}, http);
+      }
+      return true;
+    }
+
+    // "kitty add 2000 [from Rahul]", "kitty 2000 each", "put 500 in the kitty" | "kitty" for status
+    var kittyAdd = cleanText.match(/^\/?kitty\s+(?:add\s+)?(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?(?:\s+(?:from|by)\s+(.+?))?\.?$/i) ||
+      cleanText.match(/^(?:add|put|added)\s+(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?\s+(?:to|in|into)\s+(?:the\s+)?kitty(?:\s+(?:from|by)\s+(.+?))?\.?$/i);
+    if (kittyAdd) {
+      var kAmt = Money.parseAmount(kittyAdd[1]);
+      var kMemIds = [String(actorId)];
+      if (kittyAdd[2]) {
+        kMemIds = Ledger.activeMembersForDay(state).map(function (m) { return String(m.id); });
+      } else if (kittyAdd[3]) {
+        var kr = Parser.resolveName(kittyAdd[3], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        if (kr.status !== 'exact') {
+          Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. Ask them to tap "I\'m in ✋", or write ' + botTag(store.props) + ' add ' + kittyAdd[3] + ' for a friend without Telegram.', {}, http);
+          return true;
+        }
+        kMemIds = [String(kr.member.id)];
+      }
+      var holderId = state.settings.kitty_holder_id || String(actorId);
+      kMemIds.forEach(function (mid) {
+        store.appendEvent({
+          group_id: state.group_id,
+          type: 'kitty_add',
+          actor_id: actorId,
+          payload: { member_id: mid, amount_paise: kAmt, holder_id: holderId }
+        });
+      });
+      var who = kMemIds.length > 1 ? 'each of ' + kMemIds.length + ' people' : memberName(state, kMemIds[0]);
+      Telegram.sendMessage(token, chatId, '💰 Added ' + Money.formatPaise(kAmt, cur) + ' from ' + who + ' to the shared kitty, held by ' + memberName(state, holderId) + '. Pay from it with: ' + botTag(store.props) + ' dinner 1200 from kitty', {}, http);
+      store.rebuildTabs();
+      return true;
+    }
+    if (/^\/?kitty$/i.test(low)) {
+      Telegram.sendMessage(token, chatId, '💰 Kitty: collected ' + Money.formatPaise(state.kitty.total_in_paise, cur) +
+        ', spent ' + Money.formatPaise(state.kitty.total_spent_paise, cur) +
+        ', left ' + Money.formatPaise(state.kitty.balance_paise, cur) + '.', {}, http);
+      return true;
+    }
+
+    // recurring
+    if (/^\/?recurring\s+list$/i.test(low)) {
+      var rIds = Object.keys(state.recurringById).filter(function (id) { return state.recurringById[id].active; });
+      if (!rIds.length) return Telegram.sendMessage(token, chatId, 'No active recurring expenses.', {}, http);
+      var rLines = rIds.map(function (id) {
+        var r = state.recurringById[id];
+        return '• ' + r.desc + ' ' + Money.formatPaise(r.amount_paise, cur) + ' (' + r.interval + ') [id: ' + id + ']';
+      });
+      Telegram.sendMessage(token, chatId, '🔁 Recurring expenses:\n' + rLines.join('\n'), {}, http);
+      return true;
+    }
+    var recStop = cleanText.match(/^\/?recurring\s+(?:stop|pause|delete)\s+(\S+)$/i);
+    if (recStop) {
+      var rid = recStop[1];
+      if (!state.recurringById[rid]) return Telegram.sendMessage(token, chatId, 'Recurring ID not found.', {}, http);
+      store.appendEvent({ group_id: state.group_id, type: 'recurring_set', actor_id: actorId, payload: Object.assign({}, state.recurringById[rid], { active: false }) });
+      Telegram.sendMessage(token, chatId, '⏸️ Stopped recurring expense ' + rid + '.', {}, http);
+      return true;
+    }
+    var recAdd = cleanText.match(/^\/?recurring\s+(.+)$/i);
+    if (recAdd) {
+      var interval = /\bdaily\b/i.test(recAdd[1]) ? 'daily' : (/\bweekly\b/i.test(recAdd[1]) ? 'weekly' : 'monthly');
+      var strippedRec = recAdd[1].replace(/\b(daily|weekly|monthly)\b/ig, '').trim();
+      var parsedRec = Parser.parseMessage(strippedRec, state, actorId, '');
+      if (parsedRec && parsedRec.status === 'ok' && parsedRec.kind === 'expense') {
+        var newRid = Storage.makeId('rec');
+        store.appendEvent({
+          group_id: state.group_id,
+          type: 'recurring_set',
+          actor_id: actorId,
+          payload: {
+            recurring_id: newRid,
+            desc: parsedRec.desc,
+            category: parsedRec.category,
+            amount_paise: parsedRec.amount_paise,
+            payer_id: parsedRec.payer_id,
+            shares_spec: { mode: 'exact', shares: parsedRec.shares },
+            interval: interval,
+            day_of_month: new Date().getUTCDate(),
+            day_of_week: new Date().getUTCDay(),
+            active: true
+          }
+        });
+        Telegram.sendMessage(token, chatId, '🔁 Saved ' + interval + ' recurring expense: ' + parsedRec.desc + ' ' + Money.formatPaise(parsedRec.amount_paise, cur) + ' (id: ' + newRid + ').', {}, http);
+      } else {
+        Telegram.sendMessage(token, chatId, 'Try: ' + botTag(store.props) + ' recurring 1200 WiFi monthly paid me', {}, http);
+      }
+      return true;
+    }
+
+    // settle up
+    if (/^\/?settle(\s+up)?$/.test(low)) {
+      store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: actorId, payload: { trip_closed: true } });
+      var fresh = Ledger.reduceGroup(store.listEvents(state.group_id), state.group_id);
+      var total = Ledger.totalSpentPaise(fresh);
+      var plan = Simplify.settlePlan(fresh);
+      if (!plan.length) {
+        Telegram.sendMessage(token, chatId, '✅ Trip closed. Total spent: ' + Money.formatPaise(total, cur) + '. Nothing left to settle!', {}, http);
+        return true;
+      }
+      var sLines = [
+        'Trip closed. Total spent: ' + Money.formatPaise(total, cur) + '. Only ' + plan.length + ' payment' + (plan.length === 1 ? '' : 's') + ' settle everything:'
+      ];
+      var sKb = [];
+      var waLinks = [];
+      plan.forEach(function (p) {
+        var fn = memberName(fresh, p.from);
+        var tn = memberName(fresh, p.to);
+        sLines.push('  ' + fn + ' → ' + tn + '   ' + Money.formatRupees(p.amount, cur));
+        sKb.push(paymentRowButtons(store.props, fresh, p));
+        var fromMem = fresh.members[p.from];
+        if (fromMem && fromMem.is_offline) {
+          var toMem = fresh.members[p.to];
+          var wa = ImportExport.buildWhatsAppShare(fn, tn, p.amount, toMem ? toMem.upi_id : '', fresh.settings.title, payUrlForTransfer(store.props, fresh, p));
+          waLinks.push({ text: 'WhatsApp ' + fn, url: wa.waUrl });
+        }
+      });
+      if (waLinks.length) sKb.push(waLinks.slice(0, 3));
+      sLines.push('When you get paid, tap 👍 next to that payment.');
+      Telegram.sendMessage(token, chatId, sLines.join('\n'), { reply_markup: { inline_keyboard: sKb } }, http);
+      store.rebuildTabs();
+      return true;
+    }
+
+    // report
+    if (/^\/?(?:monthly\s+)?report$/i.test(low) || /^\/?summary\s+card$/i.test(low)) {
+      var rep = ImportExport.buildSummaryReport(state);
+      var cardBtn = appButton(store.props, chatId, state.group_id, '🎨 View Shareable Card', 'report');
+      var rKb = cardBtn ? { reply_markup: { inline_keyboard: [[cardBtn]] } } : {};
+      Telegram.sendMessage(token, chatId, ImportExport.formatReportText(rep, state), rKb, http);
+      return true;
+    }
+
+    // friend <name> / overall (cross-group)
+    var frMatch = cleanText.match(/^\/?(?:friend\s+(.+)|overall)$/i);
+    if (frMatch) {
+      var allCg = Ledger.crossGroupTotals(store.listEvents());
+      var targetId = String(actorId);
+      if (frMatch[1]) {
+        var fr = Parser.resolveName(frMatch[1], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        if (fr.status === 'exact') targetId = fr.member.id;
+      }
+      var person = allCg[targetId];
+      if (!person || !person.groups.length) {
+        Telegram.sendMessage(token, chatId, 'No cross-group balances found.', {}, http);
+        return true;
+      }
+      var fLines = ['🌐 ' + person.name + ' across all groups: ' + Money.formatPaise(person.net_paise, cur)];
+      person.groups.forEach(function (g) {
+        fLines.push('• ' + g.title + ': ' + Money.formatPaise(g.net_paise, cur));
+      });
+      Telegram.sendMessage(token, chatId, fLines.join('\n'), {}, http);
+      return true;
+    }
+
+    if (/^\/?remind$/i.test(low)) {
+      var sent = sendGroupReminders(store, state, token, http);
+      Telegram.sendMessage(token, chatId, '🔔 Sent ' + sent + ' reminder' + (sent === 1 ? '' : 's') + '.', {}, http);
+      return true;
+    }
+
+    if (/^\/?open$/i.test(low)) {
+      var openBtn = appButton(store.props, chatId, state.group_id, '📊 Open SplitBot');
+      if (!openBtn) return Telegram.sendMessage(token, chatId, 'Set the Mini App URL in Split → Connect bot & AI… first.', {}, http);
+      Telegram.sendMessage(token, chatId, 'Open balances, history & charts:', {
+        reply_markup: { inline_keyboard: [[openBtn]] }
+      }, http);
+      return true;
+    }
+
+    return false;
+  }
+
+  function undoLastEntry(store, state, actorId, chatId, token, http) {
+    var cur = state.settings.base_currency || 'INR';
+    var mine = [];
+    Ledger.activeExpenses(state).forEach(function (e) {
+      if (String(e.actor_id) === String(actorId)) mine.push({ id: e.event_id, ts: e.ts || 0, label: e.desc + ' ' + Money.formatPaise(e.amount_paise, cur) });
+    });
+    Ledger.activePayments(state).forEach(function (pm) {
+      if (pm.from_id === String(actorId) || pm.to_id === String(actorId)) mine.push({ id: pm.event_id, ts: pm.ts || 0, label: 'payment ' + memberName(state, pm.from_id) + ' → ' + memberName(state, pm.to_id) + ' ' + Money.formatPaise(pm.amount_paise, cur) });
+    });
+    if (!mine.length) return Telegram.sendMessage(token, chatId, 'Nothing of yours to undo.', {}, http);
+    mine.sort(function (a, b) { return a.ts - b.ts; });
+    var last = mine[mine.length - 1];
+    store.appendEvent({ group_id: state.group_id, type: 'undo', actor_id: actorId, ref_event_id: last.id, payload: {} });
+    Telegram.sendMessage(token, chatId, '↩️ Undone: ' + last.label, {
+      reply_markup: { inline_keyboard: [[{ text: 'Restore', callback_data: 'restore:' + last.id }]] }
+    }, http);
+    store.rebuildTabs();
+  }
+
+  // Marks one button on a bot message as done so a second tap can't repeat it.
+  function markButtonDone(store, msg, data, label, token, http) {
+    if (!msg || !msg.message_id || !msg.reply_markup || !msg.reply_markup.inline_keyboard) return;
+    var kb = msg.reply_markup.inline_keyboard.map(function (row) {
+      return row.map(function (b) {
+        return b.callback_data === data ? { text: label, callback_data: 'noop' } : b;
+      });
+    });
+    Telegram.apiCall(token, 'editMessageReplyMarkup', { chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: { inline_keyboard: kb } }, http);
+  }
+
+  // A second tap on a one-time button (or Telegram re-sending it) must not save twice.
+  function tapKey(msg, data) {
+    return 'tap_' + (msg.chat ? msg.chat.id : '') + '_' + (msg.message_id || '') + '_' + data;
+  }
+
+  function firstTap(store, msg, data) {
+    var key = tapKey(msg, data);
+    if (store.cache.get(key)) return false;
+    store.cache.put(key, '1', 21600);
+    return true;
+  }
+
+  function handleCallback(store, cq, token, http) {
+    var msg = cq.message || {};
+    var groupId = msg.chat ? String(msg.chat.id) : '';
+    var from = cq.from || {};
+    var actorId = String(from.id);
+    var data = String(cq.data || '');
+    var events = store.listEvents(groupId);
+    var state = Ledger.reduceGroup(events, groupId);
+    var cur = state.settings.base_currency || 'INR';
+
+    if (data === 'noop') {
+      Telegram.answerCallback(token, cq.id, 'Already done ✓', false, http);
+      return;
+    }
+
+    if (data === 'join') {
+      var already = Boolean(state.members[actorId]) && !state.members[actorId].is_offline;
+      if (!already) {
+        store.appendEvent({
+          group_id: groupId,
+          type: 'member_join',
+          actor_id: actorId,
+          payload: {
+            id: actorId,
+            name: displayNameFromTg(from),
+            username: from.username || ''
+          }
+        });
+      }
+      Telegram.answerCallback(token, cq.id, already ? "You're already in ✓" : "You're in!", false, http);
+      if (!already && msg.message_id && String(msg.text || '').indexOf(WELCOME_INTRO) === 0) {
+        var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(groupId), groupId));
+        Telegram.editMessageText(token, groupId, msg.message_id, wel.text, wel.extra, http);
+      }
+      if (!already) store.rebuildTabs();
+      return;
+    }
+
+    if (data.indexOf('why:') === 0) {
+      var wp = data.split(':');
+      var text = Simplify.explainPayment({ from: refToId(state, wp[1]), to: refToId(state, wp[2]), amount: Number(wp[3]) }, state);
+      Telegram.answerCallback(token, cq.id, text.length > 200 ? text.slice(0, 197) + '…' : text, true, http);
+      return;
+    }
+
+    if (data.indexOf('payinfo:') === 0) {
+      var pp = data.split(':');
+      var recId = refToId(state, pp[2]);
+      var rec = state.members[recId];
+      var info = rec && rec.upi_id
+        ? 'Pay ' + rec.name + ' ₹' + pp[3] + ' on UPI ID: ' + rec.upi_id
+        : 'Ask ' + memberName(state, recId) + ' to save their UPI ID: ' + botTag(store.props) + ' upi name@bank';
+      Telegram.answerCallback(token, cq.id, info.slice(0, 200), true, http);
+      return;
+    }
+
+    if (data.indexOf('gotit:') === 0) {
+      var gp = data.split(':');
+      var fromId = refToId(state, gp[1]), toId = refToId(state, gp[2]), rupees = Number(gp[3]);
+      if (actorId === fromId && fromId !== toId) {
+        Telegram.answerCallback(token, cq.id, 'Only ' + memberName(state, toId) + ' (who gets the money) taps 👍 to confirm.', true, http);
+        return;
+      }
+      if (!firstTap(store, msg, data)) {
+        Telegram.answerCallback(token, cq.id, 'Already recorded ✓', false, http);
+        return;
+      }
+      // An old settle list must not record an amount nobody owes any more.
+      var samePair = function (p) { return String(p.from) === fromId && String(p.to) === toId; };
+      var simplifyOn = state.settings.simplify !== false;
+      var stillOwed = [Simplify.settlePlan(state, simplifyOn), Simplify.settlePlan(state, !simplifyOn)].some(function (plan) {
+        return plan.some(function (p) { return samePair(p) && Number(p.amount) === rupees; });
+      });
+      if (!stillOwed) {
+        store.cache.remove(tapKey(msg, data));
+        var nowOwed = Simplify.settlePlan(state).filter(samePair)[0];
+        Telegram.answerCallback(token, cq.id, 'Balances changed since this list was posted: ' + (nowOwed
+          ? 'now ' + memberName(state, fromId) + ' owes ' + memberName(state, toId) + ' ' + Money.formatRupees(nowOwed.amount, cur) + '.'
+          : memberName(state, fromId) + ' no longer owes ' + memberName(state, toId) + '.') + ' Send /settle for the latest list.', true, http);
+        return;
+      }
+      var payEv = store.appendEvent({
+        group_id: groupId,
+        type: 'payment',
+        actor_id: actorId,
+        payload: {
+          from_id: fromId,
+          to_id: toId,
+          amount_paise: rupees * 100,
+          status: 'confirmed',
+          confirmed_by: actorId,
+          method: 'thumbs_up'
+        }
+      });
+      Telegram.answerCallback(token, cq.id, 'Payment confirmed 👍', false, http);
+      markButtonDone(store, msg, data, '✅ Received', token, http);
+      Telegram.sendMessage(token, groupId, '👍 Confirmed: ' + memberName(state, fromId) + ' paid ' + memberName(state, toId) + ' ' + Money.formatRupees(rupees, cur), {
+        reply_markup: { inline_keyboard: [[{ text: 'Undo', callback_data: 'undo:' + payEv.event_id }]] }
+      }, http);
+      store.rebuildTabs();
+      return;
+    }
+
+    if (data.indexOf('undo:') === 0) {
+      var targetId = data.slice(5);
+      var undoTarget = state.expensesById[targetId] || state.paymentsById[targetId];
+      if (!undoTarget) {
+        Telegram.answerCallback(token, cq.id, 'That entry is no longer in this group.', false, http);
+        return;
+      }
+      if (undoTarget.undone) {
+        Telegram.answerCallback(token, cq.id, 'Already undone.', false, http);
+        return;
+      }
+      store.appendEvent({ group_id: groupId, type: 'undo', actor_id: actorId, ref_event_id: targetId, payload: {} });
+      Telegram.answerCallback(token, cq.id, 'Undone!', false, http);
+      if (msg.message_id) {
+        var origExp = state.expensesById[targetId];
+        var origPay = state.paymentsById[targetId];
+        var label = origExp ? origExp.desc + ' ' + Money.formatPaise(origExp.amount_paise, cur)
+          : origPay ? 'payment ' + memberName(state, origPay.from_id) + ' → ' + memberName(state, origPay.to_id) + ' ' + Money.formatPaise(origPay.amount_paise, cur)
+            : 'entry';
+        Telegram.editMessageText(token, groupId, msg.message_id, '↩️ Undone: ' + label, {
+          reply_markup: { inline_keyboard: [[{ text: 'Restore', callback_data: 'restore:' + targetId }]] }
+        }, http);
+      }
+      store.rebuildTabs();
+      return;
+    }
+
+    if (data.indexOf('restore:') === 0) {
+      var rId = data.slice(8);
+      var restoreTarget = state.expensesById[rId] || state.paymentsById[rId];
+      if (restoreTarget && !restoreTarget.undone) {
+        Telegram.answerCallback(token, cq.id, 'Already restored.', false, http);
+        return;
+      }
+      store.appendEvent({ group_id: groupId, type: 'restore', actor_id: actorId, ref_event_id: rId, payload: {} });
+      var afterRestore = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      var restored = afterRestore.expensesById[rId];
+      var restoredPay = afterRestore.paymentsById[rId];
+      Telegram.answerCallback(token, cq.id, 'Restored!', false, http);
+      if (msg.message_id && restored) {
+        Telegram.editMessageText(token, groupId, msg.message_id,
+          '✅ ' + Simplify.describeExpense(restored, function (id) { return memberName(state, id); }, cur),
+          { reply_markup: { inline_keyboard: expenseButtons(store.props, groupId, rId) } }, http);
+      } else if (msg.message_id && restoredPay) {
+        Telegram.editMessageText(token, groupId, msg.message_id,
+          '💸 ' + memberName(state, restoredPay.from_id) + ' paid ' + memberName(state, restoredPay.to_id) + ' ' + Money.formatPaise(restoredPay.amount_paise, cur) + '.',
+          { reply_markup: { inline_keyboard: [[{ text: 'Undo', callback_data: 'undo:' + rId }]] } }, http);
+      }
+      store.rebuildTabs();
+      return;
+    }
+
+    // Buttons posted before the Main Mini App was on: open the bot's private chat on this
+    // expense straight from the tap, without posting another message in the group.
+    if (data.indexOf('edit:') === 0) {
+      var eId = data.slice(5);
+      var editTarget = state.expensesById[eId];
+      var botName = String(store.props.get('BOT_USERNAME') || '').replace(/^@/, '');
+      if (!editTarget || editTarget.undone) {
+        Telegram.answerCallback(token, cq.id, editTarget ? 'This expense was undone. Tap Restore first to edit it.' : 'That expense is no longer in this group.', true, http);
+      } else if (store.props.get('MINIAPP_URL') && botName) {
+        Telegram.apiCall(token, 'answerCallbackQuery', {
+          callback_query_id: cq.id,
+          url: 'https://t.me/' + botName + '?start=' + appStartPayload(groupId, 'edit=' + eId)
+        }, http);
+      } else {
+        Telegram.answerCallback(token, cq.id, 'Tap Undo and send it again with the changes.', true, http);
+      }
+      return;
+    }
+
+    if (data.indexOf('disamb:') === 0 || data.indexOf('newmem:') === 0) {
+      var parts = data.split(':');
+      var tok = parts[1];
+      var pendRaw = store.cache.get('pend_' + tok);
+      if (!pendRaw) {
+        Telegram.answerCallback(token, cq.id, 'That prompt expired. Please send again.', true, http);
+        return;
+      }
+      store.cache.remove('pend_' + tok);
+      var pend = JSON.parse(pendRaw).payload;
+      var chosenId = parts[2];
+      if (data.indexOf('newmem:') === 0) {
+        var qName = String(pend.query || 'Friend').trim();
+        chosenId = 'off_' + qName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+        store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: chosenId, name: qName, is_offline: true } });
+        state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      }
+      var draft = pend.draft;
+      if (pend.role === 'payer') draft.payer_id = chosenId;
+      else if (pend.role === 'split' && draft.splitPart) {
+        var re = new RegExp(pend.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        draft.splitPart = draft.splitPart.replace(re, state.members[chosenId].name);
+      }
+      var splitRes = Parser.parseSplitSpec(draft.splitPart || '', draft.amount_paise, state, pend.actorId, draft.payer_id);
+      if (splitRes && splitRes.status === 'ok') {
+        var shares = splitRes.shares || Money.splitEqual(draft.amount_paise, splitRes.ids);
+        commitExpense(store, state, pend.actorId, Object.assign({}, draft, { shares: shares, split_mode: splitRes.split_mode }), groupId, token, http);
+        Telegram.answerCallback(token, cq.id, 'Saved!', false, http);
+        if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, '✔️ ' + (state.members[chosenId] ? state.members[chosenId].name : 'Done'), {}, http);
+      } else {
+        Telegram.answerCallback(token, cq.id, 'Could not complete split.', true, http);
+      }
+      return;
+    }
+
+    if (data.indexOf('amtask:') === 0) {
+      var askTok = data.slice(7);
+      var rawAsk = store.cache.get('pend_' + askTok);
+      if (!rawAsk) return Telegram.answerCallback(token, cq.id, 'Expired.', true, http);
+      store.cache.remove('pend_' + askTok);
+      var askPay = JSON.parse(rawAsk).payload;
+      if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, (msg.text ? msg.text + '\n\n' : '') + '✏️ Waiting for the real amount…', {}, http);
+      Telegram.answerCallback(token, cq.id, 'Reply with the amount.', false, http);
+      askAmount(store, state, askPay.actorId, Object.assign({}, askPay.parsed, { weights: askPay.parsed.shares }), groupId, token, http);
+      return;
+    }
+
+    if (data.indexOf('aiconf:') === 0) {
+      var ap = data.split(':');
+      var rawConf = store.cache.get('pend_' + ap[1]);
+      if (!rawConf) return Telegram.answerCallback(token, cq.id, 'Expired.', true, http);
+      store.cache.remove('pend_' + ap[1]);
+      var conf = JSON.parse(rawConf).payload;
+      if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, ap[2] === 'yes' ? '✔️ Saving…' : '❌ Cancelled.', {}, http);
+      if (ap[2] === 'yes') {
+        commitExpense(store, state, conf.actorId, conf.parsed, groupId, token, http);
+        Telegram.answerCallback(token, cq.id, 'Saved!', false, http);
+      } else {
+        Telegram.answerCallback(token, cq.id, 'Cancelled.', false, http);
+      }
+      return;
+    }
+
+    if (data.indexOf('cancel:') === 0) {
+      store.cache.remove('pend_' + data.slice(7));
+      Telegram.answerCallback(token, cq.id, 'Cancelled.', false, http);
+      if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, '❌ Cancelled.', {}, http);
+      return;
+    }
+
+    if (data.indexOf('billclaim:') === 0) {
+      var bp = data.split(':');
+      var billId = bp[1], itemId = bp[2];
+      var claimBill = state.billsById[billId];
+      if (!claimBill || claimBill.finalized_event_id) {
+        Telegram.answerCallback(token, cq.id, claimBill ? 'This bill is already saved. Edit the expense in the app to change it.' : 'That bill is no longer here.', true, http);
+        return;
+      }
+      if (!state.members[actorId]) {
+        store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: actorId, name: displayNameFromTg(from), username: from.username || '' } });
+      }
+      store.appendEvent({ group_id: groupId, type: 'bill_claim', actor_id: actorId, ref_event_id: billId, payload: { bill_id: billId, item_id: itemId, member_id: actorId } });
+      var stAfter = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      var bill = stAfter.billsById[billId];
+      Telegram.answerCallback(token, cq.id, 'Updated item!', false, http);
+      if (bill && msg.message_id) {
+        var rendered = renderBillPrompt(store.props, stAfter, bill);
+        Telegram.editMessageText(token, groupId, msg.message_id, rendered.text, { reply_markup: { inline_keyboard: rendered.keyboard } }, http);
+      }
+      return;
+    }
+
+    if (data.indexOf('billfin:') === 0) {
+      var fbId = data.slice(8);
+      var bObj = state.billsById[fbId];
+      if (!bObj || bObj.finalized_event_id) return Telegram.answerCallback(token, cq.id, 'Already saved.', false, http);
+      var calc = Ledger.computeBillShares(bObj);
+      if (!Object.keys(calc.shares).length) return Telegram.answerCallback(token, cq.id, 'Tap at least one item first!', true, http);
+      var expEv = commitExpense(store, state, bObj.payer_id, {
+        desc: bObj.merchant,
+        category: 'food',
+        amount_paise: calc.total_paise,
+        orig_amount_paise: calc.total_paise,
+        orig_currency: state.settings.base_currency || 'INR',
+        fx_rate: 1,
+        payer_id: bObj.payer_id,
+        shares: calc.shares,
+        split_mode: 'items',
+        source: 'photo'
+      }, groupId, token, http);
+      store.appendEvent({ group_id: groupId, type: 'bill_finalize', actor_id: actorId, ref_event_id: fbId, payload: { expense_event_id: expEv.event_id } });
+      Telegram.answerCallback(token, cq.id, 'Bill split saved!', false, http);
+    }
+  }
+
+  function renderBillPrompt(props, state, bill) {
+    var cur = state.settings.base_currency || 'INR';
+    var lines = ['🧾 Bill ' + Money.formatPaise(bill.total_paise, cur) + ' from ' + bill.merchant + '. Who had what?'];
+    var kb = [];
+    var itemsBtn = appButton(props, state.group_id, state.group_id, 'Tap your items', 'bill=' + bill.bill_id);
+    if (itemsBtn) kb.push([itemsBtn]);
+
+    for (var i = 0; i < bill.items.length; i++) {
+      var it = bill.items[i];
+      var claimers = it.claimed_by.map(function (id) { return memberName(state, id); });
+      lines.push('• ' + it.name + ' (' + Money.formatPaise(it.amount_paise, cur) + ')' + (claimers.length ? ' — ' + claimers.join(', ') : ''));
+      if (i < 8) {
+        kb.push([{ text: it.name + ' · ' + Money.formatPaise(it.amount_paise, cur), callback_data: 'billclaim:' + bill.bill_id + ':' + it.id }]);
+      }
+    }
+    kb.push([{ text: '✅ Save Bill Split', callback_data: 'billfin:' + bill.bill_id }]);
+    return { text: lines.join('\n'), keyboard: kb };
+  }
+
+  function hasAiKey(cfg) {
+    return Boolean(cfg.groqKey || cfg.geminiKey || cfg.claudeKey);
+  }
+
+  function aiConfig(props) {
+    return {
+      geminiKey: props.get('GEMINI_API_KEY'),
+      geminiModel: props.get('GEMINI_MODEL'),
+      groqKey: props.get('GROQ_API_KEY'),
+      groqModel: props.get('GROQ_MODEL'),
+      claudeKey: props.get('CLAUDE_API_KEY'),
+      claudeModel: props.get('CLAUDE_MODEL')
+    };
+  }
+
+  // Remembers a replacement model the AI module picked because the saved one was retired.
+  function aiUnderstand(store, cfg, state, actorId, opts, http) {
+    // AI takes a second or two: show "typing…" in the chat at once.
+    if (opts.chatId) Telegram.apiCall(store.props.get('BOT_TOKEN'), 'sendChatAction', { chat_id: opts.chatId, action: 'typing' }, http);
+    var res = AI.understand(cfg, state, actorId, opts, http);
+    if (res && opts.msgId) res.source_msg_id = opts.msgId;
+    if (res && res.web_error) store.props.set('LAST_WEB_ERROR', new Date().toISOString().slice(0, 16) + ' ' + String(res.web_error).slice(0, 300));
+    var changed = cfg.changedModels || {};
+    if (changed.geminiModel) store.props.set('GEMINI_MODEL', changed.geminiModel);
+    if (changed.groqModel) store.props.set('GROQ_MODEL', changed.groqModel);
+    if (res && res.status === 'error') {
+      store.props.set('LAST_AI_ERROR', new Date().toISOString().slice(0, 16) + ' ' + res.message);
+      if (res.busy) {
+        res.message = 'The free AI is busy right now. Try again in a minute' +
+          (opts.mode === 'text' ? ', or type it like: ' + botTag(store.props) + ' dinner 2400 I paid' : '.');
+      }
+    }
+    return res;
+  }
+
+  function handleMediaOrAi(store, state, msg, actorId, chatId, token, http) {
+    var cfg = aiConfig(store.props);
+
+    if (msg.document && /\.csv$/i.test(msg.document.file_name || '')) {
+      var doc = Telegram.downloadFileBase64(token, msg.document.file_id, http);
+      if (!doc.ok) return Telegram.sendMessage(token, chatId, 'Could not read CSV file.', {}, http);
+      var csvText = typeof Buffer !== 'undefined'
+        ? Buffer.from(doc.base64, 'base64').toString('utf8')
+        : Utilities.newBlob(Utilities.base64Decode(doc.base64)).getDataAsString();
+      var parsedCsv = ImportExport.parseSplitwiseCsv(csvText, state, state.settings.base_currency);
+      if (parsedCsv.error) return Telegram.sendMessage(token, chatId, '⚠️ ' + parsedCsv.error, {}, http);
+
+      parsedCsv.newMembers.forEach(function (nm) {
+        store.appendEvent({ group_id: state.group_id, type: 'member_join', actor_id: actorId, payload: nm });
+      });
+      parsedCsv.events.forEach(function (ev) {
+        store.appendEvent({ group_id: state.group_id, type: ev.type, actor_id: actorId, ts: ev.ts, payload: ev.payload });
+      });
+      store.rebuildTabs();
+      Telegram.sendMessage(token, chatId, '📥 Imported ' + parsedCsv.events.length + ' Splitwise entries' +
+        (parsedCsv.newMembers.length ? ' and added ' + parsedCsv.newMembers.length + ' members.' : '.'), {}, http);
+      return;
+    }
+
+    if (!hasAiKey(cfg)) {
+      Telegram.sendMessage(token, chatId, 'Voice notes and bill photos need AI, which is off because no AI key is saved. The bot owner can add a free Groq key in the Sheet (Split → Connect bot & AI…). Typing works anytime: ' + botTag(store.props) + ' 450 cab I paid', {}, http);
+      return;
+    }
+
+    if (msg.voice || msg.audio) {
+      var fid = (msg.voice || msg.audio).file_id;
+      var vf = Telegram.downloadFileBase64(token, fid, http);
+      if (!vf.ok) return Telegram.sendMessage(token, chatId, 'Could not download voice note.', {}, http);
+      var vRes = aiUnderstand(store, cfg, state, actorId, {
+        mode: 'voice',
+        chatId: chatId,
+        msgId: msg.message_id,
+        text: msg.caption || '',
+        media: { mimeType: 'audio/ogg', base64: vf.base64 }
+      }, http);
+      if (vRes.status !== 'ok') return Telegram.sendMessage(token, chatId, vRes.message || 'Could not understand voice note.', {}, http);
+      handleParsedOutcome(store, state, actorId, vRes, chatId, token, http);
+      return;
+    }
+
+    if (msg.photo && msg.photo.length) {
+      var best = msg.photo[msg.photo.length - 1];
+      var pf = Telegram.downloadFileBase64(token, best.file_id, http);
+      if (!pf.ok) return Telegram.sendMessage(token, chatId, 'Could not download photo.', {}, http);
+      var pRes = aiUnderstand(store, cfg, state, actorId, {
+        mode: 'photo',
+        chatId: chatId,
+        msgId: msg.message_id,
+        text: msg.caption || '',
+        media: { mimeType: 'image/jpeg', base64: pf.base64 }
+      }, http);
+      if (pRes.kind === 'bill') {
+        var bEv = store.appendEvent({
+          group_id: state.group_id,
+          type: 'bill_session',
+          actor_id: actorId,
+          payload: pRes
+        });
+        var stNow = Ledger.reduceGroup(store.listEvents(state.group_id), state.group_id);
+        var rendered = renderBillPrompt(store.props, stNow, stNow.billsById[bEv.event_id]);
+        Telegram.sendMessage(token, chatId, rendered.text, { reply_markup: { inline_keyboard: rendered.keyboard } }, http);
+        return;
+      }
+      if (pRes.kind === 'upi_screenshot') {
+        if (pRes.suggestion === 'payment') {
+          commitPayment(store, state, actorId, { from_id: pRes.from_id, to_id: pRes.to_id, amount_paise: pRes.amount_paise, method: 'upi_screenshot' }, chatId, token, http);
+        } else {
+          commitExpense(store, state, actorId, { desc: pRes.desc, category: 'general', amount_paise: pRes.amount_paise, payer_id: pRes.payer_id, shares: pRes.shares, source: 'upi_ss' }, chatId, token, http);
+        }
+        return;
+      }
+      if (pRes.status === 'ok') {
+        handleParsedOutcome(store, state, actorId, pRes, chatId, token, http);
+      } else {
+        Telegram.sendMessage(token, chatId, pRes.message || 'Could not read photo.', {}, http);
+      }
+    }
+  }
+
+  function shouldBotHandleGroupMsg(msg, botUser, state) {
+    if (msg.chat.type === 'private') return true;
+    var text = msg.text || msg.caption || '';
+    var cmd = /^\/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?/.exec(text);
+    if (cmd) {
+      // Commands for other bots in the same group are none of our business.
+      if (cmd[2]) return Boolean(botUser) && cmd[2].toLowerCase() === botUser.replace(/^@/, '').toLowerCase();
+      return true;
+    }
+    if (botUser && new RegExp('@' + botUser.replace(/^@/, '') + '\\b', 'i').test(text)) return true;
+    if (msg.reply_to_message && msg.reply_to_message.from) {
+      if (msg.reply_to_message.from.is_bot) return true;
+      if (botUser && msg.reply_to_message.from.username && msg.reply_to_message.from.username.toLowerCase() === botUser.replace(/^@/, '').toLowerCase()) return true;
+    }
+    if ((msg.voice || msg.audio) && state.settings.hear_all_voice) return true;
+    return false;
+  }
+
+  function handleUpdate(update, store, http) {
+    var token = store.props.get('BOT_TOKEN');
+    var botUser = store.props.get('BOT_USERNAME');
+    if (!update || typeof update !== 'object') return { ok: false };
+
+    if (update.update_id !== undefined) {
+      var dupKey = 'upd_' + update.update_id;
+      if (store.cache.get(dupKey)) return { ok: true, duplicate: true };
+      store.cache.put(dupKey, '1', 21600);
+    }
+
+    refreshMainApp(store, token, http);
+
+    if (update.my_chat_member && update.my_chat_member.chat) {
+      var chat = update.my_chat_member.chat;
+      var newSt = update.my_chat_member.new_chat_member && update.my_chat_member.new_chat_member.status;
+      var oldSt = update.my_chat_member.old_chat_member && update.my_chat_member.old_chat_member.status;
+      var wasOut = !oldSt || oldSt === 'left' || oldSt === 'kicked';
+      var nowOut = newSt === 'left' || newSt === 'kicked';
+      var locked = lockOn(store.props) && chat.type !== 'private';
+      if (locked && nowOut) {
+        closeRequest(store, String(chat.id), quoted(chat.title) + ' removed me before you decided, so there is nothing to approve.', token, http);
+        return { ok: true };
+      }
+      // Greet only when newly added, not when promoted to admin, and not in private chats.
+      if ((newSt === 'member' || newSt === 'administrator') && wasOut && chat.type !== 'private') {
+        if (locked && !isApproved(store, chat.id)) {
+          if (!isOwner(store.props, update.my_chat_member.from)) {
+            askOwner(store, chat, update.my_chat_member.from, token, http);
+            return { ok: true };
+          }
+          ownerAllows(store, chat, token, http);
+        }
+        var gst = Ledger.reduceGroup(store.listEvents(String(chat.id)), String(chat.id));
+        if (chat.title && gst.settings.title !== chat.title) {
+          store.appendEvent({ group_id: String(chat.id), type: 'group_settings', actor_id: 'bot', payload: { title: chat.title } });
+        }
+        var wel = welcomeMessage(store.props, gst);
+        Telegram.sendMessage(token, chat.id, wel.text, wel.extra, http);
+      }
+      return { ok: true };
+    }
+
+    if (update.callback_query) {
+      var cq = update.callback_query;
+      if (/^g(ok|no):/.test(String(cq.data || ''))) {
+        handleApprovalTap(store, cq, token, http);
+        return { ok: true };
+      }
+      var cqChat = (cq.message && cq.message.chat) || {};
+      if (lockOn(store.props) && cqChat.id && cqChat.type !== 'private' && !isApproved(store, cqChat.id)) {
+        if (!isOwner(store.props, cq.from)) {
+          Telegram.answerCallback(token, cq.id, "Waiting for my owner's OK for this group.", true, http);
+          return { ok: true, locked: true };
+        }
+        ownerAllows(store, cqChat, token, http);
+      }
+      handleCallback(store, cq, token, http);
+      return { ok: true };
+    }
+
+    var msg = update.message;
+    if (!msg || !msg.chat || !msg.from) return { ok: true };
+
+    // A group that becomes a supergroup gets a new id; keep its history under the new one.
+    if (msg.migrate_to_chat_id || msg.migrate_from_chat_id) {
+      var fromGid = String(msg.migrate_to_chat_id ? msg.chat.id : msg.migrate_from_chat_id);
+      var toGid = String(msg.migrate_to_chat_id || msg.chat.id);
+      store.renameGroup(fromGid, toGid);
+      if (lockOn(store.props) && isApproved(store, fromGid)) setApproved(store, toGid, true);
+      return { ok: true };
+    }
+
+    if (lockOn(store.props) && !chatAllowed(store, msg, botUser, token, http)) return { ok: true, locked: true };
+
+    var chatId = String(msg.chat.id);
+    var actorId = String(msg.from.id);
+    var groupId = chatId;
+    var events = store.listEvents(groupId);
+    var state = Ledger.reduceGroup(events, groupId);
+
+    if (msg.chat.title && state.settings.title !== msg.chat.title) {
+      store.appendEvent({ group_id: groupId, type: 'group_settings', actor_id: actorId, payload: { title: msg.chat.title } });
+      state.settings.title = msg.chat.title;
+    }
+
+    if (msg.chat.type === 'private') {
+      // Save private_chat_id across every group this user belongs to.
+      store.listGroupIds().forEach(function (gid) {
+        var gst = Ledger.reduceGroup(store.listEvents(gid), gid);
+        if (gst.members[actorId] && gst.members[actorId].private_chat_id !== chatId) {
+          store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: actorId, private_chat_id: chatId } });
+        }
+      });
+    }
+
+    if (!shouldBotHandleGroupMsg(msg, botUser, state)) return { ok: true, ignored: true };
+
+    if (msg.sender_chat && String(msg.sender_chat.id) === chatId) {
+      Telegram.sendMessage(token, chatId, "You're posting as the group (anonymous admin), so I can't tell who paid. Turn off \"Remain anonymous\" in your admin settings and send it again.", {}, http);
+      return { ok: true };
+    }
+
+    // Auto-register active sender if they haven't tapped "I'm in" yet.
+    if (!state.members[actorId]) {
+      store.appendEvent({
+        group_id: groupId,
+        type: 'member_join',
+        actor_id: actorId,
+        payload: {
+          id: actorId,
+          name: displayNameFromTg(msg.from),
+          username: msg.from.username || '',
+          private_chat_id: msg.chat.type === 'private' ? chatId : ''
+        }
+      });
+      state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    }
+
+    if (msg.voice || msg.audio || msg.photo || msg.document) {
+      handleMediaOrAi(store, state, msg, actorId, chatId, token, http);
+      return { ok: true };
+    }
+
+    var text = msg.text || '';
+    var clean = Parser.stripBotMention(text, botUser);
+    if (!clean) {
+      if (msg.chat.type === 'private') {
+        Telegram.sendMessage(token, chatId, 'Send /help to see what I can do.', {}, http);
+      } else {
+        var wel = welcomeMessage(store.props, state);
+        Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
+      }
+      return { ok: true };
+    }
+
+    if (completeAmount(store, state, actorId, msg, clean, chatId, token, http)) {
+      return { ok: true };
+    }
+
+    if (handleCommand(store, state, actorId, clean, chatId, token, http, msg)) {
+      return { ok: true };
+    }
+
+    var parsed = Parser.parseMessage(text, state, actorId, botUser);
+    var unsure = Boolean(parsed && parsed.status === 'unsure');
+    var unsureSplit = unsure && parsed.message === 'split';
+    if (unsure) parsed = null;
+    var cfg = aiConfig(store.props);
+    var aiOn = hasAiKey(cfg);
+
+    // Plain messages ("dinner 2400 I paid") are saved at once without AI. AI reads first when
+    // the parser may have read only part of the message: it would ask "I don't see X" (a word
+    // like "the" taken for a name), or words like "put", "only" or a name were left in the
+    // description. If AI can't help, the parser's reading stands.
+    if (parsed && aiOn && (parsed.status === 'unknown_member' || Parser.needsAi(parsed, clean, state, actorId))) {
+      var first = aiUnderstand(store, cfg, state, actorId, { mode: 'text', text: clean, chatId: chatId, msgId: msg.message_id }, http);
+      if (first && first.status === 'ok' && !(first.unknown_names || []).length) {
+        handleParsedOutcome(store, state, actorId, first, chatId, token, http);
+        return { ok: true };
+      }
+    }
+    if (parsed && handleParsedOutcome(store, state, actorId, parsed, chatId, token, http)) {
+      return { ok: true };
+    }
+
+    // Loose text the parser could not read goes to AI, if a key is saved.
+    var aiRes = null;
+    if (aiOn) {
+      aiRes = aiUnderstand(store, cfg, state, actorId, { mode: 'text', text: clean, chatId: chatId, msgId: msg.message_id }, http);
+      if (aiRes && aiRes.status === 'ok' && (aiRes.unknown_names || []).length) {
+        Telegram.sendMessage(token, chatId, 'I don\'t see ' + aiRes.unknown_names.map(function (n) { return '"' + n + '"'; }).join(', ') +
+          ' in this group yet. Ask them to tap "I\'m in ✋", or add them with: ' + botTag(store.props) + ' add ' + aiRes.unknown_names[0] + '. Then send it again.', {}, http);
+        return { ok: true };
+      }
+      if (aiRes && aiRes.status === 'ok') {
+        handleParsedOutcome(store, state, actorId, aiRes, chatId, token, http);
+        return { ok: true };
+      }
+      if (aiRes && aiRes.status === 'error' && aiRes.busy) {
+        Telegram.sendMessage(token, chatId, aiRes.message, {}, http);
+        return { ok: true };
+      }
+    }
+
+    Telegram.sendMessage(token, chatId, notUnderstood(store.props, cfg, aiRes, unsureSplit), {}, http);
+    return { ok: true };
+  }
+
+  function helpAiLines(props, tag) {
+    var cfg = aiConfig(props);
+    if (!hasAiKey(cfg)) return [];
+    return [
+      '',
+      '✨ AI is on, so you can also just talk: voice notes, bill photos, any language.',
+      '• ' + tag + ' the hotel was 12k, Amit skips it',
+      '• ' + tag + ' what does a night at the Colombo Marriott cost? add it for me and Charan',
+      'Prices I look up are only saved after you tap ✅ Save.'
+    ];
+  }
+
+  // Says why a message was not understood, so AI being off or broken is not mistaken for a bad sentence.
+  function notUnderstood(props, cfg, aiRes, unsureSplit) {
+    var t = botTag(props);
+    var lines = [unsureSplit ? "I couldn't tell how to split that." : "I didn't get that."];
+    if (!hasAiKey(cfg)) {
+      lines[0] += ' AI is off because no Groq or Gemini key is saved in the Sheet (Split → Connect bot & AI…).';
+    } else if (aiRes && aiRes.status === 'error') {
+      lines[0] += " The AI didn't answer (" + String(aiRes.message || '').replace(/^AI request failed \(|\)\.?$/g, '').slice(0, 160) +
+        '). Split → Check Bot Status in the Sheet shows how to fix it.';
+    } else if (aiRes && aiRes.status === 'unknown' && aiRes.message && aiRes.message !== 'Could not understand.') {
+      lines[0] += ' AI: ' + String(aiRes.message).slice(0, 160);
+    }
+    lines.push('Try: ' + t + (unsureSplit ? ' dinner 900 split Riya 40% Amit 60%' : ' dinner 2400 I paid'));
+    lines.push('Or send /help for more examples.');
+    return lines.join('\n');
+  }
+
+  function handleWebhook(rawBody, queryParams, store, http) {
+    var expected = store.props.get('WEBHOOK_SECRET');
+    if (expected && (!queryParams || queryParams.k !== expected)) {
+      return { status: 403, body: { ok: false, error: 'Forbidden' } };
+    }
+    var update = typeof rawBody === 'string' ? JSON.parse(rawBody || '{}') : rawBody;
+    var res = handleUpdate(update, store, http);
+    return { status: 200, body: res };
+  }
+
+  function sendGroupReminders(store, state, token, http) {
+    var plan = Simplify.settlePlan(state);
+    if (!plan.length) return 0;
+    var cur = state.settings.base_currency || 'INR';
+    var count = 0;
+    plan.forEach(function (p) {
+      var debtor = state.members[p.from];
+      var creditor = state.members[p.to];
+      if (!debtor || !creditor) return;
+      var pUrl = payUrlForTransfer(store.props, state, p);
+      if (debtor.private_chat_id) {
+        var kb = pUrl ? { reply_markup: { inline_keyboard: [[{ text: 'Pay with UPI', url: pUrl }]] } } : {};
+        Telegram.sendMessage(token, debtor.private_chat_id,
+          'Friendly reminder from ' + (state.settings.title || 'SplitBot') + ': you owe ' +
+          creditor.name + ' ' + Money.formatRupees(p.amount, cur) + '.' +
+          (creditor.upi_id ? ' UPI: ' + creditor.upi_id : ''), kb, http);
+        count += 1;
+      } else if (debtor.is_offline && state.settings.kitty_holder_id && state.members[state.settings.kitty_holder_id]) {
+        var org = state.members[state.settings.kitty_holder_id];
+        if (org.private_chat_id) {
+          var wa = ImportExport.buildWhatsAppShare(debtor.name, creditor.name, p.amount, creditor.upi_id, state.settings.title, pUrl);
+          Telegram.sendMessage(token, org.private_chat_id,
+            'WhatsApp reminder ready for ' + debtor.name + ' (' + Money.formatRupees(p.amount, cur) + '):',
+            { reply_markup: { inline_keyboard: [[{ text: 'Send on WhatsApp', url: wa.waUrl }]] } }, http);
+          count += 1;
+        }
+      }
+    });
+    if (count > 0) {
+      store.appendEvent({ group_id: state.group_id, type: 'reminder_sent', actor_id: 'bot', payload: { count: count } });
+    }
+    return count;
+  }
+
+  function runDailyTasks(store, http, nowDate) {
+    var now = nowDate || new Date();
+    var todayStr = now.toISOString().slice(0, 10);
+    var dom = now.getUTCDate();
+    var dow = now.getUTCDay();
+    var token = store.props.get('BOT_TOKEN');
+    var summaryReport = { recurring_posted: 0, summaries_sent: 0, reminders_sent: 0 };
+
+    store.listGroupIds().forEach(function (gid) {
+      var events = store.listEvents(gid);
+      var state = Ledger.reduceGroup(events, gid);
+      var cur = state.settings.base_currency || 'INR';
+
+      // 1. Recurring expenses (idempotent by recurring_id + todayStr).
+      Object.keys(state.recurringById).forEach(function (rid) {
+        var r = state.recurringById[rid];
+        if (!r.active) return;
+        var due = r.interval === 'daily' ||
+          (r.interval === 'weekly' && r.day_of_week === dow) ||
+          (r.interval === 'monthly' && r.day_of_month === dom);
+        if (!due) return;
+
+        var already = Ledger.activeExpenses(state).some(function (e) {
+          return e.recurring_id === rid && e.run_date === todayStr;
+        });
+        if (already) return;
+
+        var shares = r.shares_spec && r.shares_spec.shares
+          ? r.shares_spec.shares
+          : Money.splitEqual(r.amount_paise, state.memberOrder);
+        var ev = store.appendEvent({
+          group_id: gid,
+          type: 'expense',
+          actor_id: r.payer_id,
+          payload: {
+            desc: r.desc,
+            category: r.category,
+            amount_paise: r.amount_paise,
+            orig_amount_paise: r.amount_paise,
+            orig_currency: cur,
+            fx_rate: 1,
+            payer_id: r.payer_id,
+            shares: shares,
+            split_mode: 'recurring',
+            source: 'recurring',
+            recurring_id: rid,
+            run_date: todayStr
+          }
+        });
+        Telegram.sendMessage(token, gid, '🔁 Logged recurring: ' + r.desc + ' ' + Money.formatPaise(r.amount_paise, cur), {
+          reply_markup: { inline_keyboard: expenseButtons(store.props, gid, ev.event_id) }
+        }, http);
+        summaryReport.recurring_posted += 1;
+      });
+
+      // Refresh state after recurring runs.
+      state = Ledger.reduceGroup(store.listEvents(gid), gid);
+
+      // 2. Nightly summary if enabled, active expenses happened today, and not yet sent today.
+      var todayExps = Ledger.activeExpenses(state).filter(function (e) {
+        return new Date(e.ts || 0).toISOString().slice(0, 10) === todayStr;
+      });
+      var sumKey = 'nightly_' + gid + '_' + todayStr;
+      if (state.settings.nightly_summary && !state.settings.trip_closed && todayExps.length && !store.cache.get(sumKey)) {
+        var todayTotal = todayExps.reduce(function (a, b) { return a + b.amount_paise; }, 0);
+        var plan = Simplify.settlePlan(state);
+        var lines = [
+          '🌙 Nightly summary (' + todayStr + '): ' + todayExps.length + ' expenses, ' + Money.formatPaise(todayTotal, cur) + ' today.'
+        ];
+        plan.slice(0, 5).forEach(function (p) {
+          lines.push('• ' + memberName(state, p.from) + ' → ' + memberName(state, p.to) + ' ' + Money.formatRupees(p.amount, cur));
+        });
+        var openSum = appButton(store.props, gid, gid, '📊 Open');
+        var kb = openSum ? { reply_markup: { inline_keyboard: [[openSum]] } } : {};
+        Telegram.sendMessage(token, gid, lines.join('\n'), kb, http);
+        store.cache.put(sumKey, '1', 86400);
+        summaryReport.summaries_sent += 1;
+      }
+
+      // 3. Private reminders 2 days after trip closed.
+      var twoDaysMs = 2 * 86400 * 1000;
+      if (state.settings.trip_closed && state.lastSettleTs && (now.getTime() - state.lastSettleTs >= twoDaysMs) &&
+        (now.getTime() - state.lastReminderTs >= twoDaysMs)) {
+        summaryReport.reminders_sent += sendGroupReminders(store, state, token, http);
+      }
+    });
+
+    store.rebuildTabs();
+    return summaryReport;
+  }
+
+  return {
+    handleUpdate: handleUpdate,
+    handleWebhook: handleWebhook,
+    runDailyTasks: runDailyTasks,
+    sendGroupReminders: sendGroupReminders
+  };
+})();
+
+if (typeof module !== 'undefined') module.exports = Bot;

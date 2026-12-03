@@ -1,0 +1,247 @@
+/**
+ * Mini App <-> Apps Script API contract tests.
+ *
+ * - Transport: the local server emulates a deployed Apps Script Web App (302 to an
+ *   echo URL, HTTP 200 with `_status`, no CORS preflight support), and docs/app.js
+ *   must only send requests that work against it.
+ * - Contract: every action and state field docs/app.js uses exists in 11_Api.js.
+ * - Rules: validation and permission checks in Api.handlePost.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+
+const Storage = require('../gas-lib/08_Storage.js');
+const Telegram = require('../gas-lib/09_Telegram.js');
+const Api = require('../gas-lib/11_Api.js');
+const { createLocalApp, seedGoaDemo } = require('../scripts/local-server.js');
+
+const TOKEN = '123456:LOCAL_TEST_TOKEN';
+const GID = '-100999';
+const APP_JS = fs.readFileSync(path.join(__dirname, '..', 'docs', 'app.js'), 'utf8');
+
+function initDataFor(userId, opts) {
+  opts = opts || {};
+  return Telegram.signInitData({
+    auth_date: String(opts.authDate || Math.floor(Date.now() / 1000)),
+    query_id: 'AAE' + userId,
+    user: JSON.stringify({ id: Number(userId), first_name: 'U' + userId })
+  }, opts.token || TOKEN);
+}
+
+function makeStore() {
+  const store = Storage.createMemoryStore({ BOT_TOKEN: TOKEN, PAY_PAGE_URL: 'https://example.github.io/pay.html' });
+  seedGoaDemo(store, GID);
+  return store;
+}
+
+const http = {
+  postJson: (url, _h, body) => (/getChatMember$/.test(url)
+    ? { ok: true, result: { status: String(body.user_id) === '555' ? 'left' : 'member' } }
+    : { ok: true, result: {} })
+};
+
+function post(store, userId, action, fields) {
+  return Api.handlePost(JSON.stringify(Object.assign({ action, group: GID, initData: initDataFor(userId) }, fields || {})), store, http);
+}
+
+async function withServer(opts, fn) {
+  const app = createLocalApp(opts);
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  try {
+    return await fn(base, app);
+  } finally {
+    await new Promise((r) => app.server.close(r));
+  }
+}
+
+test('local server behaves like Apps Script: 302 to echo URL, _status in body, no preflight', async () => {
+  await withServer({ nonMemberIds: ['555'] }, async (base) => {
+    const pre = await fetch(base + '/exec?api=1', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://cube-vg.github.io', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' }
+    });
+    assert.equal(pre.status, 405);
+    assert.equal(pre.headers.get('access-control-allow-origin'), null);
+
+    const qs = new URLSearchParams({ action: 'state', group: GID, initData: initDataFor(101) });
+    const hop = await fetch(base + '/exec?' + qs, { redirect: 'manual' });
+    assert.equal(hop.status, 302);
+    assert.equal(hop.headers.get('access-control-allow-origin'), '*');
+    assert.match(hop.headers.get('location'), /\/macros\/echo\?user_content_key=/);
+
+    const got = await (await fetch(base + '/exec?' + qs)).json();
+    assert.equal(got._status, 200);
+    assert.equal(got.ok, true);
+    assert.equal(got.actor_id, '101');
+
+    // Without initData (page opened in a plain browser) the API answers HTTP 200 + _status 401.
+    const anon = await fetch(base + '/exec?action=state&group=' + GID);
+    assert.equal(anon.status, 200);
+    const anonBody = await anon.json();
+    assert.equal(anonBody._status, 401);
+    assert.match(anonBody.error, /Open SplitBot from Telegram/);
+
+    const outsider = await (await fetch(base + '/exec?' + new URLSearchParams({ group: GID, initData: initDataFor(555) }))).json();
+    assert.equal(outsider._status, 403);
+  });
+});
+
+test('Mini App POST as text/plain JSON with signed initData mutates the ledger', async () => {
+  await withServer({}, async (base) => {
+    const body = {
+      action: 'add_expense', group: GID, initData: initDataFor(102), demo: '0',
+      desc: 'Parasailing', amount: 1200, currency: 'INR', payer_id: '102', category: 'general', split_ids: ['101', '102', '103']
+    };
+    const res = await fetch(base + '/exec?api=1', { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+    const out = await res.json();
+    assert.equal(out._status, 200, out.error);
+    const exp = out.expenses.find((e) => e.desc === 'Parasailing');
+    assert.ok(exp);
+    assert.deepEqual(exp.shares, { 101: 40000, 102: 40000, 103: 40000 });
+
+    // A telegram webhook POST (no api=1/action) still goes to the bot and is answered 200 directly.
+    const hook = await fetch(base + '/exec?k=local_secret', { method: 'POST', body: JSON.stringify({ update_id: 1 }), redirect: 'manual' });
+    assert.equal(hook.status, 200);
+  });
+});
+
+test('docs/app.js only sends CORS-simple requests (no preflight against Apps Script)', () => {
+  assert.doesNotMatch(APP_JS, /application\/json/, 'POST bodies must not be sent as application/json');
+  const headerBlocks = APP_JS.match(/headers:\s*\{[^}]*\}/g) || [];
+  headerBlocks.forEach((h) => assert.match(h, /^headers:\s*\{\s*'Content-Type':\s*'text\/plain;charset=utf-8'\s*\}$/, h));
+  assert.match(APP_JS, /apiUrlWith\('api=1'\)/, 'POST must carry ?api=1 so 12_Entry routes it to the API, not the bot');
+});
+
+test('every action docs/app.js posts is handled by Api.handlePost', () => {
+  const used = new Set();
+  for (const m of APP_JS.matchAll(/(?:apiPost|mutate)\('([a-z_]+)'/g)) used.add(m[1]);
+  // The edit/add submit picks the action with a ternary: mutate(id ? 'edit_expense' : 'add_expense', ...)
+  for (const m of APP_JS.matchAll(/mutate\([a-z]+ \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
+
+  const store = makeStore();
+  const st = Api.buildGroupPayload(store, GID, '101');
+  const billId = st.bills[0].bill_id;
+  const expId = st.expenses[0].event_id;
+  const samples = {
+    add_expense: { desc: 'Tea', amount: 40, payer_id: '101', split_ids: ['101', '102'] },
+    edit_expense: { event_id: expId, desc: 'Tea', amount: 50, payer_id: '101', split_ids: ['101', '102'] },
+    confirm_payment: { from_id: '103', to_id: '102', amount: 100 },
+    update_settings: { settings: { simplify: false } },
+    bill_claim: { bill_id: billId, item_id: 'i3', member_id: '101', claimed: true },
+    bill_finalize: { bill_id: billId },
+    kitty_add: { member_id: '101', amount: 500 },
+    add_member: { name: 'Mom' },
+    update_member: { member_id: '104', rules: ['no drinks', 'veg'] },
+    import_csv: { csv: 'Date,Description,Category,Cost,Currency,Rahul,Riya\n2026-11-01,Snacks,Food,200,INR,100,-100' },
+    undo: { event_id: expId }
+  };
+  assert.deepEqual([...used].sort(), Object.keys(samples).sort(), 'app.js actions and tested API actions differ');
+  for (const action of Object.keys(samples)) {
+    const r = post(store, '101', action, samples[action]);
+    assert.equal(r.status, 200, action + ': ' + JSON.stringify(r.body.error));
+    assert.equal(r.body.ok, true, action);
+  }
+});
+
+test('every state field docs/app.js reads is present in the API payload', () => {
+  const payload = Api.buildGroupPayload(makeStore(), GID, '101');
+  const fields = new Set([...APP_JS.matchAll(/\bstate\.([a-z_]+)/g)].map((m) => m[1]));
+  for (const f of fields) assert.ok(f in payload, 'API payload is missing state.' + f);
+  for (const f of ['total_paise', 'categories', 'expense_count', 'top_spender']) assert.ok(f in payload.report, 'report.' + f);
+  const plan = payload.simplified_debts[0];
+  assert.deepEqual(Object.keys(plan).filter((k) => ['from', 'to', 'amount'].includes(k)).sort(), ['amount', 'from', 'to']);
+  assert.equal(typeof payload.why_map[plan.from + '->' + plan.to], 'string');
+  assert.ok(Array.isArray(payload.payments) && payload.payments[0].event_id);
+});
+
+test('cross_group only exposes the caller, not every user of every group', () => {
+  const store = makeStore();
+  store.appendEvent({ group_id: '-200', type: 'member_join', actor_id: '900', payload: { id: '900', name: 'Stranger' } });
+  store.appendEvent({ group_id: '-200', type: 'member_join', actor_id: '101', payload: { id: '101', name: 'Rahul' } });
+  store.appendEvent({ group_id: '-200', type: 'expense', actor_id: '900', payload: { desc: 'Rent', amount_paise: 100000, payer_id: '900', shares: { 900: 50000, 101: 50000 } } });
+  const res = Api.handleGet({ group: GID, initData: initDataFor(101) }, store, http);
+  assert.deepEqual(Object.keys(res.body.cross_group), ['101']);
+  assert.equal(res.body.cross_group['101'].groups.length, 2);
+});
+
+test('auth: tampered, expired and wrong-bot initData are rejected', () => {
+  const store = makeStore();
+  const good = initDataFor(101);
+  assert.equal(Api.handleGet({ group: GID, initData: good }, store, http).status, 200);
+  assert.equal(Api.handleGet({ group: GID, initData: good.replace('U101', 'U102') }, store, http).status, 401);
+  assert.equal(Api.handleGet({ group: GID, initData: initDataFor(101, { authDate: Math.floor(Date.now() / 1000) - 2 * 86400 }) }, store, http).status, 401);
+  assert.equal(Api.handleGet({ group: GID, initData: initDataFor(101, { token: '999:OTHER' }) }, store, http).status, 401);
+  assert.equal(Api.handleGet({ group: GID, initData: initDataFor(555) }, store, http).status, 403);
+  assert.equal(Api.handleGet({ group: GID }, store, http).status, 401);
+  // demo=1 is ignored unless the sheet explicitly allows demo API access
+  assert.equal(Api.handleGet({ group: GID, demo: '1' }, store, http).status, 401);
+});
+
+test('add/edit expense validation keeps phantom members and NaN amounts out of the ledger', () => {
+  const store = makeStore();
+  const before = store.listEvents(GID).length;
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: 'abc', payer_id: '101' }).status, 400);
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: -5, payer_id: '101' }).status, 400);
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: 100, payer_id: '101', split_ids: [] }).status, 400);
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: 100, payer_id: 'ghost' }).status, 400);
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: 100, payer_id: '101', split_ids: ['101', 'ghost'] }).status, 400);
+  assert.equal(post(store, '101', 'add_expense', { desc: 'x', amount: 100, payer_id: '101', shares_paise: { 101: 5000, 102: 4000 } }).status, 400);
+  assert.equal(post(store, '101', 'confirm_payment', { from_id: '103', to_id: '102', amount: 'NaN' }).status, 400);
+  assert.equal(post(store, '101', 'kitty_add', { member_id: '101', amount: 0 }).status, 400);
+  assert.equal(store.listEvents(GID).length, before, 'rejected requests must not append events');
+
+  // Foreign-currency add, then edit back to INR: orig_* fields follow the edit.
+  const added = post(store, '101', 'add_expense', { desc: 'Souvenir', amount: 10, currency: 'USD', payer_id: '101', split_ids: ['101', '102'] });
+  const ex = added.body.expenses.find((e) => e.desc === 'Souvenir');
+  assert.equal(ex.orig_currency, 'USD');
+  assert.equal(ex.amount_paise, 84500);
+  const edited = post(store, '102', 'edit_expense', { event_id: ex.event_id, desc: 'Souvenir', amount: 900, currency: 'INR', payer_id: '102', category: 'general', split_ids: ['101', '102', '103'] });
+  const ex2 = edited.body.expenses.find((e) => e.event_id === ex.event_id);
+  assert.equal(ex2.amount_paise, 90000);
+  assert.equal(ex2.orig_currency, 'INR');
+  assert.equal(ex2.orig_amount_paise, 90000);
+  assert.equal(ex2.payer_id, '102');
+  assert.deepEqual(Object.keys(ex2.shares).sort(), ['101', '102', '103']);
+  assert.equal(edited.body.members.length, 4);
+
+  post(store, '101', 'undo', { event_id: ex.event_id });
+  assert.equal(post(store, '101', 'edit_expense', { event_id: ex.event_id, amount: 1, payer_id: '101' }).status, 404);
+});
+
+test('payments: payer cannot confirm their own payment, receiver can, and it can be undone', () => {
+  const store = makeStore();
+  const self = post(store, '103', 'confirm_payment', { from_id: '103', to_id: '102', amount: 500 });
+  assert.equal(self.status, 403);
+  const ok = post(store, '102', 'confirm_payment', { from_id: '103', to_id: '102', amount: 500 });
+  assert.equal(ok.status, 200);
+  const pay = ok.body.payments.find((p) => p.from_id === '103' && p.amount_paise === 50000);
+  assert.ok(pay);
+  assert.equal(pay.confirmed_by, '102');
+  const undone = post(store, '102', 'undo', { event_id: pay.event_id });
+  assert.ok(!undone.body.payments.some((p) => p.event_id === pay.event_id));
+});
+
+test('bill claims are idempotent with explicit claimed flag; settings are whitelisted', () => {
+  const store = makeStore();
+  const billId = Api.buildGroupPayload(store, GID, '101').bills[0].bill_id;
+  post(store, '103', 'bill_claim', { bill_id: billId, item_id: 'i3', member_id: '103', claimed: true });
+  const twice = post(store, '103', 'bill_claim', { bill_id: billId, item_id: 'i3', member_id: '103', claimed: true });
+  assert.deepEqual(twice.body.bills[0].items.find((i) => i.id === 'i3').claimed_by, ['103']);
+  const off = post(store, '103', 'bill_claim', { bill_id: billId, item_id: 'i3', member_id: '103', claimed: false });
+  assert.deepEqual(off.body.bills[0].items.find((i) => i.id === 'i3').claimed_by, []);
+  assert.equal(post(store, '103', 'bill_claim', { bill_id: billId, item_id: 'i3', member_id: 'ghost' }).status, 400);
+
+  store.appendEvent({ group_id: GID, type: 'group_settings', actor_id: 'bot', payload: { budget_alert_80_sent: true } });
+  const s = post(store, '101', 'update_settings', { settings: { budget_paise: 5000000, kitty_holder_id: '104', trip_closed: true } });
+  assert.equal(s.status, 200);
+  assert.equal(s.body.settings.budget_paise, 5000000);
+  assert.equal(s.body.settings.budget_alert_80_sent, false, 'new budget re-arms the 80% alert');
+  assert.notEqual(s.body.settings.kitty_holder_id, '104');
+  assert.equal(s.body.settings.trip_closed, false);
+  assert.equal(post(store, '101', 'update_settings', { settings: { budget_paise: -1 } }).status, 400);
+  assert.equal(post(store, '101', 'nope', {}).status, 400);
+  assert.equal(Api.handlePost('{not json', store, http).status, 400);
+});

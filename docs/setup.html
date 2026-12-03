@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Make your own SplitBot | 10-minute setup</title>
+  <meta name="description" content="Make your own SplitBot: a free Telegram bot that splits group expenses, running in your own Google Sheet. No server, no app, about 10 minutes.">
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .setup-hero { padding: 1.6rem 1.35rem; }
+    .setup-hero p { max-inline-size: 62ch; }
+    .need-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.5rem; margin: 1rem 0 0; padding: 0; list-style: none; }
+    .need-list li { background: var(--bg2); border-radius: 10px; padding: 0.6rem 0.75rem; font-size: 0.92rem; }
+    .progress { padding-block: 0.6rem; }
+    .progress-bar { block-size: 6px; border-radius: 999px; background: var(--sep); overflow: hidden; }
+    .progress-bar span { display: block; block-size: 100%; inline-size: 0; background: var(--pos); transition: inline-size 0.35s ease; }
+    .progress-label { font-size: 0.85rem; font-weight: 600; color: var(--muted); margin-block-end: 0.35rem; display: flex; justify-content: space-between; gap: 1rem; }
+    .steps { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; gap: 0.75rem; }
+    .step { scroll-margin-top: 84px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+    body:not(.miniapp) .step-head { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 0.85rem; inline-size: 100%; padding: 1rem 1.1rem; cursor: pointer; }
+    body:not(.miniapp) .step-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .step-num { flex: none; inline-size: 2rem; block-size: 2rem; border-radius: 50%; display: grid; place-items: center; font-weight: 700; background: var(--bg2); color: var(--text); }
+    .step.done .step-num { background: var(--pos); color: #fff; }
+    .step-title { flex: 1; font-weight: 700; font-size: 1.05rem; }
+    .step-time { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+    .step-body { padding: 0 1.1rem 1.1rem 3.95rem; }
+    .step-body ol, .step-body ul { padding-inline-start: 1.2rem; margin-block: 0.5rem; }
+    .step-body li + li { margin-block-start: 0.35rem; }
+    .step-body p { margin-block: 0.5rem; }
+    .step-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-block-start: 0.9rem; }
+    .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; background: var(--bg2); border: 1px solid var(--sep); border-block-end-width: 2px; border-radius: 5px; padding: 0 0.3em; }
+    .ui { font-weight: 600; white-space: nowrap; }
+    .note { background: var(--bg2); border-radius: 10px; padding: 0.7rem 0.85rem; font-size: 0.92rem; margin-block: 0.75rem; }
+    .note.warn { background: var(--neg-bg); }
+    .note.good { background: var(--pos-bg); }
+    .copy-status { font-size: 0.88rem; font-weight: 600; }
+    .copy-status.ok { color: var(--pos); }
+    .copy-status.err { color: var(--danger); }
+    .done-btn[aria-pressed="true"] { background: var(--pos-bg) !important; color: var(--pos) !important; }
+    .mobile-only { display: none; }
+    @media (max-width: 760px), (pointer: coarse) { .mobile-only { display: block; } }
+    @media (max-width: 560px) { .step-body { padding-inline-start: 1.1rem; } }
+    .faq details { border-block-start: 1px solid var(--sep); padding-block: 0.7rem; }
+    .faq details:first-of-type { border-block-start: 0; }
+    .faq summary { cursor: pointer; font-weight: 600; }
+    .faq details p, .faq details ul { margin-block: 0.5rem 0; }
+    .finish { text-align: center; padding: 1.5rem 1.2rem; }
+    input.inline { max-inline-size: 18rem; }
+  </style>
+</head>
+<body>
+  <a href="#main" class="skip-link visually-hidden">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">SplitBot</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html">Overview</a>
+        <a href="app.html?demo=1">Demo</a>
+        <a href="#update">Update</a>
+        <a href="#help">Help</a>
+        <a href="https://github.com/Cube-VG/splitbot-web" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1" style="max-inline-size: 820px;">
+    <section class="card setup-hero">
+      <span class="pill good">Free · Open source · About 10 minutes</span>
+      <h1 style="margin-top: 0.65rem;">Make your own SplitBot</h1>
+      <p class="muted">Your own Telegram bot that keeps your group's expenses. It runs inside a Google Sheet in <strong>your</strong> Google account, so there is no server to rent, no app to install, and nobody else sees your group's money.</p>
+      <ul class="need-list" aria-label="What you need">
+        <li>💻 A computer for steps 2–5</li>
+        <li>✈️ Telegram on your phone</li>
+        <li>🟢 A Google account (personal Gmail works best)</li>
+        <li>💳 No card, no payment</li>
+      </ul>
+      <div class="note warn mobile-only" role="note" style="margin-top: 1rem;">
+        <strong>On a phone?</strong> Step 1 works here, but Google's script editor (steps 2–5) only works on a computer.
+        <div class="step-actions" style="margin-top: 0.5rem;">
+          <button type="button" class="btn sm" data-copy-text="https://cube-vg.github.io/splitbot-web/setup.html">Copy this page's link</button>
+          <span class="copy-status" role="status"></span>
+        </div>
+      </div>
+    </section>
+
+    <div class="progress" aria-hidden="true">
+      <div class="progress-label"><span id="progress-text">0 of 6 steps done</span><button type="button" class="btn sm" id="reset-btn" style="min-block-size: 0; padding: 0 0.6rem;">Start over</button></div>
+      <div class="progress-bar"><span id="progress-fill"></span></div>
+    </div>
+
+    <ol class="steps" id="steps">
+      <!-- 1 -->
+      <li class="step" data-step="1">
+        <button type="button" class="step-head" aria-expanded="true" aria-controls="s1">
+          <span class="step-num" aria-hidden="true">1</span><span class="step-title">Create your Telegram bot</span><span class="step-time">2 min · phone or computer</span>
+        </button>
+        <div class="step-body" id="s1">
+          <ol>
+            <li>Open <strong>@BotFather</strong> (Telegram's official bot maker) and tap <span class="ui">Start</span>.</li>
+            <li>Send <code>/newbot</code>.</li>
+            <li>Send a name people will see, like <em>Goa Trip Money</em>.</li>
+            <li>Send a username that ends in <code>bot</code>, like <code>goa_money_bot</code>.</li>
+            <li>BotFather replies with a <strong>token</strong> that looks like <code class="mono">7123456789:AAH4k…</code>. Keep that chat open; you paste the token in step 5.</li>
+          </ol>
+          <div class="note" role="note">🔒 The token is the key to your bot. Only ever paste it into your own Sheet (step 5), never into a website or a chat.</div>
+          <div class="field" style="margin-block: 0.75rem 0;">
+            <label for="bot-username">Your bot's username (optional, makes the next steps personal)</label>
+            <input id="bot-username" class="inline" type="text" placeholder="@goa_money_bot" autocomplete="off" autocapitalize="none" spellcheck="false">
+          </div>
+          <div class="step-actions">
+            <a class="btn primary" href="https://t.me/BotFather" target="_blank" rel="noopener">Open @BotFather</a>
+            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
+          </div>
+        </div>
+      </li>
+
+      <!-- 2 -->
+      <li class="step" data-step="2">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s2">
+          <span class="step-num" aria-hidden="true">2</span><span class="step-title">Make a Google Sheet and open its script editor</span><span class="step-time">1 min · computer</span>
+        </button>
+        <div class="step-body" id="s2" hidden>
+          <ol>
+            <li>Create a new Google Sheet with the button below and name it <strong>SplitBot</strong>. This Sheet is where your expenses are kept.</li>
+            <li>In the Sheet's menu, click <span class="ui">Extensions → Apps Script</span>. A new tab opens with a file called <code>Code.gs</code>.</li>
+            <li>At the top left, click <span class="ui">Untitled project</span> and rename it <strong>SplitBot</strong>. Google shows this name when it asks for permission in step 4.</li>
+          </ol>
+          <div class="step-actions">
+            <a class="btn primary" href="https://sheets.new" target="_blank" rel="noopener">Create a Google Sheet</a>
+            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
+          </div>
+        </div>
+      </li>
+
+      <!-- 3 -->
+      <li class="step" data-step="3">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s3">
+          <span class="step-num" aria-hidden="true">3</span><span class="step-title">Paste the SplitBot code</span><span class="step-time">1 min · computer</span>
+        </button>
+        <div class="step-body" id="s3" hidden>
+          <ol>
+            <li>Click <span class="ui">Copy SplitBot code</span> below. It copies the whole bot (one file).</li>
+            <li>In the Apps Script tab, click inside <code>Code.gs</code>, select everything with <span class="kbd">Ctrl</span>+<span class="kbd">A</span> (<span class="kbd">⌘</span>+<span class="kbd">A</span> on a Mac), and paste with <span class="kbd">Ctrl</span>+<span class="kbd">V</span> (<span class="kbd">⌘</span>+<span class="kbd">V</span>).</li>
+            <li>Save with <span class="kbd">Ctrl</span>+<span class="kbd">S</span> (<span class="kbd">⌘</span>+<span class="kbd">S</span>). Its first lines should now read <code>SplitBot — All-in-One Google Sheet Apps Script bundle</code>.</li>
+          </ol>
+          <div class="step-actions">
+            <button type="button" class="btn primary" id="copy-code">Copy SplitBot code</button>
+            <a class="btn" id="open-code" href="https://github.com/Cube-VG/splitbot-web/blob/main/dist/SplitBot.gs" target="_blank" rel="noopener">Open the file instead</a>
+            <span class="copy-status" id="copy-code-status" role="status"></span>
+          </div>
+          <p class="hint" id="code-version"></p>
+          <div class="step-actions">
+            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
+          </div>
+        </div>
+      </li>
+
+      <!-- 4 -->
+      <li class="step" data-step="4">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s4">
+          <span class="step-num" aria-hidden="true">4</span><span class="step-title">Switch it on (deploy)</span><span class="step-time">2 min · computer</span>
+        </button>
+        <div class="step-body" id="s4" hidden>
+          <p>This gives your bot an address Telegram can send messages to.</p>
+          <ol>
+            <li>In Apps Script, click the blue <span class="ui">Deploy</span> button (top right) → <span class="ui">New deployment</span>.</li>
+            <li>Click the ⚙️ gear next to <span class="ui">Select type</span> → <span class="ui">Web app</span>.</li>
+            <li>Set <span class="ui">Execute as: Me</span> and <span class="ui">Who has access: Anyone</span>. Then click <span class="ui">Deploy</span>.</li>
+            <li>Click <span class="ui">Authorize access</span> and choose your Google account.</li>
+            <li>Google says <em>“Google hasn't verified this app”</em>. Click <span class="ui">Advanced</span> → <span class="ui">Go to SplitBot (unsafe)</span>.</li>
+            <li>If you see checkboxes, tick <span class="ui">Select all</span>, then click <span class="ui">Continue</span> or <span class="ui">Allow</span>.</li>
+            <li>You'll see a <span class="ui">Web app URL</span> ending in <code>/exec</code>. Click <span class="ui">Done</span>; SplitBot finds this address by itself.</li>
+          </ol>
+          <div class="note" role="note"><strong>Why “unsafe”?</strong> Google shows this for every script that isn't listed in its store, including your own. This one is your private copy: it runs only in your account, keeps data in your Sheet, and talks only to Telegram and the AI service you choose. The code is <a href="https://github.com/Cube-VG/splitbot-web" rel="noopener">open for anyone to read</a>.</div>
+          <div class="note warn" role="note"><strong>“Anyone” is required</strong>, because it lets Telegram deliver messages. Nobody can read your Sheet through it; every message is checked against a secret only your bot knows.</div>
+          <div class="step-actions">
+            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
+          </div>
+        </div>
+      </li>
+
+      <!-- 5 -->
+      <li class="step" data-step="5">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s5">
+          <span class="step-num" aria-hidden="true">5</span><span class="step-title">Connect your bot (and AI)</span><span class="step-time">3 min · computer</span>
+        </button>
+        <div class="step-body" id="s5" hidden>
+          <ol>
+            <li>Go back to the Sheet's tab and <strong>reload the page</strong>. After a few seconds a <span class="ui">Split</span> menu appears next to <span class="ui">Help</span>.</li>
+            <li>Click <span class="ui">Split → Connect bot &amp; AI…</span>.</li>
+            <li>Paste the <strong>bot token</strong> from step 1.</li>
+            <li>Type <strong>your Telegram @username</strong>. If someone else adds your bot to a group, it asks you first.</li>
+            <li><strong>Recommended:</strong> paste a free <strong>Groq key</strong>. It lets the bot understand voice notes, everyday language and questions. Sign in to Groq, click <span class="ui">Create API Key</span>, and copy the key that starts with <code>gsk_</code>.</li>
+            <li><em>Optional:</em> a free <strong>Gemini key</strong> lets the bot read bill photos and acts as a backup. Skip “Set up billing”; it isn't needed.</li>
+            <li>Click <span class="ui">Connect &amp; Test Bot</span>. It checks everything and tells you in plain words if something is wrong.</li>
+            <li>In Telegram, open <span class="personal-bot">your bot</span> and tap <span class="ui">Start</span>, so it can message you privately.</li>
+          </ol>
+          <div class="step-actions">
+            <a class="btn" href="https://console.groq.com/keys" target="_blank" rel="noopener">Get a free Groq key</a>
+            <a class="btn" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free Gemini key</a>
+            <a class="btn personal-bot-link" href="https://t.me/BotFather" target="_blank" rel="noopener" hidden>Open your bot</a>
+          </div>
+          <div class="note" role="note">No <span class="ui">Split</span> menu? Wait 10 seconds and reload again. Still nothing? In Apps Script, check you saved (step 3).</div>
+          <div class="step-actions">
+            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
+          </div>
+        </div>
+      </li>
+
+      <!-- 6 -->
+      <li class="step" data-step="6">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s6">
+          <span class="step-num" aria-hidden="true">6</span><span class="step-title">Add it to your group and say hi</span><span class="step-time">1 min · phone</span>
+        </button>
+        <div class="step-body" id="s6" hidden>
+          <ol>
+            <li>In your Telegram group: tap the group name → <span class="ui">Add members</span> → search for <span class="personal-bot">your bot</span>.</li>
+            <li>The bot posts an <span class="ui">I'm in ✋</span> button. Everyone taps it once.</li>
+            <li>Try it: send <code class="personal-example">@your_bot dinner 2400 I paid</code></li>
+          </ol>
+          <div class="chat-box" aria-label="Example">
+            <div class="bubble user"><strong>You:</strong> <span class="personal-example">@your_bot dinner 2400 I paid</span></div>
+            <div class="bubble bot">✅ Dinner ₹2,400, paid by you, split 4 ways (₹600 each)<div class="bubble-btns"><span class="bubble-chip">Undo</span><span class="bubble-chip">Edit</span></div></div>
+          </div>
+          <div class="note" role="note"><strong>Extra: open the app inside the group.</strong> Connect shows a link ending in <code>app.html?api=…</code>. In @BotFather: <span class="ui">/mybots → your bot → Bot Settings → Configure Mini App → Enable Mini App</span>, then send it that link. After that, <span class="ui">📊 Open</span> opens the full app right inside the chat.</div>
+          <div class="step-actions">
+            <button type="button" class="btn done-btn" aria-pressed="false">Done</button>
+          </div>
+        </div>
+      </li>
+    </ol>
+
+    <section class="card finish" id="finish" hidden>
+      <h2>🎉 Your SplitBot is live</h2>
+      <p class="muted">Send <code class="personal-help">/help</code> in your group to see everything it can do. If it ever goes quiet, click <span class="ui">Split → Check Bot Status</span> in your Sheet. It fixes what it can and tells you the rest.</p>
+    </section>
+
+    <section class="card" id="update">
+      <h2>Updating to a new version</h2>
+      <p>New versions are listed on <a href="https://github.com/Cube-VG/splitbot-web/commits/main" rel="noopener">GitHub</a>. <span class="ui">Split → Check version</span> in your Sheet also tells you when one is out. Updating keeps all your data.</p>
+      <ol>
+        <li>Copy the new code (step 3), paste it over everything in <code>Code.gs</code>, and save.</li>
+        <li><span class="ui">Deploy → Manage deployments</span> → ✏️ (pencil) → <span class="ui">Version: New version</span> → <span class="ui">Deploy</span>. The address stays the same.</li>
+        <li>Reload the Sheet and click <span class="ui">Split → Check Bot Status</span>. Both version numbers it shows should match.</li>
+      </ol>
+      <p class="hint">Saving alone isn't enough: the bot keeps running the last deployed version until you create a new one.</p>
+    </section>
+
+    <section class="card faq" id="help">
+      <h2>If something goes wrong</h2>
+      <details>
+        <summary>The bot doesn't reply in the group</summary>
+        <ul>
+          <li>Mention it (<code>@your_bot …</code>) or reply to one of its messages. In groups, bots only hear messages meant for them.</li>
+          <li>In your Sheet, click <span class="ui">Split → Check Bot Status</span>. It repairs the connection and says exactly what's wrong.</li>
+          <li>If you set your @username, groups added by other people wait for your ✅ Allow in a private chat with the bot.</li>
+        </ul>
+      </details>
+      <details>
+        <summary>Google says “This app is blocked” or I can't choose “Anyone”</summary>
+        <p>Work and school Google accounts often block personal scripts. Use a personal Gmail account instead.</p>
+      </details>
+      <details>
+        <summary>Connect says “That is a /dev test URL”</summary>
+        <p>Use the address from <span class="ui">Deploy → New deployment</span> (it ends in <code>/exec</code>), not the test one from <span class="ui">Test deployments</span>.</p>
+      </details>
+      <details>
+        <summary>Voice notes, photos or everyday sentences aren't understood</summary>
+        <p>Those need an AI key. Add a free Groq key in <span class="ui">Split → Connect bot &amp; AI…</span>, and a Gemini key for bill photos. Simple messages like <code>dinner 2400 I paid</code> always work without AI.</p>
+      </details>
+      <details>
+        <summary>Does it cost anything?</summary>
+        <p>No. Google runs the script for free within its daily limits, which are far above what a friend group uses. Groq and Gemini have free tiers; if you hit their daily limit, the bot says so and simple messages keep working.</p>
+      </details>
+      <details>
+        <summary>Who can see our expenses?</summary>
+        <p>Only you, as the owner of the Google Sheet, plus the people in your group through the bot. The app page loads from GitHub Pages and talks straight to your own Sheet; there is no SplitBot server in between. Messages the bot can't read on its own are sent to the AI service you chose (Groq or Google).</p>
+      </details>
+      <details>
+        <summary>Can I host the web pages myself?</summary>
+        <p>Yes. Fork <a href="https://github.com/Cube-VG/splitbot-web" rel="noopener">the repo</a>, turn on GitHub Pages for the <code>docs/</code> folder, and put your own <code>app.html</code> and <code>pay.html</code> addresses in <span class="ui">Split → Connect bot &amp; AI… → Advanced options</span>.</p>
+      </details>
+      <p class="hint" style="margin-top: 1rem;">Still stuck? <a href="https://github.com/Cube-VG/splitbot-web/issues/new" rel="noopener">Open an issue on GitHub</a> with what Check Bot Status says. Never include your bot token or keys.</p>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var CODE_URL = 'https://raw.githubusercontent.com/Cube-VG/splitbot-web/main/dist/SplitBot.gs';
+      var KEY = 'splitbot-setup-v1';
+      var saved = {};
+      try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { saved = {}; }
+      saved.done = saved.done || {};
+      function persist() { try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {} }
+
+      var steps = Array.prototype.slice.call(document.querySelectorAll('.step'));
+      function stepOf(el) { return el.closest('.step'); }
+      function setOpen(step, open) {
+        var head = step.querySelector('.step-head');
+        head.setAttribute('aria-expanded', open ? 'true' : 'false');
+        step.querySelector('.step-body').hidden = !open;
+      }
+      function render() {
+        var n = 0;
+        steps.forEach(function (s) {
+          var d = Boolean(saved.done[s.dataset.step]);
+          s.classList.toggle('done', d);
+          s.querySelector('.step-num').textContent = d ? '✓' : s.dataset.step;
+          var b = s.querySelector('.done-btn');
+          b.setAttribute('aria-pressed', d ? 'true' : 'false');
+          b.textContent = d ? '✓ Done' : (s.dataset.step === '6' ? 'Done' : 'Done, next step');
+          if (d) n++;
+        });
+        document.getElementById('progress-text').textContent = n + ' of ' + steps.length + ' steps done';
+        document.getElementById('progress-fill').style.inlineSize = (100 * n / steps.length) + '%';
+        document.getElementById('finish').hidden = n !== steps.length;
+      }
+      // Open the first step that isn't done yet.
+      var firstOpen = steps.find(function (s) { return !saved.done[s.dataset.step]; }) || steps[steps.length - 1];
+      steps.forEach(function (s) { setOpen(s, s === firstOpen); });
+
+      steps.forEach(function (s) {
+        s.querySelector('.step-head').addEventListener('click', function () {
+          setOpen(s, this.getAttribute('aria-expanded') !== 'true');
+        });
+        s.querySelector('.done-btn').addEventListener('click', function () {
+          var k = s.dataset.step;
+          saved.done[k] = !saved.done[k];
+          persist();
+          render();
+          if (saved.done[k]) {
+            setOpen(s, false);
+            var next = steps[steps.indexOf(s) + 1];
+            if (next) { setOpen(next, true); next.scrollIntoView({ behavior: 'smooth', block: 'start' }); next.querySelector('.step-head').focus({ preventScroll: true }); }
+            else document.getElementById('finish').scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        });
+      });
+      document.getElementById('reset-btn').addEventListener('click', function () {
+        saved = { done: {}, bot: saved.bot };
+        persist();
+        steps.forEach(function (s, i) { setOpen(s, i === 0); });
+        render();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+
+      // Personalise examples with the bot's username.
+      var botInput = document.getElementById('bot-username');
+      function applyBot() {
+        var raw = String(saved.bot || '').trim().replace(/^@/, '').replace(/^https?:\/\/t\.me\//, '');
+        var ok = /^[A-Za-z0-9_]{5,32}$/.test(raw);
+        var tag = ok ? '@' + raw : '@your_bot';
+        document.querySelectorAll('.personal-bot').forEach(function (el) { el.textContent = ok ? tag : 'your bot'; });
+        document.querySelectorAll('.personal-example').forEach(function (el) { el.textContent = tag + ' dinner 2400 I paid'; });
+        document.querySelectorAll('.personal-help').forEach(function (el) { el.textContent = '/help'; });
+        document.querySelectorAll('.personal-bot-link').forEach(function (a) { a.hidden = !ok; if (ok) a.href = 'https://t.me/' + raw; a.textContent = 'Open ' + tag; });
+      }
+      botInput.value = saved.bot || '';
+      botInput.addEventListener('input', function () { saved.bot = botInput.value; persist(); applyBot(); });
+      applyBot();
+
+      // Copy helpers.
+      function flash(statusEl, ok, msg) {
+        statusEl.className = 'copy-status ' + (ok ? 'ok' : 'err');
+        statusEl.textContent = msg;
+      }
+      document.querySelectorAll('[data-copy-text]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var st = b.parentElement.querySelector('.copy-status');
+          navigator.clipboard.writeText(b.dataset.copyText).then(function () { flash(st, true, 'Copied. Open it on your computer.'); }, function () { flash(st, false, b.dataset.copyText); });
+        });
+      });
+
+      // The code is fetched ahead of time so the copy happens inside the click (Safari needs that).
+      var codeText = null;
+      var codeStatus = document.getElementById('copy-code-status');
+      var codePromise = fetch(CODE_URL, { cache: 'no-cache' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      }).then(function (t) {
+        codeText = t;
+        var m = t.match(/var LIB_VERSION = '([^']+)'/);
+        var lines = t.split('\n').length;
+        document.getElementById('code-version').textContent = 'Latest version' + (m ? ' ' + m[1] : '') + ' · ' + lines.toLocaleString() + ' lines · one file';
+        return t;
+      });
+      codePromise.catch(function () {});
+      document.getElementById('copy-code').addEventListener('click', function () {
+        var done = function () { flash(codeStatus, true, '✓ Copied. Now paste it into Code.gs.'); };
+        var fail = function () { flash(codeStatus, false, 'Couldn’t copy here. Use “Open the file instead”, then the copy button at the top of the file.'); };
+        if (codeText !== null) return navigator.clipboard.writeText(codeText).then(done, fail);
+        flash(codeStatus, true, 'Fetching…');
+        if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+          var blob = codePromise.then(function (t) { return new Blob([t], { type: 'text/plain' }); });
+          return navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(done, fail);
+        }
+        codePromise.then(function (t) { return navigator.clipboard.writeText(t); }).then(done, fail);
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

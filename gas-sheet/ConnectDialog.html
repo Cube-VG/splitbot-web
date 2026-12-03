@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect SplitBot</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 1.25rem; color: #16181d; background: #f7f8fa; line-height: 1.45; }
+    h1 { font-size: 1.2rem; margin: 0 0 0.25rem; }
+    .sub { color: #525866; font-size: 0.9rem; margin: 0 0 1rem; }
+    .field { display: flex; flex-direction: column; gap: 0.25rem; margin-block-end: 1rem; }
+    label { font-weight: 600; font-size: 0.9rem; }
+    .hint { color: #525866; font-size: 0.8rem; }
+    input {
+      font: inherit; font-size: max(1rem, 1em); padding: 0.65rem 0.75rem;
+      min-height: 44px; border: 1.5px solid #c9ced6; border-radius: 8px; background: #fff;
+    }
+    input:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 3px solid #0b57d0; outline-offset: 2px;
+    }
+    :is(input:user-invalid, input.user-invalid-fallback) { border-color: #c62828; background: #fff5f5; }
+    :is(input:user-valid) { border-color: #1b5e20; }
+    .error-msg { display: none; color: #c62828; font-size: 0.82rem; }
+    :is(input:user-invalid, input.user-invalid-fallback) + .error-msg { display: block; }
+    details { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 0.75rem; margin-block-end: 1rem; }
+    summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; }
+    .actions { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+    button {
+      font: inherit; font-weight: 600; cursor: pointer; min-height: 44px; min-width: 44px;
+      padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid #c9ced6; background: #fff;
+    }
+    button.primary { background: #0b57d0; color: #fff; border-color: #0b57d0; flex: 1; }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .status { margin-top: 1rem; padding: 0.75rem; border-radius: 8px; font-size: 0.88rem; display: none; }
+    .status.ok { display: block; background: #e8f5e9; border: 1px solid #a5d6a7; color: #1b5e20; }
+    .status.err { display: block; background: #ffebee; border: 1px solid #ef9a9a; color: #b71c1c; }
+    .copy-row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+    .copy-row code { flex: 1; overflow-wrap: anywhere; background: #fff; padding: 0.4rem 0.6rem; border-radius: 6px; border: 1px solid #c9ced6; font-size: 0.78rem; }
+    .tip { font-size: 0.8rem; font-weight: 600; color: #1b5e20; opacity: 0; transition: opacity 0.15s; }
+    .copy-button[data-copied] + .tip { opacity: 1; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Connect SplitBot to Telegram</h1>
+    <p class="sub">Everything stays in your own Google Sheet. Paste your @BotFather token to start.</p>
+
+    <form id="connect-form" novalidate>
+      <div class="field">
+        <label for="bot_token">Telegram Bot Token <span aria-hidden="true">*</span></label>
+        <span id="token-hint" class="hint">From <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> (/newbot). Looks like 123456:ABC-DEF…</span>
+        <input id="bot_token" name="bot_token" type="password" required
+          pattern="\d{5,}:[A-Za-z0-9_\-]{20,}"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+          aria-describedby="token-hint" data-error="token-err"
+          placeholder="123456789:AAH...">
+        <div id="token-err" class="error-msg"><span role="img" aria-label="Error">❌</span> Paste a valid Telegram token from @BotFather.</div>
+      </div>
+
+      <div class="field">
+        <label for="webapp_url">Deployed Web App URL (<code>/exec</code>) <span aria-hidden="true">*</span></label>
+        <span id="web-hint" class="hint">In Apps Script: Deploy → New deployment → Web app (Execute as: Me, Who has access: Anyone). Filled in for you when SplitBot can find it.</span>
+        <input id="webapp_url" name="webapp_url" type="url" required
+          pattern="https://script\.google\.com/.+/exec.*"
+          aria-describedby="web-hint" data-error="web-err"
+          placeholder="https://script.google.com/macros/s/.../exec">
+        <div id="web-err" class="error-msg"><span role="img" aria-label="Error">❌</span> Paste the deployed <code>https://script.google.com/macros/s/.../exec</code> URL (not <code>/dev</code>).</div>
+      </div>
+
+      <div class="field">
+        <label for="organiser_upi">Your UPI ID (optional)</label>
+        <span id="upi-hint" class="hint">Used on Pay buttons when friends owe you.</span>
+        <input id="organiser_upi" name="organiser_upi" type="text"
+          autocorrect="off" autocapitalize="none" spellcheck="false"
+          aria-describedby="upi-hint" placeholder="riya@okicici">
+      </div>
+
+      <div class="field">
+        <label for="owner_username">Your Telegram username (recommended)</label>
+        <span id="owner-hint" class="hint">When someone else adds your bot to a group, it asks you first, with Allow / Decline. Groups already using it keep working.</span>
+        <input id="owner_username" name="owner_username" type="text"
+          autocorrect="off" autocapitalize="none" spellcheck="false"
+          pattern="@?[A-Za-z0-9_]{5,32}" data-error="owner-err"
+          aria-describedby="owner-hint" placeholder="@yourname">
+        <div id="owner-err" class="error-msg"><span role="img" aria-label="Error">❌</span> Your @username from your Telegram profile: 5-32 letters, numbers or _.</div>
+      </div>
+
+      <div class="field">
+        <label for="groq_key">Groq API Key (free, fastest — recommended)</label>
+        <span id="groq-hint" class="hint">Free key from <a href="https://console.groq.com/keys" target="_blank" rel="noopener">console.groq.com/keys</a>, no card. Starts with gsk_. Answers loose text and voice notes first.</span>
+        <input id="groq_key" name="groq_key" type="password"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+          aria-describedby="groq-hint" placeholder="gsk_...">
+      </div>
+
+      <div class="field">
+        <label for="gemini_key">Google Gemini API Key (free, for bill photos and backup)</label>
+        <span id="gemini-hint" class="hint">Free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (no card needed; skip "Set up billing"). Reads bill photos and UPI screenshots, and answers when Groq can't.</span>
+        <input id="gemini_key" name="gemini_key" type="password"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+          aria-describedby="gemini-hint" placeholder="AIza...">
+      </div>
+
+      <details>
+        <summary>Advanced options</summary>
+        <div class="field" style="margin-top: 0.75rem;">
+          <label for="miniapp_url">Mini App URL (GitHub Pages)</label>
+          <input id="miniapp_url" name="miniapp_url" type="url" placeholder="https://cube-vg.github.io/splitbot-web/app.html">
+        </div>
+        <div class="field">
+          <label for="pay_page_url">Pay Page URL (GitHub Pages)</label>
+          <input id="pay_page_url" name="pay_page_url" type="url" placeholder="https://cube-vg.github.io/splitbot-web/pay.html">
+        </div>
+        <div class="field">
+          <label for="claude_key">Claude API Key (text &amp; photos only)</label>
+          <input id="claude_key" name="claude_key" type="password" autocomplete="off" placeholder="sk-ant-...">
+        </div>
+      </details>
+
+      <div class="actions">
+        <button id="save-btn" type="submit" class="primary">Connect &amp; Test Bot</button>
+      </div>
+    </form>
+
+    <div id="status-box" class="status" role="status" aria-live="polite"></div>
+    <div id="webhook-wrap" class="copy-row" hidden>
+      <code id="webhook-code"></code>
+      <button type="button" class="copy-button" command="--copy" commandfor="webhook-code" aria-label="Copy webhook URL">Copy</button>
+      <span class="tip" role="status"></span>
+    </div>
+    <div id="mainapp-wrap" hidden>
+      <p class="hint" id="mainapp-text"></p>
+      <div class="copy-row">
+        <code id="mainapp-code"></code>
+        <button type="button" class="copy-button" command="--copy" commandfor="mainapp-code" aria-label="Copy Mini App link">Copy</button>
+        <span class="tip" role="status"></span>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const form = document.getElementById('connect-form');
+    const saveBtn = document.getElementById('save-btn');
+    const statusBox = document.getElementById('status-box');
+    const webhookWrap = document.getElementById('webhook-wrap');
+    const webhookCode = document.getElementById('webhook-code');
+
+    function showStatus(ok, msg, webhookUrl) {
+      statusBox.className = 'status ' + (ok ? 'ok' : 'err');
+      statusBox.textContent = msg;
+      if (webhookUrl) {
+        webhookCode.textContent = webhookUrl;
+        webhookWrap.hidden = false;
+      }
+    }
+
+    async function copyTarget(button, target) {
+      const text = target.innerText.trim();
+      const tip = button.nextElementSibling;
+      try {
+        await navigator.clipboard.writeText(text);
+        button.setAttribute('data-copied', '');
+        tip.textContent = 'Copied';
+        setTimeout(() => { button.removeAttribute('data-copied'); tip.textContent = ''; }, 2000);
+      } catch {
+        tip.textContent = 'Copy failed';
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', (e) => {
+        if (e.command === '--copy') copyTarget(e.source, e.target);
+      }, true);
+    } else {
+      document.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[command="--copy"]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('commandfor'));
+        if (target) copyTarget(btn, target);
+      });
+    }
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const tokenEl = document.getElementById('bot_token');
+      const webEl = document.getElementById('webapp_url');
+      const ownerEl = document.getElementById('owner_username');
+      if (!ownerEl.checkValidity()) {
+        ownerEl.classList.add('user-invalid-fallback');
+        ownerEl.focus();
+        return;
+      }
+      if (!tokenEl.checkValidity()) {
+        tokenEl.classList.add('user-invalid-fallback');
+        tokenEl.focus();
+        return;
+      }
+      if (!webEl.checkValidity()) {
+        webEl.classList.add('user-invalid-fallback');
+        webEl.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      saveBtn.setAttribute('aria-busy', 'true');
+      const idleLabel = saveBtn.textContent;
+      saveBtn.textContent = 'Connecting… (checks Telegram, your Web App and AI keys)';
+      statusBox.className = 'status';
+      statusBox.textContent = '';
+      const done = () => { saveBtn.disabled = false; saveBtn.removeAttribute('aria-busy'); saveBtn.textContent = idleLabel; };
+      const data = Object.fromEntries(new FormData(form).entries());
+      if (typeof google !== 'undefined' && google.script && google.script.run) {
+        google.script.run
+          .withSuccessHandler((res) => {
+            done();
+            if (!res || !res.ok) return showStatus(false, (res && res.error) || 'Connection failed.');
+            if (!res.webhook_set) {
+              return showStatus(false, 'Bot token valid for @' + res.bot_username + ', but webhook is NOT active: ' + (res.webhook_error || 'Check your /exec Web App URL.'), res.webhook_url || '');
+            }
+            const mainWrap = document.getElementById('mainapp-wrap');
+            mainWrap.hidden = !(res.main_app_url && !res.main_app_on);
+            if (!mainWrap.hidden) {
+              document.getElementById('mainapp-text').textContent = 'Last step, so 📊 Open works right inside your group: in Telegram open @BotFather → /mybots → @' + res.bot_username + ' → Bot Settings → Configure Mini App → Enable Mini App, and send it this link:';
+              document.getElementById('mainapp-code').textContent = res.main_app_url;
+            }
+            const aiParts = [];
+            if (res.ai_ready && res.ai_ready.length) aiParts.push('AI working: ' + res.ai_ready.join(', ') + '.');
+            (res.ai_notes || []).forEach((n) => aiParts.push(n));
+            if (res.owner_username && !res.owner_linked) {
+              aiParts.push('So new groups can ask you first: open @' + res.bot_username + ' in Telegram as @' + res.owner_username + ' and tap Start.');
+            }
+            const aiNote = aiParts.length ? ' ' + aiParts.join(' ') : '';
+            if (res.warnings && res.warnings.length) {
+              return showStatus(false, 'Connected @' + res.bot_username + ', but: ' + res.warnings.join(' ') + aiNote, res.webhook_url || '');
+            }
+            const msg = 'Connected @' + res.bot_username + '! Add @' + res.bot_username + ' to your group and write @' + res.bot_username + ' hi there.' + aiNote;
+            showStatus(true, msg, res.webhook_url || '');
+          })
+          .withFailureHandler((err) => {
+            done();
+            showStatus(false, err && err.message ? err.message : String(err));
+          })
+          .connectBotConfig(data);
+      } else {
+        done();
+        showStatus(true, 'Preview mode: configuration validated.', 'https://script.google.com/macros/s/DEMO/exec?k=secret');
+      }
+    });
+
+    if (typeof google !== 'undefined' && google.script && google.script.run) {
+      google.script.run.withSuccessHandler((cfg) => {
+        if (!cfg) return;
+        if (cfg.bot_token_set) {
+          const tEl = document.getElementById('bot_token');
+          tEl.required = false;
+          tEl.placeholder = 'Saved ✓ (leave blank to keep)';
+        }
+        if (cfg.groq_key_set) {
+          document.getElementById('groq_key').placeholder = 'Saved ✓ (leave blank to keep)';
+        }
+        if (cfg.gemini_key_set) {
+          document.getElementById('gemini_key').placeholder = 'Saved ✓ (leave blank to keep)';
+        }
+        if (cfg.organiser_upi) document.getElementById('organiser_upi').value = cfg.organiser_upi;
+        if (cfg.owner_username) document.getElementById('owner_username').value = '@' + cfg.owner_username;
+        if (cfg.webapp_url) document.getElementById('webapp_url').value = cfg.webapp_url;
+        if (cfg.miniapp_url) document.getElementById('miniapp_url').value = cfg.miniapp_url;
+        if (cfg.pay_page_url) document.getElementById('pay_page_url').value = cfg.pay_page_url;
+        if (cfg.last_webhook_error) {
+          showStatus(false, 'Last webhook error: ' + cfg.last_webhook_error);
+        }
+      }).getConnectConfig();
+    }
+  </script>
+</body>
+</html>

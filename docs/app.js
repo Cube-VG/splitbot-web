@@ -564,7 +564,6 @@
       ok: true,
       group_id: groupId,
       actor_id: 'u_riya',
-      pro_enabled: true,
       pay_page_url: 'pay.html',
       settings: { title: 'Goa 🌴', simplify: true, nightly_summary: true, trip_mode: true, budget_paise: 4500000, base_currency: 'INR', kitty_holder_id: 'u_riya' },
       members: [
