@@ -6156,7 +6156,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.2.0-5f373fe';
+var LIB_VERSION = '4.2.0-5d5d614';
 
 function getVersion() {
   return LIB_VERSION;
