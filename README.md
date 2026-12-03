@@ -1,5 +1,7 @@
 # SplitBot
 
+[![Tests](https://github.com/Cube-VG/splitbot-web/actions/workflows/test.yml/badge.svg)](https://github.com/Cube-VG/splitbot-web/actions/workflows/test.yml)
+
 **A free, open-source Telegram bot that splits group expenses, like Splitwise, but inside your group chat.**
 It runs in a Google Sheet in your own Google account: no server, no app to install, nothing to pay.
 
