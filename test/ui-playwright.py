@@ -323,6 +323,8 @@ def main():
             assert "Split group expenses right inside Telegram" in text(page, "h1")
             page.goto(f"{page_base}/setup.html")
             assert "@BotFather" in text(page, "main")
+            assert page.get_attribute("#make-copy", "href").endswith("/copy")
+            assert page.locator("[data-copy-code]").count() == 2
             page.set_viewport_size(MOBILE)
             for path in ("index.html", "setup.html"):
                 page.goto(f"{page_base}/{path}")

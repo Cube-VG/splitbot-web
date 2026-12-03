@@ -19,18 +19,19 @@ SplitBot: Only 3 payments settle everything:
           Amit → Rahul ₹1,050 · Priya → Riya ₹2,300 · Amit → Riya ₹650   [Pay] [Why?]
 ```
 
-## Make your own SplitBot (about 10 minutes)
+## Make your own SplitBot (about 8 minutes)
 
 👉 **[Follow the step-by-step guide](https://cube-vg.github.io/splitbot-web/setup.html)**. It has copy buttons and links for every step, and it remembers where you stopped.
 
 You need a computer, Telegram and a Google account. No card, no coding.
 
 1. **Create a bot** in Telegram with [@BotFather](https://t.me/BotFather) (`/newbot`) and keep the token it gives you.
-2. **Create a [Google Sheet](https://sheets.new)** → **Extensions → Apps Script**.
-3. **Paste [`dist/SplitBot.gs`](dist/SplitBot.gs)** over everything in `Code.gs` and save. It's the whole bot in one file.
-4. **Deploy → New deployment → Web app**, with *Execute as: Me* and *Who has access: Anyone*. Google warns that the app isn't verified: click **Advanced → Go to SplitBot (unsafe)**. It's your own copy.
-5. **Reload the Sheet → Split → Connect bot & AI…**, paste the token, add your Telegram @username and a free [Groq key](https://console.groq.com/keys). Then click **Connect & Test Bot**.
-6. **Add the bot to your group.** Everyone taps **I'm in ✋**, and you're done.
+2. **[Make your copy of the SplitBot Sheet](https://docs.google.com/spreadsheets/d/1l6sCoCTVUmgUhzqAqsNgrlGGJRaAJUpIRo2Kl8kh4XU/copy)**. The bot comes inside it.
+3. In your copy, open **Extensions → Apps Script → Deploy → New deployment → Web app**, with *Execute as: Me* and *Who has access: Anyone*. Google warns that the app isn't verified: click **Advanced → Go to SplitBot (unsafe)**. It's your own copy.
+4. **Reload the Sheet → Split → Connect bot & AI…**, paste the token, add your Telegram @username and a free [Groq key](https://console.groq.com/keys). Then click **Connect & Test Bot**.
+5. **Add the bot to your group.** Everyone taps **I'm in ✋**, and you're done.
+
+Rather not copy a Sheet? Create one at [sheets.new](https://sheets.new), open **Extensions → Apps Script**, paste [`dist/SplitBot.gs`](dist/SplitBot.gs) over everything in `Code.gs`, save, and carry on from step 3.
 
 Stuck? **Split → Check Bot Status** in the Sheet fixes what it can and tells you the rest. The guide also has [answers to common problems](https://cube-vg.github.io/splitbot-web/setup.html#help).
 
@@ -53,7 +54,7 @@ Everything is free. There is no Pro tier.
 
 **Split → Check version** in your Sheet tells you when a newer SplitBot is out. To update (your data stays):
 
-1. Paste the new [`dist/SplitBot.gs`](dist/SplitBot.gs) over `Code.gs` and save.
+1. In your Sheet, open **Extensions → Apps Script**, paste the new [`dist/SplitBot.gs`](dist/SplitBot.gs) over everything in `Code.gs`, and save.
 2. **Deploy → Manage deployments → ✏️ → Version: New version → Deploy.** The address stays the same.
 3. Reload the Sheet and click **Split → Check Bot Status**. Both versions it shows must match.
 

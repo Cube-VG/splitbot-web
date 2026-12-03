@@ -44,6 +44,9 @@
     .faq details:first-of-type { border-block-start: 0; }
     .faq summary { cursor: pointer; font-weight: 600; }
     .faq details p, .faq details ul { margin-block: 0.5rem 0; }
+    .manual { margin-block-start: 1rem; padding-block-start: 0.75rem; border-block-start: 1px solid var(--sep); }
+    .manual summary { cursor: pointer; color: var(--muted, inherit); font-size: 0.92em; }
+    .manual[open] summary { margin-block-end: 0.25rem; }
     .finish { text-align: center; padding: 1.5rem 1.2rem; }
     input.inline { max-inline-size: 18rem; }
   </style>
@@ -69,13 +72,13 @@
       <h1 style="margin-top: 0.65rem;">Make your own SplitBot</h1>
       <p class="muted">Your own Telegram bot that keeps your group's expenses. It runs inside a Google Sheet in <strong>your</strong> Google account, so there is no server to rent, no app to install, and nobody else sees your group's money.</p>
       <ul class="need-list" aria-label="What you need">
-        <li>💻 A computer for steps 2–5</li>
+        <li>💻 A computer for steps 2–4</li>
         <li>✈️ Telegram on your phone</li>
         <li>🟢 A Google account (personal Gmail works best)</li>
         <li>💳 No card, no payment</li>
       </ul>
       <div class="note warn mobile-only" role="note" style="margin-top: 1rem;">
-        <strong>On a phone?</strong> Step 1 works here, but Google's script editor (steps 2–5) only works on a computer.
+        <strong>On a phone?</strong> Step 1 works here, but Google's script editor (steps 2–4) only works on a computer.
         <div class="step-actions" style="margin-top: 0.5rem;">
           <button type="button" class="btn sm" data-copy-text="https://cube-vg.github.io/splitbot-web/setup.html">Copy this page's link</button>
           <span class="copy-status" role="status"></span>
@@ -84,7 +87,7 @@
     </section>
 
     <div class="progress" aria-hidden="true">
-      <div class="progress-label"><span id="progress-text">0 of 6 steps done</span><button type="button" class="btn sm" id="reset-btn" style="min-block-size: 0; padding: 0 0.6rem;">Start over</button></div>
+      <div class="progress-label"><span id="progress-text">0 of 5 steps done</span><button type="button" class="btn sm" id="reset-btn" style="min-block-size: 0; padding: 0 0.6rem;">Start over</button></div>
       <div class="progress-bar"><span id="progress-fill"></span></div>
     </div>
 
@@ -100,9 +103,9 @@
             <li>Send <code>/newbot</code>.</li>
             <li>Send a name people will see, like <em>Goa Trip Money</em>.</li>
             <li>Send a username that ends in <code>bot</code>, like <code>goa_money_bot</code>.</li>
-            <li>BotFather replies with a <strong>token</strong> that looks like <code class="mono">7123456789:AAH4k…</code>. Keep that chat open; you paste the token in step 5.</li>
+            <li>BotFather replies with a <strong>token</strong> that looks like <code class="mono">7123456789:AAH4k…</code>. Keep that chat open; you paste the token in step 4.</li>
           </ol>
-          <div class="note" role="note">🔒 The token is the key to your bot. Only ever paste it into your own Sheet (step 5), never into a website or a chat.</div>
+          <div class="note" role="note">🔒 The token is the key to your bot. Only ever paste it into your own Sheet (step 4), never into a website or a chat.</div>
           <div class="field" style="margin-block: 0.75rem 0;">
             <label for="bot-username">Your bot's username (optional, makes the next steps personal)</label>
             <input id="bot-username" class="inline" type="text" placeholder="@goa_money_bot" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -117,55 +120,47 @@
       <!-- 2 -->
       <li class="step" data-step="2">
         <button type="button" class="step-head" aria-expanded="false" aria-controls="s2">
-          <span class="step-num" aria-hidden="true">2</span><span class="step-title">Make a Google Sheet and open its script editor</span><span class="step-time">1 min · computer</span>
+          <span class="step-num" aria-hidden="true">2</span><span class="step-title">Copy the SplitBot Sheet</span><span class="step-time">1 min · computer</span>
         </button>
         <div class="step-body" id="s2" hidden>
           <ol>
-            <li>Create a new Google Sheet with the button below and name it <strong>SplitBot</strong>. This Sheet is where your expenses are kept.</li>
-            <li>In the Sheet's menu, click <span class="ui">Extensions → Apps Script</span>. A new tab opens with a file called <code>Code.gs</code>.</li>
-            <li>At the top left, click <span class="ui">Untitled project</span> and rename it <strong>SplitBot</strong>. Google shows this name when it asks for permission in step 4.</li>
+            <li>Click <span class="ui">Make my copy</span> below, and sign in to Google if it asks.</li>
+            <li>Google asks <em>“Copy document?”</em> and says the Apps Script file will be copied too. Click <span class="ui">Make a copy</span>.</li>
+            <li>Your own Sheet opens, with SplitBot already inside. This is where your group's expenses are kept, and only you can see it.</li>
           </ol>
           <div class="step-actions">
-            <a class="btn primary" href="https://sheets.new" target="_blank" rel="noopener">Create a Google Sheet</a>
+            <a class="btn primary" id="make-copy" href="https://docs.google.com/spreadsheets/d/1l6sCoCTVUmgUhzqAqsNgrlGGJRaAJUpIRo2Kl8kh4XU/copy" target="_blank" rel="noopener">Make my copy</a>
             <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
           </div>
+          <details class="manual" id="manual">
+            <summary>Copy didn't work? Set it up by pasting the code instead</summary>
+            <ol>
+              <li>Create a new Google Sheet (<a href="https://sheets.new" target="_blank" rel="noopener">sheets.new</a>) and name it <strong>SplitBot</strong>.</li>
+              <li>Click <span class="ui">Extensions → Apps Script</span>. At the top left, rename <span class="ui">Untitled project</span> to <strong>SplitBot</strong>.</li>
+              <li>Click <span class="ui">Copy SplitBot code</span> below. In <code>Code.gs</code>, select everything (<span class="kbd">Ctrl</span>+<span class="kbd">A</span>, or <span class="kbd">⌘</span>+<span class="kbd">A</span> on a Mac), paste, and save with <span class="kbd">Ctrl</span>+<span class="kbd">S</span> (<span class="kbd">⌘</span>+<span class="kbd">S</span>).</li>
+            </ol>
+            <div class="step-actions">
+              <button type="button" class="btn" data-copy-code>Copy SplitBot code</button>
+              <a class="btn" href="https://github.com/Cube-VG/splitbot-web/blob/main/dist/SplitBot.gs" target="_blank" rel="noopener">Open the file instead</a>
+              <span class="copy-status" role="status"></span>
+            </div>
+            <p class="hint code-version"></p>
+          </details>
         </div>
       </li>
 
       <!-- 3 -->
       <li class="step" data-step="3">
         <button type="button" class="step-head" aria-expanded="false" aria-controls="s3">
-          <span class="step-num" aria-hidden="true">3</span><span class="step-title">Paste the SplitBot code</span><span class="step-time">1 min · computer</span>
+          <span class="step-num" aria-hidden="true">3</span><span class="step-title">Switch it on (deploy)</span><span class="step-time">2 min · computer</span>
         </button>
         <div class="step-body" id="s3" hidden>
-          <ol>
-            <li>Click <span class="ui">Copy SplitBot code</span> below. It copies the whole bot (one file).</li>
-            <li>In the Apps Script tab, click inside <code>Code.gs</code>, select everything with <span class="kbd">Ctrl</span>+<span class="kbd">A</span> (<span class="kbd">⌘</span>+<span class="kbd">A</span> on a Mac), and paste with <span class="kbd">Ctrl</span>+<span class="kbd">V</span> (<span class="kbd">⌘</span>+<span class="kbd">V</span>).</li>
-            <li>Save with <span class="kbd">Ctrl</span>+<span class="kbd">S</span> (<span class="kbd">⌘</span>+<span class="kbd">S</span>). Its first lines should now read <code>SplitBot — All-in-One Google Sheet Apps Script bundle</code>.</li>
-          </ol>
-          <div class="step-actions">
-            <button type="button" class="btn primary" id="copy-code">Copy SplitBot code</button>
-            <a class="btn" id="open-code" href="https://github.com/Cube-VG/splitbot-web/blob/main/dist/SplitBot.gs" target="_blank" rel="noopener">Open the file instead</a>
-            <span class="copy-status" id="copy-code-status" role="status"></span>
-          </div>
-          <p class="hint" id="code-version"></p>
-          <div class="step-actions">
-            <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
-          </div>
-        </div>
-      </li>
-
-      <!-- 4 -->
-      <li class="step" data-step="4">
-        <button type="button" class="step-head" aria-expanded="false" aria-controls="s4">
-          <span class="step-num" aria-hidden="true">4</span><span class="step-title">Switch it on (deploy)</span><span class="step-time">2 min · computer</span>
-        </button>
-        <div class="step-body" id="s4" hidden>
           <p>This gives your bot an address Telegram can send messages to.</p>
           <ol>
-            <li>In Apps Script, click the blue <span class="ui">Deploy</span> button (top right) → <span class="ui">New deployment</span>.</li>
+            <li>In your Sheet, click <span class="ui">Extensions → Apps Script</span>. A tab opens with the SplitBot code.</li>
+            <li>Click the blue <span class="ui">Deploy</span> button (top right) → <span class="ui">New deployment</span>.</li>
             <li>Click the ⚙️ gear next to <span class="ui">Select type</span> → <span class="ui">Web app</span>.</li>
-            <li>Set <span class="ui">Execute as: Me</span> and <span class="ui">Who has access: Anyone</span>. Then click <span class="ui">Deploy</span>.</li>
+            <li>Make sure it says <span class="ui">Execute as: Me</span> and <span class="ui">Who has access: Anyone</span>. Then click <span class="ui">Deploy</span>.</li>
             <li>Click <span class="ui">Authorize access</span> and choose your Google account.</li>
             <li>Google says <em>“Google hasn't verified this app”</em>. Click <span class="ui">Advanced</span> → <span class="ui">Go to SplitBot (unsafe)</span>.</li>
             <li>If you see checkboxes, tick <span class="ui">Select all</span>, then click <span class="ui">Continue</span> or <span class="ui">Allow</span>.</li>
@@ -179,12 +174,12 @@
         </div>
       </li>
 
-      <!-- 5 -->
-      <li class="step" data-step="5">
-        <button type="button" class="step-head" aria-expanded="false" aria-controls="s5">
-          <span class="step-num" aria-hidden="true">5</span><span class="step-title">Connect your bot (and AI)</span><span class="step-time">3 min · computer</span>
+      <!-- 4 -->
+      <li class="step" data-step="4">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s4">
+          <span class="step-num" aria-hidden="true">4</span><span class="step-title">Connect your bot (and AI)</span><span class="step-time">3 min · computer</span>
         </button>
-        <div class="step-body" id="s5" hidden>
+        <div class="step-body" id="s4" hidden>
           <ol>
             <li>Go back to the Sheet's tab and <strong>reload the page</strong>. After a few seconds a <span class="ui">Split</span> menu appears next to <span class="ui">Help</span>.</li>
             <li>Click <span class="ui">Split → Connect bot &amp; AI…</span>.</li>
@@ -200,19 +195,19 @@
             <a class="btn" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free Gemini key</a>
             <a class="btn personal-bot-link" href="https://t.me/BotFather" target="_blank" rel="noopener" hidden>Open your bot</a>
           </div>
-          <div class="note" role="note">No <span class="ui">Split</span> menu? Wait 10 seconds and reload again. Still nothing? In Apps Script, check you saved (step 3).</div>
+          <div class="note" role="note">No <span class="ui">Split</span> menu? Wait 10 seconds and reload again. Still nothing? Open <span class="ui">Extensions → Apps Script</span> and check the SplitBot code is there and saved.</div>
           <div class="step-actions">
             <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
           </div>
         </div>
       </li>
 
-      <!-- 6 -->
-      <li class="step" data-step="6">
-        <button type="button" class="step-head" aria-expanded="false" aria-controls="s6">
-          <span class="step-num" aria-hidden="true">6</span><span class="step-title">Add it to your group and say hi</span><span class="step-time">1 min · phone</span>
+      <!-- 5 -->
+      <li class="step" data-step="5">
+        <button type="button" class="step-head" aria-expanded="false" aria-controls="s5">
+          <span class="step-num" aria-hidden="true">5</span><span class="step-title">Add it to your group and say hi</span><span class="step-time">1 min · phone</span>
         </button>
-        <div class="step-body" id="s6" hidden>
+        <div class="step-body" id="s5" hidden>
           <ol>
             <li>In your Telegram group: tap the group name → <span class="ui">Add members</span> → search for <span class="personal-bot">your bot</span>.</li>
             <li>The bot posts an <span class="ui">I'm in ✋</span> button. Everyone taps it once.</li>
@@ -239,10 +234,16 @@
       <h2>Updating to a new version</h2>
       <p>New versions are listed on <a href="https://github.com/Cube-VG/splitbot-web/commits/main" rel="noopener">GitHub</a>. <span class="ui">Split → Check version</span> in your Sheet also tells you when one is out. Updating keeps all your data.</p>
       <ol>
-        <li>Copy the new code (step 3), paste it over everything in <code>Code.gs</code>, and save.</li>
+        <li>Click <span class="ui">Copy the latest code</span> below. In your Sheet, open <span class="ui">Extensions → Apps Script</span>, paste it over everything in <code>Code.gs</code>, and save.</li>
         <li><span class="ui">Deploy → Manage deployments</span> → ✏️ (pencil) → <span class="ui">Version: New version</span> → <span class="ui">Deploy</span>. The address stays the same.</li>
         <li>Reload the Sheet and click <span class="ui">Split → Check Bot Status</span>. Both version numbers it shows should match.</li>
       </ol>
+      <div class="step-actions">
+        <button type="button" class="btn" data-copy-code>Copy the latest code</button>
+        <a class="btn" href="https://github.com/Cube-VG/splitbot-web/blob/main/dist/SplitBot.gs" target="_blank" rel="noopener">Open the file instead</a>
+        <span class="copy-status" role="status"></span>
+      </div>
+      <p class="hint code-version"></p>
       <p class="hint">Saving alone isn't enough: the bot keeps running the last deployed version until you create a new one.</p>
     </section>
 
@@ -287,7 +288,7 @@
   <script>
     (function () {
       var CODE_URL = 'https://raw.githubusercontent.com/Cube-VG/splitbot-web/main/dist/SplitBot.gs';
-      var KEY = 'splitbot-setup-v1';
+      var KEY = 'splitbot-setup-v2';
       var codeText = null;
       var codePromise = null;
       var saved = {};
@@ -301,7 +302,6 @@
         var head = step.querySelector('.step-head');
         head.setAttribute('aria-expanded', open ? 'true' : 'false');
         step.querySelector('.step-body').hidden = !open;
-        if (open && step.dataset.step === '3') loadCode();
       }
       function render() {
         var n = 0;
@@ -311,7 +311,7 @@
           s.querySelector('.step-num').textContent = d ? '✓' : s.dataset.step;
           var b = s.querySelector('.done-btn');
           b.setAttribute('aria-pressed', d ? 'true' : 'false');
-          b.textContent = d ? '✓ Done' : (s.dataset.step === '6' ? 'Done' : 'Done, next step');
+          b.textContent = d ? '✓ Done' : (s === steps[steps.length - 1] ? 'Done' : 'Done, next step');
           if (d) n++;
         });
         document.getElementById('progress-text').textContent = n + ' of ' + steps.length + ' steps done';
@@ -374,8 +374,8 @@
         });
       });
 
-      // The code is fetched when step 3 opens, so the copy can happen inside the click (Safari needs that).
-      var codeStatus = document.getElementById('copy-code-status');
+      // The code is fetched on first hover, focus or open, so the copy can still
+      // happen inside the click (Safari needs that).
       function loadCode() {
         if (codePromise) return codePromise;
         codePromise = fetch(CODE_URL, { cache: 'no-cache' }).then(function (r) {
@@ -385,23 +385,31 @@
           codeText = t;
           var m = t.match(/var LIB_VERSION = '([^']+)'/);
           var lines = t.split('\n').length;
-          document.getElementById('code-version').textContent = 'Latest version' + (m ? ' ' + m[1] : '') + ' · ' + lines.toLocaleString() + ' lines · one file';
+          document.querySelectorAll('.code-version').forEach(function (el) {
+            el.textContent = 'Latest version' + (m ? ' ' + m[1] : '') + ' · ' + lines.toLocaleString() + ' lines · one file';
+          });
           return t;
         });
         codePromise.catch(function () { codePromise = null; });
         return codePromise;
       }
-      document.getElementById('copy-code').addEventListener('click', function () {
-        var done = function () { flash(codeStatus, true, '✓ Copied. Now paste it into Code.gs.'); };
-        var fail = function () { flash(codeStatus, false, 'Couldn’t copy here. Use “Open the file instead”, then the copy button at the top of the file.'); };
-        if (codeText !== null) return navigator.clipboard.writeText(codeText).then(done, fail);
-        flash(codeStatus, true, 'Fetching…');
-        loadCode();
-        if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
-          var blob = codePromise.then(function (t) { return new Blob([t], { type: 'text/plain' }); });
-          return navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(done, fail);
-        }
-        codePromise.then(function (t) { return navigator.clipboard.writeText(t); }).then(done, fail);
+      document.getElementById('manual').addEventListener('toggle', function () { if (this.open) loadCode(); });
+      document.querySelectorAll('[data-copy-code]').forEach(function (btn) {
+        var st = btn.parentElement.querySelector('.copy-status');
+        btn.addEventListener('pointerenter', loadCode);
+        btn.addEventListener('focus', loadCode);
+        btn.addEventListener('click', function () {
+          var done = function () { flash(st, true, '✓ Copied. Now paste it into Code.gs.'); };
+          var fail = function () { flash(st, false, 'Couldn’t copy here. Use “Open the file instead”, then the copy button at the top of the file.'); };
+          if (codeText !== null) return navigator.clipboard.writeText(codeText).then(done, fail);
+          flash(st, true, 'Fetching…');
+          loadCode();
+          if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+            var blob = codePromise.then(function (t) { return new Blob([t], { type: 'text/plain' }); });
+            return navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(done, fail);
+          }
+          codePromise.then(function (t) { return navigator.clipboard.writeText(t); }).then(done, fail);
+        });
       });
 
       render();
