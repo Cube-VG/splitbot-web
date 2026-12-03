@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Pay with UPI | SplitBot</title>
+  <script>
+    // Follow the phone's light/dark setting, like the Mini App does.
+    if (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.setAttribute('data-scheme', 'dark');
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a href="#main" class="skip-link visually-hidden">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><span class="logo-mark sm" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M11 4.6a7.4 7.4 0 0 0 0 14.8zM13 4.6a7.4 7.4 0 0 1 0 14.8z"/></svg></span>SplitBot</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="app.html?demo=1">Mini App</a>
+        <a href="setup.html">Setup Guide</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell narrow" tabindex="-1">
+    <section class="card">
+      <p class="pill">UPI Settlement</p>
+      <h1 id="pay-title">Pay with UPI</h1>
+      <p id="pay-note" class="muted"></p>
+      <p id="pay-error" class="form-error" role="alert" hidden></p>
+
+      <div class="grid-cards" style="margin-block: 1rem;">
+        <a id="btn-gpay" class="btn primary block" href="#">Pay with Google Pay</a>
+        <a id="btn-phonepe" class="btn block" href="#">Pay with PhonePe</a>
+        <a id="btn-paytm" class="btn block" href="#">Pay with Paytm</a>
+        <a id="btn-upi" class="btn block" href="#">Open any UPI app</a>
+      </div>
+
+      <p class="hint" style="margin-block-end: 0.75rem;">
+        On iPhone or if your UPI app blocks pre-filled amounts, copy the UPI ID and amount below and pay directly:
+      </p>
+
+      <div class="card inset" style="margin-block-end: 0.75rem;">
+        <div class="row-between" style="margin-block-end: 0.6rem;">
+          <div>
+            <div class="hint">UPI ID</div>
+            <strong id="upi-val" class="mono">rahul@okicici</strong>
+          </div>
+          <span class="copy">
+            <button type="button" class="copy-button sm" command="--copy" commandfor="upi-val" aria-label="Copy UPI ID">Copy UPI ID</button>
+            <span class="tip" role="status"></span>
+          </span>
+        </div>
+
+        <div class="row-between" style="margin-block-end: 0.6rem;">
+          <div>
+            <div class="hint">Amount (INR)</div>
+            <strong id="amt-val" class="mono">1050</strong>
+          </div>
+          <span class="copy">
+            <button type="button" class="copy-button sm" command="--copy" commandfor="amt-val" aria-label="Copy amount">Copy amount</button>
+            <span class="tip" role="status"></span>
+          </span>
+        </div>
+
+        <div class="row-between">
+          <div style="min-inline-size: 0;">
+            <div class="hint">UPI ID + amount</div>
+            <strong id="combo-val" class="mono" style="overflow-wrap: anywhere;">rahul@okicici — ₹1,050</strong>
+          </div>
+          <span class="copy">
+            <button type="button" class="copy-button sm" command="--copy" commandfor="combo-val" aria-label="Copy UPI ID and amount">Copy both</button>
+            <span class="tip" role="status"></span>
+          </span>
+        </div>
+      </div>
+
+      <div id="missing-upi-box" class="field" hidden>
+        <label for="manual-upi">Receiver UPI ID (not saved yet)</label>
+        <span id="manual-upi-hint" class="hint">Ask them for their UPI ID and enter it here to generate app buttons.</span>
+        <input id="manual-upi" type="text" inputmode="email" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="manual-upi-hint" placeholder="friend@okicici">
+      </div>
+
+      <div class="row-actions">
+        <a id="wa-share" class="btn good block" href="#" target="_blank" rel="noopener">Share payment link on WhatsApp</a>
+      </div>
+      <p class="hint" style="margin-top: 0.75rem;">After paying, tell the receiver. They mark it as received in SplitBot, or tap <strong>👍 Got it</strong> on the payment message in Telegram.</p>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    // Opened with no parameters at all = the public demo from index/setup pages.
+    const isDemo = !['to', 'pa', 'am', 'tn', 'from'].some((k) => params.has(k));
+    const toName = params.get('to') || (isDemo ? 'Rahul' : 'your friend');
+    const fromName = params.get('from') || '';
+    const amount = Math.round(Number(params.get('am') || (isDemo ? 1050 : NaN)) * 100) / 100;
+    const amountOk = isFinite(amount) && amount > 0;
+    const note = (params.get('tn') || 'Group split').slice(0, 80);
+    const UPI_RE = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z][a-zA-Z0-9.\-]{1,64}$/;
+    let pa = (params.get('pa') || (isDemo ? 'rahul@okicici' : '')).trim();
+
+    const amountText = amountOk ? amount.toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '?';
+    // NPCI amount format: plain decimal, at most 2 places, no grouping.
+    const amParam = amountOk ? (Number.isInteger(amount) ? String(amount) : amount.toFixed(2)) : '';
+    document.getElementById('pay-title').textContent = `Pay ₹${amountText} to ${toName}`;
+    document.getElementById('pay-note').textContent = (fromName ? `${fromName} → ${toName} · ` : '') + `For: ${note}`;
+    if (!amountOk) {
+      const err = document.getElementById('pay-error');
+      err.textContent = 'This payment link has no valid amount. Ask for a fresh link from the group.';
+      err.hidden = false;
+    }
+
+    // upi://pay?pa=..&pn=..&am=..&cu=INR&tn=.. with %20 for spaces (some UPI apps show '+'
+    // literally) and a literal '@' in the VPA.
+    function enc(v) {
+      return encodeURIComponent(String(v)).replace(/%40/g, '@');
+    }
+    function upiQuery(upiId) {
+      return [['pa', upiId], ['pn', toName], ['am', amParam], ['cu', 'INR'], ['tn', note]]
+        .map(([k, v]) => k + '=' + enc(v)).join('&');
+    }
+
+    // Share link = this page without the URL hash (inside Telegram the hash carries
+    // #tgWebAppData, the user's login token, which must never be forwarded).
+    function shareUrl(upiId) {
+      const u = new URL(location.href);
+      u.hash = '';
+      if (upiId) u.searchParams.set('pa', upiId);
+      return u.href;
+    }
+
+    function setLink(id, href) {
+      const a = document.getElementById(id);
+      if (href) {
+        a.href = href;
+        a.removeAttribute('aria-disabled');
+        a.removeAttribute('tabindex');
+      } else {
+        a.removeAttribute('href');
+        a.setAttribute('aria-disabled', 'true');
+        a.setAttribute('tabindex', '-1');
+      }
+    }
+
+    function buildUpiLinks(upiId) {
+      const valid = UPI_RE.test(upiId) && amountOk;
+      const q = upiQuery(upiId);
+      setLink('btn-gpay', valid ? 'tez://upi/pay?' + q : '');
+      setLink('btn-phonepe', valid ? 'phonepe://pay?' + q : '');
+      setLink('btn-paytm', valid ? 'paytmmp://pay?' + q : '');
+      setLink('btn-upi', valid ? 'upi://pay?' + q : '');
+
+      document.getElementById('upi-val').textContent = upiId || 'Not set yet';
+      document.getElementById('amt-val').textContent = amountOk ? amParam : '?';
+      document.getElementById('combo-val').textContent = (upiId ? upiId + ' — ' : '') + '₹' + amountText;
+      document.querySelector('button[commandfor="upi-val"]').disabled = !upiId;
+      document.querySelector('button[commandfor="amt-val"]').disabled = !amountOk;
+
+      const waText = `Hi ${fromName || toName}, here is the ₹${amountText} split payment for ${note} to ${toName}` +
+        `${upiId ? ' (UPI: ' + upiId + ')' : ''}: ${shareUrl(UPI_RE.test(upiId) ? upiId : '')}`;
+      document.getElementById('wa-share').href = 'https://wa.me/?text=' + encodeURIComponent(waText);
+    }
+
+    if (!UPI_RE.test(pa)) {
+      document.getElementById('missing-upi-box').hidden = false;
+      document.getElementById('manual-upi').value = pa;
+      document.getElementById('manual-upi').addEventListener('input', (e) => {
+        buildUpiLinks(e.target.value.trim());
+      });
+    }
+    buildUpiLinks(pa);
+
+    let lastMsg = '';
+    const copyTimers = new WeakMap();
+    function reportCopy(btn, ok) {
+      const tip = btn.nextElementSibling;
+      clearTimeout(copyTimers.get(btn));
+      btn.removeAttribute('data-copied');
+      btn.removeAttribute('data-failed');
+      let msg = ok ? 'Copied' : 'Copy failed';
+      if (msg === lastMsg) msg += '\u00A0';
+      lastMsg = msg;
+      tip.textContent = '';
+      btn.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+      requestAnimationFrame(() => { tip.textContent = msg; });
+      copyTimers.set(btn, setTimeout(() => {
+        btn.removeAttribute('data-copied');
+        btn.removeAttribute('data-failed');
+        tip.textContent = '';
+      }, 2000));
+    }
+
+    function legacyCopy(text) {
+      const prev = document.activeElement;
+      const ta = Object.assign(document.createElement('textarea'), { value: text });
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+      document.body.append(ta);
+      ta.select();
+      try { return document.execCommand('copy'); }
+      finally { ta.remove(); prev?.focus({ preventScroll: true }); }
+    }
+
+    async function doCopy(btn, target) {
+      const text = target.innerText.trim();
+      if (!text) return;
+      try {
+        if (navigator.clipboard) await navigator.clipboard.writeText(text);
+        else if (!legacyCopy(text)) throw new Error('Copy failed');
+        reportCopy(btn, true);
+      } catch {
+        if (legacyCopy(text)) reportCopy(btn, true);
+        else reportCopy(btn, false);
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', (e) => {
+        if (e.command === '--copy') doCopy(e.source, e.target);
+      }, true);
+    } else {
+      document.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[command="--copy"]');
+        if (!btn) return;
+        const target = document.getElementById(btn.getAttribute('commandfor'));
+        if (target) doCopy(btn, target);
+      });
+    }
+  </script>
+</body>
+</html>

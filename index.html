@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SplitBot | Split Group Expenses Inside Telegram</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a href="#main" class="skip-link visually-hidden">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">SplitBot</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#how-it-works">How it works</a>
+        <a href="#pricing">Free vs Pro</a>
+        <a href="setup.html">5-Min Setup</a>
+        <a class="btn primary sm" href="app.html?demo=1">Open Demo App</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="card" style="padding: 1.75rem 1.35rem;">
+      <span class="pill good">No app install · ₹0 server cost · Your Google Sheet</span>
+      <h1 style="margin-top: 0.65rem;">Split group expenses right inside Telegram.</h1>
+      <p class="muted" style="font-size: 1.05rem; max-inline-size: 62ch;">
+        Chat as usual. Tell the bot what you spent by text, Hinglish voice note, or bill photo.
+        It simplifies debts, explains the maths with a <strong>Why?</strong> button, and nudges friends with one-tap UPI links.
+      </p>
+      <div class="row-actions" style="margin-top: 1.1rem;">
+        <a class="btn primary" href="setup.html">Set Up in 5 Minutes</a>
+        <a class="btn" href="app.html?demo=1">Try Goa Trip Mini App</a>
+        <a class="btn" href="pay.html?to=Rahul&pa=rahul@okicici&am=1050&tn=Goa+trip">See UPI Pay Page</a>
+      </div>
+    </section>
+
+    <section class="card" id="how-it-works">
+      <h2>What it feels like: a Goa trip, start to finish</h2>
+      <div class="chat-box" aria-label="Goa trip example in Telegram">
+        <div class="bubble bot">
+          Hi! I keep the trip's money straight. Tap "I'm in" so I know you.
+          <div class="bubble-btns"><span class="bubble-chip">I'm in ✋</span></div>
+        </div>
+        <div class="bubble user"><strong>Rahul:</strong> @splitbot dinner 2400 I paid, everyone except Amit</div>
+        <div class="bubble bot">
+          ✅ Dinner ₹2,400, paid by Rahul, split by Rahul, Priya and Riya (₹800 each)
+          <div class="bubble-btns"><span class="bubble-chip">Undo</span><span class="bubble-chip">Edit</span></div>
+        </div>
+        <div class="bubble user"><strong>Priya:</strong> 🎤 <em>"cab 600 maine diya, sab mein"</em></div>
+        <div class="bubble bot">
+          ✅ Cab ₹600, paid by Priya, split 4 ways (₹150 each)
+          <div class="bubble-btns"><span class="bubble-chip">Undo</span><span class="bubble-chip">Edit</span></div>
+        </div>
+        <div class="bubble user"><strong>Amit:</strong> 📷 <em>(photo of restaurant bill)</em> @splitbot</div>
+        <div class="bubble bot">
+          🧾 Bill ₹3,150 from Fisherman's Wharf. Who had what?
+          <div class="bubble-btns"><span class="bubble-chip">Tap your items</span></div>
+        </div>
+        <div class="bubble user"><strong>Riya:</strong> @splitbot settle up</div>
+        <div class="bubble bot">
+          Trip closed. Total spent: ₹38,400. Only 3 payments settle everything:<br>
+          Amit → Rahul ₹1,050 · Priya → Riya ₹2,300 · Amit → Riya ₹650
+          <div class="bubble-btns"><span class="bubble-chip">Pay</span><span class="bubble-chip">Why?</span><span class="bubble-chip">👍 Got it</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Why organisers switch from Splitwise</h2>
+      <table class="data-table">
+        <caption>Comparison of SplitBot and Splitwise</caption>
+        <thead>
+          <tr>
+            <th scope="col">Pain point</th>
+            <th scope="col">What SplitBot does</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Daily expense limits &amp; wait timers</td>
+            <td><strong>Unlimited forever, ₹0 ads.</strong> Runs in your own Google Apps Script + Sheet.</td>
+          </tr>
+          <tr>
+            <td>"Why do I owe her?!" after simplifying</td>
+            <td>Every simplified payment has a <strong>Why?</strong> button explaining the exact chain, plus <code>simplify off</code>.</td>
+          </tr>
+          <tr>
+            <td>Friends won't install another app</td>
+            <td>Lives in Telegram. Non-Telegram members get a ready-made WhatsApp message + UPI link.</td>
+          </tr>
+          <tr>
+            <td>Awkwardly chasing friends for money</td>
+            <td>Bot sends private Telegram reminders 2 days after settling up; receiver taps 👍 to confirm.</td>
+          </tr>
+          <tr>
+            <td>Old group balances stuck elsewhere</td>
+            <td>Import Splitwise CSV exports directly; export everything back to CSV anytime.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="grid-cards" id="pricing">
+      <article class="card">
+        <span class="pill good">Free · ₹0 forever</span>
+        <h2 style="margin-top: 0.5rem;">Core Telegram Bot + Mini App</h2>
+        <ul>
+          <li>Unlimited expenses, groups, and members</li>
+          <li>Simple text format (equal, except, exact, shares, %)</li>
+          <li>Simplified debts + "Why?" explainer</li>
+          <li>UPI pay page (GPay, PhonePe, Paytm + Copy fallback)</li>
+          <li>👍 Payment confirmations, Undo &amp; Edit</li>
+          <li>Recurring expenses, reminders, nightly summary, CSV import/export</li>
+        </ul>
+      </article>
+      <article class="card" style="border-color: var(--accent);">
+        <span class="pill">Pro · ₹299 once per organiser</span>
+        <h2 style="margin-top: 0.5rem;">AI + Trip Mode (with your free Gemini key)</h2>
+        <ul>
+          <li>🎤 Voice notes in any language, including Hinglish</li>
+          <li>📷 Bill photos with interactive "Tap your items" splitting</li>
+          <li>📲 Forwarded GPay / PhonePe / Paytm UPI screenshots</li>
+          <li>✈️ Trip mode: 80% budget alerts, shared kitty, active days, standing rules ("Amit doesn't drink")</li>
+          <li>💱 Multi-currency conversion &amp; natural Q&amp;A ("how much on food?")</li>
+          <li>🎨 Monthly report &amp; shareable end-of-trip summary card</li>
+        </ul>
+      </article>
+    </section>
+
+    <section class="card">
+      <h2>Honest limits</h2>
+      <ul>
+        <li><strong>Telegram-first:</strong> Friends who aren't on Telegram get a WhatsApp share message with a pay link instead of live chat logging.</li>
+        <li><strong>Bot privacy:</strong> Reply to a bot message or tag <code>@bot</code> in groups (or disable privacy in @BotFather to hear every voice note).</li>
+        <li><strong>iPhone UPI links:</strong> iOS has no system UPI picker, so the pay page shows GPay, PhonePe, Paytm buttons plus an always-visible "Copy UPI ID + amount" fallback.</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,3043 @@
+/* SplitBot Mini App. Vanilla JS, no build step.
+ *
+ * Data flow: `server` is the last state the API (or the on-device demo store) returned.
+ * `ops` are changes the user made that the server has not answered yet. `state` is what
+ * the screen shows: server + pending ops, recomputed locally, so every change appears
+ * the moment it is made and rolls back if the server says no.
+ */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const initData = (tg && tg.initData) || '';
+  const inTelegram = Boolean(initData);
+  const reduceMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const motionOff = () => reduceMQ.matches;
+
+  // ---------------------------------------------------------------- Opening context
+
+  const params = new URLSearchParams(location.search);
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const apiUrl = (params.get('api') || '').trim();
+  const isDemoQuery = params.get('demo') === '1';
+  const startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) ||
+    params.get('tgWebAppStartParam') || hashParams.get('tgWebAppStartParam') || '';
+  const START_RE = /^g(n?)(\d+)(?:_(r)|_(e|b)_([A-Za-z0-9_-]+))?$/;
+
+  // startapp payload from the bot: g<digits> (gn = negative id), optional _r (report), _e_<id>, _b_<id>.
+  function parseStart(sp) {
+    const m = START_RE.exec(sp || '');
+    if (!m) return null;
+    const route = m[3] ? { report: true } : m[4] === 'e' ? { edit: m[5] } : m[4] === 'b' ? { bill: m[5] } : null;
+    return { group: (m[1] ? '-' : '') + m[2], route };
+  }
+  const start = parseStart(startParam);
+  const isDemo = !apiUrl && (!inTelegram || isDemoQuery);
+  const groupId = params.get('group') || (start && start.group) || (isDemo ? 'goa_demo' : '');
+  const tgUserId = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || 'anon';
+
+  function routeFromUrl() {
+    const h = new URLSearchParams(location.hash.replace(/^#/, ''));
+    if (h.get('edit')) return { edit: h.get('edit') };
+    if (h.get('bill')) return { bill: h.get('bill') };
+    if (h.has('report')) return { report: true };
+    return null;
+  }
+  let pendingRoute = routeFromUrl() || (start && start.route) || null;
+
+  // ---------------------------------------------------------------- Formatting
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  const fmtCache = {};
+  function fmt(paise, cur) {
+    cur = cur || baseCur();
+    const v = Math.abs(Math.round(Number(paise) || 0));
+    const whole = v % 100 === 0;
+    const key = cur + (whole ? '0' : '2');
+    let f = fmtCache[key];
+    if (!f) {
+      try {
+        f = new Intl.NumberFormat('en-IN', { style: 'currency', currency: cur, minimumFractionDigits: whole ? 0 : 2, maximumFractionDigits: whole ? 0 : 2 });
+      } catch (err) {
+        f = { format: (n) => cur + ' ' + n.toFixed(whole ? 0 : 2) };
+      }
+      fmtCache[key] = f;
+    }
+    return f.format(v / 100);
+  }
+  const fmtR = (rupees, cur) => fmt(Math.round(Number(rupees) * 100), cur);
+  const toInput = (paise) => (Math.round(paise) / 100).toFixed(2).replace(/\.00$/, '');
+  const plural = (n, one, many) => n + ' ' + (n === 1 ? one : (many || one + 's'));
+
+  function tsOf(ts) {
+    if (typeof ts === 'number') return ts;
+    const n = Number(ts);
+    if (isFinite(n) && n > 0) return n;
+    const d = Date.parse(ts);
+    return isFinite(d) ? d : 0;
+  }
+  const monthFmt = new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric' });
+  const monFmt = new Intl.DateTimeFormat('en-IN', { month: 'short' });
+  const longDate = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  const timeFmt = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit' });
+
+  const AV_COLORS = ['#5753d6', '#0b7a75', '#c2410c', '#b4235a', '#1d6fb8', '#6d4bd1', '#2f7d32', '#8a5a00', '#9c2fb0', '#00796b'];
+  function hashStr(s) {
+    let h = 0;
+    for (const ch of String(s)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    return h;
+  }
+  function initials(name) {
+    const words = String(name || '?').trim().split(/\s+/).filter(Boolean);
+    const first = (w) => Array.from(w)[0] || '';
+    return ((first(words[0] || '?') + (words.length > 1 ? first(words[words.length - 1]) : '')).toUpperCase()) || '?';
+  }
+  function avatar(id, size) {
+    return `<span class="av${size ? ' ' + size : ''}" style="--av:${AV_COLORS[hashStr(id) % AV_COLORS.length]}" aria-hidden="true">${esc(initials(rawName(id)))}</span>`;
+  }
+
+  const CATS = {
+    food: { label: 'Food', icon: 'i-food' },
+    drinks: { label: 'Drinks', icon: 'i-drinks' },
+    travel: { label: 'Travel', icon: 'i-car' },
+    stay: { label: 'Stay', icon: 'i-home' },
+    bills: { label: 'Bills', icon: 'i-bolt' },
+    general: { label: 'General', icon: 'i-receipt' }
+  };
+  // Same keyword table as the bot's parser (gas-lib/04_Parser.js), so the app guesses alike.
+  const CATEGORY_RULES = [
+    { cat: 'drinks', re: /\b(drinks?|beer|wine|whiskey|whisky|rum|vodka|gin|tequila|alcohol|booze|bar|pub|club|cocktail|shots?|bira|kingfisher|old monk)\b/i },
+    { cat: 'food', re: /\b(dinner|lunch|breakfast|brunch|food|meal|snacks?|coffee|tea|chai|pizza|burger|biryani|restaurant|cafe|zomato|swiggy|thali|buffet|ice\s*cream|dessert|maggi)\b/i },
+    { cat: 'travel', re: /\b(cab|taxi|uber|ola|rapido|auto|rickshaw|bus|train|flight|metro|fuel|petrol|diesel|toll|parking|ferry|scooter|scooty|bike|rental|car|rick)\b/i },
+    { cat: 'stay', re: /\b(hotel|room|stay|airbnb|hostel|villa|resort|lodge|rent|flat|house)\b/i },
+    { cat: 'bills', re: /\b(wifi|wi-fi|internet|broadband|electricity|power|water|gas|netflix|spotify|prime|maid|cook|grocer(?:y|ies)|blinkit|zepto|instamart)\b/i }
+  ];
+  function guessCategory(desc) {
+    for (const r of CATEGORY_RULES) if (r.re.test(desc || '')) return r.cat;
+    return 'general';
+  }
+  const catOf = (c) => (CATS[c] ? c : 'general');
+  const catLabel = (c) => (CATS[c] ? CATS[c].label : String(c || 'General').replace(/^./, (x) => x.toUpperCase()));
+  const catTile = (c, extra) => `<span class="cat-tile cat-${catOf(c)}${extra ? ' ' + extra : ''}" aria-hidden="true"><svg class="ic"><use href="#${CATS[catOf(c)].icon}"/></svg></span>`;
+  const SOURCE_LABEL = { text: 'a chat message', voice: 'a voice note', photo: 'a bill photo', miniapp: 'the SplitBot app', import: 'a CSV import', recurring: 'a repeating expense', ai: 'a chat message' };
+
+  // ---------------------------------------------------------------- Ledger maths (mirrors gas-lib 02_Ledger / 03_Simplify)
+
+  const DUST_PAISE = 100;
+  const MAX_EXACT_MEMBERS = 12;
+  const FX_INR = { INR: 1, USD: 84.5, EUR: 91.2, GBP: 107.4, THB: 2.45, AED: 23.0 };
+
+  function splitEqual(total, ids) {
+    const base = Math.floor(total / ids.length);
+    const rem = total - base * ids.length;
+    const out = {};
+    ids.forEach((id, i) => { out[id] = base + (i < rem ? 1 : 0); });
+    return out;
+  }
+  // Splits `total` paise in proportion to weights, largest remainder first, so it adds up exactly.
+  function splitWeighted(total, weights) {
+    const ids = Object.keys(weights).filter((id) => weights[id] > 0);
+    const sum = ids.reduce((a, id) => a + weights[id], 0);
+    const out = {};
+    if (!sum) return out;
+    let given = 0;
+    const rows = ids.map((id, order) => {
+      const exact = (total * weights[id]) / sum;
+      out[id] = Math.floor(exact);
+      given += out[id];
+      return { id, frac: exact - out[id], order };
+    });
+    rows.sort((a, b) => (b.frac - a.frac) || (a.order - b.order));
+    for (let k = 0; k < total - given; k++) out[rows[k % rows.length].id] += 1;
+    return out;
+  }
+
+  function computeTotals(st) {
+    const map = {};
+    const row = (id) => map[id] || (map[id] = { id: String(id), paid: 0, share: 0, sent: 0, received: 0, kitty_in: 0, kitty_held_unspent: 0, net: 0 });
+    st.members.forEach((m) => row(m.id));
+    const k = st.kitty;
+    st.expenses.forEach((e) => {
+      if (!(e.from_kitty ? k.holder_id : e.payer_id)) return;
+      if (!e.from_kitty) row(e.payer_id).paid += e.amount_paise;
+      Object.keys(e.shares || {}).forEach((id) => { row(id).share += e.shares[id]; });
+    });
+    Object.keys(k.perMember || {}).forEach((id) => { row(id).kitty_in += k.perMember[id]; });
+    if (k.balance_paise && k.holder_id) row(k.holder_id).kitty_held_unspent += k.balance_paise;
+    st.payments.forEach((p) => {
+      if (p.status !== 'confirmed') return;
+      row(p.from_id).sent += p.amount_paise;
+      row(p.to_id).received += p.amount_paise;
+    });
+    Object.keys(map).forEach((id) => {
+      const r = map[id];
+      r.net = (r.paid + r.kitty_in - r.kitty_held_unspent) - r.share + r.sent - r.received;
+    });
+    return map;
+  }
+
+  function directDebts(st) {
+    const pair = {};
+    const add = (from, to, amt) => {
+      if (!from || !to || from === to || !(amt > 0)) return;
+      pair[from + '->' + to] = (pair[from + '->' + to] || 0) + amt;
+    };
+    const holder = st.kitty.holder_id;
+    st.expenses.forEach((e) => {
+      const payer = e.from_kitty ? holder : e.payer_id;
+      if (!payer) return;
+      Object.keys(e.shares || {}).forEach((id) => { if (id !== payer) add(id, payer, e.shares[id]); });
+    });
+    if (holder) Object.keys(st.kitty.perMember || {}).forEach((id) => add(holder, id, st.kitty.perMember[id]));
+    st.payments.forEach((p) => { if (p.status === 'confirmed') add(p.to_id, p.from_id, p.amount_paise); });
+    const seen = {};
+    const out = [];
+    Object.keys(pair).forEach((key) => {
+      const [a, b] = key.split('->');
+      const canon = a < b ? a + '|' + b : b + '|' + a;
+      if (seen[canon]) return;
+      seen[canon] = true;
+      const diff = (pair[a + '->' + b] || 0) - (pair[b + '->' + a] || 0);
+      if (diff > 0) out.push({ from: a, to: b, amount_paise: diff });
+      else if (diff < 0) out.push({ from: b, to: a, amount_paise: -diff });
+    });
+    return out.sort((x, y) => y.amount_paise - x.amount_paise);
+  }
+
+  function greedySettle(balances) {
+    let debtors = [], creditors = [];
+    balances.forEach((b, i) => {
+      if (b.amount < 0) debtors.push({ id: b.id, amount: -b.amount, order: i });
+      else if (b.amount > 0) creditors.push({ id: b.id, amount: b.amount, order: i });
+    });
+    const byAmount = (a, b) => (b.amount - a.amount) || (a.order - b.order);
+    const tx = [];
+    debtors.sort(byAmount);
+    creditors.sort(byAmount);
+    for (const d of debtors) {
+      for (const c of creditors) {
+        if (c.amount > 0 && d.amount === c.amount) {
+          tx.push({ from: d.id, to: c.id, amount_paise: d.amount });
+          d.amount = 0;
+          c.amount = 0;
+          break;
+        }
+      }
+    }
+    for (;;) {
+      debtors = debtors.filter((x) => x.amount > 0).sort(byAmount);
+      creditors = creditors.filter((x) => x.amount > 0).sort(byAmount);
+      if (!debtors.length || !creditors.length) break;
+      const pay = Math.min(debtors[0].amount, creditors[0].amount);
+      tx.push({ from: debtors[0].id, to: creditors[0].id, amount_paise: pay });
+      debtors[0].amount -= pay;
+      creditors[0].amount -= pay;
+    }
+    return tx;
+  }
+
+  function minTransfers(balances) {
+    const list = balances.filter((b) => b.amount !== 0);
+    const n = list.length;
+    if (!n) return [];
+    if (n > MAX_EXACT_MEMBERS) return greedySettle(list);
+    const size = 1 << n;
+    const sum = new Array(size), dp = new Array(size);
+    sum[0] = 0;
+    dp[0] = 0;
+    for (let mask = 1; mask < size; mask++) {
+      const low = mask & -mask;
+      const bit = 31 - Math.clz32(low);
+      sum[mask] = sum[mask ^ low] + list[bit].amount;
+      let best = -1;
+      for (let i = 0; i < n; i++) if (mask & (1 << i)) best = Math.max(best, dp[mask ^ (1 << i)]);
+      dp[mask] = best + (sum[mask] === 0 ? 1 : 0);
+    }
+    const order = [];
+    let cur = size - 1;
+    while (cur) {
+      const gain = sum[cur] === 0 ? 1 : 0;
+      for (let j = 0; j < n; j++) {
+        if ((cur & (1 << j)) && dp[cur ^ (1 << j)] + gain === dp[cur]) {
+          order.push(j);
+          cur ^= 1 << j;
+          break;
+        }
+      }
+    }
+    order.reverse();
+    let tx = [], group = [], running = 0;
+    for (const k of order) {
+      group.push(list[k]);
+      running += list[k].amount;
+      if (running === 0) {
+        group.sort((a, b) => list.indexOf(a) - list.indexOf(b));
+        tx = tx.concat(greedySettle(group));
+        group = [];
+      }
+    }
+    if (group.length) tx = tx.concat(greedySettle(group));
+    return tx;
+  }
+
+  function orderedIds(t, st) {
+    const ids = [], seen = {};
+    st.members.forEach((m) => { if (t[m.id] && !seen[m.id]) { ids.push(m.id); seen[m.id] = true; } });
+    Object.keys(t).forEach((id) => { if (!seen[id]) ids.push(id); });
+    return ids;
+  }
+  function roundNets(t, st) {
+    const ids = orderedIds(t, st);
+    const out = {}, rows = [];
+    let floorSum = 0, total = 0;
+    ids.forEach((id, i) => {
+      const net = Math.round(t[id].net);
+      const q = Math.floor(net / 100);
+      out[id] = q;
+      floorSum += q;
+      total += net;
+      rows.push({ id, frac: net - q * 100, order: i });
+    });
+    const extra = Math.round(total / 100) - floorSum;
+    rows.sort((a, b) => (b.frac - a.frac) || (a.order - b.order));
+    for (let k = 0; k < extra && k < rows.length; k++) out[rows[k].id] += 1;
+    return out;
+  }
+  function sortPlan(plan) {
+    return plan.sort((a, b) => (b.amount - a.amount) || (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+  }
+  function settlePlan(st, t, simplify) {
+    if (!simplify) {
+      const out = [];
+      directDebts(st).forEach((x) => {
+        const rupees = Math.floor((x.amount_paise + 49) / 100);
+        if (rupees > 0) out.push({ from: x.from, to: x.to, amount_paise: rupees * 100, amount: rupees });
+      });
+      return sortPlan(out);
+    }
+    if (Object.keys(t).every((id) => Math.abs(t[id].net) < DUST_PAISE)) return [];
+    const rupees = roundNets(t, st);
+    const tx = minTransfers(orderedIds(t, st).map((id) => ({ id, amount: rupees[id] })));
+    return sortPlan(tx.map((x) => ({ from: x.from, to: x.to, amount_paise: x.amount_paise * 100, amount: x.amount_paise })));
+  }
+
+  function listNames(names) {
+    return names.length <= 1 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  }
+  function explainPayment(st, t, pay, direct, simplified) {
+    const nm = (id) => { const m = st.members.find((x) => x.id === String(id)); return m ? m.name : String(id); };
+    const cur = (st.settings && st.settings.base_currency) || 'INR';
+    const line = (id) => {
+      const p = t[id] || { paid: 0, share: 0, sent: 0, received: 0, kitty_in: 0, kitty_held_unspent: 0, net: 0 };
+      const parts = [nm(id) + ' paid ' + fmt(p.paid, cur) + ' for the group'];
+      if (p.kitty_in) parts.push('put ' + fmt(p.kitty_in, cur) + ' into the kitty');
+      if (p.kitty_held_unspent) parts.push('holds ' + fmt(p.kitty_held_unspent, cur) + ' unspent kitty cash');
+      parts.push('their share is ' + fmt(p.share, cur));
+      if (p.sent) parts.push('already sent ' + fmt(p.sent, cur));
+      if (p.received) parts.push('already got back ' + fmt(p.received, cur));
+      const tail = p.net === 0 ? ' is settled' : (p.net > 0 ? ' gets back ' : ' owes ') + fmt(Math.abs(p.net), cur);
+      return parts.join(', ') + '. Overall ' + nm(id) + tail + '.';
+    };
+    const mine = direct.filter((d) => d.from === pay.from);
+    const out = ['Why ' + nm(pay.from) + ' → ' + nm(pay.to) + ' ' + fmtR(pay.amount, cur) + '?', '', '• ' + line(pay.from), '• ' + line(pay.to)];
+    if (mine.length) out.push('• Without simplifying, ' + nm(pay.from) + ' owed ' + listNames(mine.map((d) => nm(d.to) + ' ' + fmtR(d.amount, cur))) + '.');
+    out.push('• Simplifying matches overall balances so the group makes ' + plural(simplified.length, 'payment') + ' instead of ' + direct.length + '. Nobody pays more than they owe in total (to the rupee).');
+    return out.join('\n');
+  }
+
+  // Rebuilds every derived field (totals, plans, report) from members/expenses/payments/kitty.
+  function recompute(st) {
+    const k = st.kitty || (st.kitty = {});
+    k.perMember = k.perMember || {};
+    k.total_in_paise = Object.keys(k.perMember).reduce((a, id) => a + k.perMember[id], 0);
+    k.total_spent_paise = st.expenses.reduce((a, e) => a + (e.from_kitty ? e.amount_paise : 0), 0);
+    k.balance_paise = k.total_in_paise - k.total_spent_paise;
+    k.holder_id = k.holder_id || (st.settings && st.settings.kitty_holder_id) || '';
+    const t = computeTotals(st);
+    const simplified = settlePlan(st, t, true);
+    const direct = settlePlan(st, t, false);
+    const why = {};
+    simplified.forEach((p) => { why[p.from + '->' + p.to] = explainPayment(st, t, p, direct, simplified); });
+    const byCat = {}, byPayer = {};
+    let total = 0, biggest = null;
+    st.expenses.forEach((e) => {
+      total += e.amount_paise;
+      byCat[e.category] = (byCat[e.category] || 0) + e.amount_paise;
+      if (e.payer_id && !e.from_kitty) byPayer[e.payer_id] = (byPayer[e.payer_id] || 0) + e.amount_paise;
+      if (!biggest || e.amount_paise > biggest.amount_paise) biggest = e;
+    });
+    let topId = '', topPaise = 0;
+    Object.keys(byPayer).forEach((id) => { if (byPayer[id] > topPaise) { topPaise = byPayer[id]; topId = id; } });
+    const nm = (id) => { const m = st.members.find((x) => x.id === id); return m ? m.name : id; };
+    st.totals = t;
+    st.simplified_debts = simplified;
+    st.direct_debts = direct;
+    st.why_map = why;
+    st.report = {
+      title: (st.settings && st.settings.title) || 'Group Summary',
+      currency: (st.settings && st.settings.base_currency) || 'INR',
+      expense_count: st.expenses.length,
+      total_paise: total,
+      categories: Object.keys(byCat).map((c) => ({ category: c, amount_paise: byCat[c] })).sort((a, b) => b.amount_paise - a.amount_paise),
+      top_spender: topId ? { id: topId, name: nm(topId), amount_paise: topPaise } : null,
+      biggest_expense: biggest ? { desc: biggest.desc, amount_paise: biggest.amount_paise } : null,
+      settle_plan: st.settings && st.settings.simplify === false ? direct : simplified
+    };
+    return st;
+  }
+
+  // ---------------------------------------------------------------- Changes (shared by the demo store and optimistic updates)
+
+  class ApiError extends Error {
+    constructor(message, status) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status || 0;
+    }
+  }
+  const newId = (prefix) => prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+
+  // Mirrors Api.handlePost validation (gas-lib/11_Api.js), so the demo and optimistic
+  // updates reject the same things the server would.
+  function applyAction(st, action, p, actor, tmpId) {
+    const isMem = (id) => id != null && st.members.some((m) => m.id === String(id));
+    const cur = (st.settings && st.settings.base_currency) || 'INR';
+    const resolve = (fromKitty) => {
+      const oc = String(p.currency || cur).toUpperCase();
+      if (!/^[A-Z]{3}$/.test(oc)) throw new ApiError('Invalid currency', 400);
+      const orig = Math.round(Number(p.amount) * 100);
+      if (!(orig > 0)) throw new ApiError('Invalid amount', 400);
+      const fx = oc === cur ? 1 : (cur === 'INR' ? FX_INR[oc] || 1 : 1);
+      const base = oc === cur ? orig : Math.round(orig * fx);
+      const payer = fromKitty ? '' : String(p.payer_id || actor);
+      if (!fromKitty && !isMem(payer)) throw new ApiError('Payer is not a member of this group', 400);
+      let shares;
+      if (p.shares_paise && typeof p.shares_paise === 'object') {
+        shares = {};
+        let sum = 0;
+        for (const id of Object.keys(p.shares_paise)) {
+          const v = Math.round(Number(p.shares_paise[id]));
+          if (!isMem(id) || !isFinite(v) || v < 0) throw new ApiError('Invalid shares', 400);
+          shares[id] = v;
+          sum += v;
+        }
+        if (!Object.keys(shares).length || sum !== base) throw new ApiError('Shares must add up to the amount', 400);
+      } else {
+        const ids = Array.isArray(p.split_ids) ? p.split_ids.map(String) : st.members.map((m) => m.id);
+        if (!ids.length) throw new ApiError('Pick at least one person to split with', 400);
+        if (!ids.every(isMem)) throw new ApiError('Unknown member in split', 400);
+        shares = splitEqual(base, ids);
+      }
+      return {
+        amount_paise: base, orig_amount_paise: orig, orig_currency: oc, fx_rate: fx, shares,
+        split_mode: p.split_mode || (Object.keys(shares).length === st.members.length ? 'equal' : 'custom'),
+        payer_id: payer
+      };
+    };
+
+    if (action === 'add_expense') {
+      const r = resolve(false);
+      st.expenses.unshift(Object.assign({
+        event_id: tmpId || newId('e_'), ts: Date.now(), actor_id: actor,
+        desc: String(p.desc || '').trim() || 'Expense', category: String(p.category || 'general').toLowerCase(),
+        source: 'miniapp', from_kitty: false
+      }, r));
+    } else if (action === 'edit_expense') {
+      const ex = st.expenses.find((e) => e.event_id === p.event_id);
+      if (!ex) throw new ApiError('That expense no longer exists', 404);
+      const r = resolve(ex.from_kitty);
+      if (ex.from_kitty) delete r.payer_id;
+      Object.assign(ex, r);
+      if (p.desc !== undefined && String(p.desc).trim()) ex.desc = String(p.desc).trim();
+      if (p.category) ex.category = String(p.category).toLowerCase();
+    } else if (action === 'undo') {
+      st.expenses = st.expenses.filter((e) => e.event_id !== p.event_id);
+      st.payments = st.payments.filter((x) => x.event_id !== p.event_id);
+    } else if (action === 'confirm_payment') {
+      const amt = Math.round(Number(p.amount) * 100);
+      if (!isMem(p.from_id) || !isMem(p.to_id) || String(p.from_id) === String(p.to_id)) throw new ApiError('Unknown payer or receiver', 400);
+      if (!(amt > 0)) throw new ApiError('Invalid amount', 400);
+      if (String(p.from_id) === String(actor)) throw new ApiError('Only the receiver can confirm this payment', 403);
+      st.payments.unshift({ event_id: tmpId || newId('p_'), ts: Date.now(), from_id: String(p.from_id), to_id: String(p.to_id), amount_paise: amt, status: 'confirmed', confirmed_by: String(actor), method: 'miniapp' });
+    } else if (action === 'update_settings') {
+      Object.assign(st.settings, p.settings || {});
+    } else if (action === 'update_member') {
+      const m = st.members.find((x) => x.id === String(p.member_id));
+      if (!m) throw new ApiError('Unknown member', 404);
+      if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
+      if (Array.isArray(p.rules)) m.rules = p.rules.map((r) => String(r).toLowerCase().trim()).filter(Boolean);
+    } else if (action === 'add_member') {
+      const name = String(p.name || '').trim();
+      if (!name) throw new ApiError('Unknown action', 400);
+      st.members.push({ id: tmpId || 'off_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5), name, upi_id: p.upi_id || '', is_offline: true, rules: [] });
+    } else if (action === 'kitty_add') {
+      const mid = String(p.member_id || actor);
+      const amt = Math.round(Number(p.amount) * 100);
+      if (!isMem(mid)) throw new ApiError('Unknown member', 400);
+      if (!(amt > 0)) throw new ApiError('Invalid amount', 400);
+      st.kitty.perMember[mid] = (st.kitty.perMember[mid] || 0) + amt;
+      if (!st.kitty.holder_id) st.kitty.holder_id = mid;
+    } else if (action === 'bill_claim') {
+      const b = st.bills.find((x) => x.bill_id === p.bill_id);
+      if (!b) throw new ApiError('Unknown bill', 404);
+      const claimer = String(p.member_id || actor);
+      if (!isMem(claimer)) throw new ApiError('Unknown member', 400);
+      const it = b.items.find((x) => String(x.id) === String(p.item_id));
+      if (it) {
+        it.claimed_by = it.claimed_by || [];
+        const idx = it.claimed_by.indexOf(claimer);
+        const want = typeof p.claimed === 'boolean' ? p.claimed : idx === -1;
+        if (want && idx === -1) it.claimed_by.push(claimer);
+        if (!want && idx !== -1) it.claimed_by.splice(idx, 1);
+      }
+    } else if (action === 'bill_finalize') {
+      const b = st.bills.find((x) => x.bill_id === p.bill_id);
+      if (!b) throw new ApiError('Unknown bill', 404);
+      if (!b.finalized_event_id) {
+        const shares = {};
+        let sub = 0;
+        b.items.forEach((it) => {
+          if (!it.claimed_by || !it.claimed_by.length) return;
+          sub += it.amount_paise;
+          const s = splitEqual(it.amount_paise, it.claimed_by);
+          Object.keys(s).forEach((id) => { shares[id] = (shares[id] || 0) + s[id]; });
+        });
+        if (!Object.keys(shares).length) throw new ApiError('Select at least one item', 400);
+        const extra = b.total_paise - sub;
+        const final = extra > 0 ? splitWeighted(b.total_paise, shares) : shares;
+        const total = Object.keys(final).reduce((a, id) => a + final[id], 0);
+        const eid = tmpId || newId('e_');
+        st.expenses.unshift({ event_id: eid, ts: Date.now(), actor_id: actor, desc: b.merchant, category: 'food', amount_paise: total, orig_amount_paise: total, orig_currency: cur, fx_rate: 1, payer_id: b.payer_id, shares: final, split_mode: 'items', source: 'photo', from_kitty: false });
+        b.finalized_event_id = eid;
+      }
+    } else if (action === 'import_csv') {
+      importCsvInto(st, String(p.csv || ''));
+    } else {
+      throw new ApiError('Unknown action', 400);
+    }
+    return st;
+  }
+
+  // Demo-only CSV import (the server has its own, fuller parser).
+  function importCsvInto(st, csv) {
+    const lines = csv.trim().split(/\r?\n/);
+    if (lines.length < 2) throw new ApiError('That CSV has no expense rows', 400);
+    const hdr = lines[0].split(',').map((s) => s.trim());
+    const memCols = hdr.slice(5);
+    memCols.forEach((nm) => {
+      if (nm && !st.members.some((m) => m.name.toLowerCase() === nm.toLowerCase())) {
+        st.members.push({ id: 'sw_' + nm.toLowerCase().replace(/[^a-z0-9]+/g, '_'), name: nm, upi_id: '', is_offline: true, rules: [] });
+      }
+    });
+    for (let r = 1; r < lines.length; r++) {
+      const cols = lines[r].split(',').map((s) => s.trim());
+      const desc = cols[1];
+      const cost = parseFloat(cols[3] || '0');
+      if (!desc || /^total balance$/i.test(desc) || !isFinite(cost) || cost <= 0) continue;
+      let payerId = st.members[0] && st.members[0].id;
+      const shares = {};
+      memCols.forEach((nm, idx) => {
+        const val = parseFloat(cols[5 + idx] || '0');
+        const mem = st.members.find((m) => m.name.toLowerCase() === nm.toLowerCase());
+        if (!mem || !isFinite(val)) return;
+        if (val > 0) {
+          payerId = mem.id;
+          const own = Math.round((cost - val) * 100);
+          if (own > 0) shares[mem.id] = own;
+        } else if (val < 0) shares[mem.id] = Math.round(-val * 100);
+      });
+      st.expenses.unshift({ event_id: 'e_sw_' + Date.now().toString(36) + '_' + r, ts: Date.parse(cols[0]) || Date.now(), desc, category: (cols[2] || 'general').toLowerCase(), amount_paise: Math.round(cost * 100), orig_amount_paise: Math.round(cost * 100), orig_currency: 'INR', fx_rate: 1, payer_id: payerId, shares, split_mode: 'import', source: 'import', from_kitty: false });
+    }
+  }
+
+  // ---------------------------------------------------------------- Demo store (static pages, no server)
+
+  const DEMO_KEY = 'splitbot_demo_v5_' + groupId;
+  function makeDemoSeed() {
+    const now = Date.now();
+    return {
+      ok: true,
+      group_id: groupId,
+      actor_id: 'u_riya',
+      pro_enabled: true,
+      pay_page_url: 'pay.html',
+      settings: { title: 'Goa 🌴', simplify: true, nightly_summary: true, trip_mode: true, budget_paise: 4500000, base_currency: 'INR', kitty_holder_id: 'u_riya' },
+      members: [
+        { id: 'u_rahul', name: 'Rahul', upi_id: 'rahul@okicici', rules: [] },
+        { id: 'u_riya', name: 'Riya', upi_id: 'riya@okaxis', rules: [] },
+        { id: 'u_priya', name: 'Priya', upi_id: '', rules: [] },
+        { id: 'u_amit', name: 'Amit', upi_id: '', rules: ['no drinks'], is_offline: true }
+      ],
+      expenses: [
+        { event_id: 'e4', ts: now - 3600000, desc: 'Sunset drinks', category: 'drinks', amount_paise: 180000, payer_id: 'u_riya', shares: { u_rahul: 60000, u_riya: 60000, u_priya: 60000 }, split_mode: 'except', source: 'text' },
+        { event_id: 'e3', ts: now - 12000000, desc: 'Cab from airport', category: 'travel', amount_paise: 60000, payer_id: 'u_priya', shares: { u_rahul: 15000, u_riya: 15000, u_priya: 15000, u_amit: 15000 }, split_mode: 'equal', source: 'voice' },
+        { event_id: 'e2', ts: now - 43200000, desc: 'Dinner at Brittos', category: 'food', amount_paise: 240000, payer_id: 'u_rahul', shares: { u_rahul: 80000, u_riya: 80000, u_priya: 80000 }, split_mode: 'except', source: 'text' },
+        { event_id: 'e1', ts: now - 86400000, desc: 'Villa deposit', category: 'stay', amount_paise: 1200000, payer_id: 'u_rahul', shares: { u_rahul: 300000, u_riya: 300000, u_priya: 300000, u_amit: 300000 }, split_mode: 'equal', source: 'text' }
+      ].map((e) => Object.assign({ orig_amount_paise: e.amount_paise, orig_currency: 'INR', fx_rate: 1, from_kitty: false, actor_id: e.payer_id }, e)),
+      payments: [
+        { event_id: 'p1', ts: now - 30000000, from_id: 'u_amit', to_id: 'u_rahul', amount_paise: 100000, status: 'confirmed', confirmed_by: 'u_rahul', method: 'upi' }
+      ],
+      kitty: { perMember: { u_riya: 200000 }, holder_id: 'u_riya' },
+      bills: [{
+        bill_id: 'bill_1', ts: now - 7200000, merchant: "Fisherman's Wharf", total_paise: 315000, tax_paise: 15000, payer_id: 'u_amit', finalized_event_id: null,
+        items: [
+          { id: 'i1', name: 'Garlic Prawns', amount_paise: 90000, claimed_by: ['u_rahul', 'u_amit'] },
+          { id: 'i2', name: 'Veg Xacuti', amount_paise: 60000, claimed_by: ['u_priya', 'u_riya'] },
+          { id: 'i3', name: 'Kingfisher Pitcher', amount_paise: 150000, claimed_by: [] }
+        ]
+      }],
+      recurring: [],
+      cross_group: { u_riya: { name: 'Riya', net_paise: 160000, groups: [{ title: 'Goa 🌴', net_paise: 40000 }, { title: 'Flat 4B', net_paise: 120000 }] } }
+    };
+  }
+  function loadDemoStore() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DEMO_KEY) || 'null');
+      if (saved && Array.isArray(saved.members)) return recompute(saved);
+    } catch (err) { /* corrupt demo data: start over */ }
+    const seed = recompute(makeDemoSeed());
+    saveDemoStore(seed);
+    return seed;
+  }
+  function saveDemoStore(st) {
+    try { localStorage.setItem(DEMO_KEY, JSON.stringify(st)); } catch (err) { /* storage full: demo still works this session */ }
+  }
+  function mutateDemoStore(action, payload) {
+    const st = loadDemoStore();
+    applyAction(st, action, payload, st.actor_id);
+    recompute(st);
+    saveDemoStore(st);
+    return clone(st);
+  }
+
+  // ---------------------------------------------------------------- Apps Script Web App client
+  // Apps Script answers with a 302 to script.googleusercontent.com (fetch follows it),
+  // always HTTP 200 with the real status in `_status`, and cannot answer CORS preflights.
+  // So: no custom headers, POST bodies as text/plain.
+
+  function apiUrlWith(query) {
+    return apiUrl + (apiUrl.includes('?') ? '&' : '?') + query;
+  }
+  function authFields() {
+    return { group: groupId, initData, demo: isDemoQuery ? '1' : '0' };
+  }
+  async function send(url, init) {
+    let res;
+    try {
+      res = await fetch(url, init);
+    } catch (err) {
+      throw new ApiError('Could not reach the SplitBot server. Check your connection and try again.', 0);
+    }
+    let text = '';
+    try { text = await res.text(); } catch (err) { throw new ApiError('Could not reach the SplitBot server. Check your connection and try again.', 0); }
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (err) {
+      throw new ApiError(res.ok
+        ? 'The SplitBot server sent a web page instead of data. In Apps Script, deploy it as a Web app with "Who has access: Anyone" and use the /exec URL.'
+        : 'SplitBot server error (HTTP ' + res.status + ').', res.ok ? 502 : res.status);
+    }
+    if (!data || data.ok === false) throw new ApiError((data && data.error) || 'Request failed', (data && data._status) || res.status || 500);
+    return data;
+  }
+  async function apiGet(actionName) {
+    if (!apiUrl) return clone(loadDemoStore());
+    const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, authFields()));
+    return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' });
+  }
+  async function apiPost(actionName, payload) {
+    if (!apiUrl) return mutateDemoStore(actionName, payload || {});
+    const body = Object.assign({}, payload || {}, { action: actionName }, authFields());
+    return send(apiUrlWith('api=1'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body)
+    });
+  }
+
+  // ---------------------------------------------------------------- Cache (instant first paint)
+
+  const CACHE_KEY = 'splitbot_cache_v1:' + apiUrl + '|' + groupId + '|' + tgUserId;
+  function readCache() {
+    if (!apiUrl) return null;
+    try {
+      const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+      return c && c.s && Array.isArray(c.s.members) && Array.isArray(c.s.expenses) ? c : null;
+    } catch (err) {
+      return null;
+    }
+  }
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 1));
+  function writeCache(s) {
+    if (!apiUrl) return;
+    idle(() => {
+      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ t: Date.now(), s })); } catch (err) { /* quota: skip caching */ }
+    });
+  }
+  function dropCache() {
+    try { localStorage.removeItem(CACHE_KEY); } catch (err) { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------- Telegram chrome, theme, haptics
+
+  const tgAt = (v) => Boolean(tg && typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast(v));
+  const hasBack = Boolean(inTelegram && tg.BackButton && tgAt('6.1'));
+  const hasMain = Boolean(inTelegram && tg.MainButton && typeof tg.MainButton.setParams === 'function');
+  const hasHaptics = Boolean(inTelegram && tg.HapticFeedback && tgAt('6.1'));
+
+  function haptic(kind) {
+    if (!hasHaptics) return;
+    try {
+      if (kind === 'select') tg.HapticFeedback.selectionChanged();
+      else if (kind === 'success' || kind === 'error' || kind === 'warning') tg.HapticFeedback.notificationOccurred(kind);
+      else tg.HapticFeedback.impactOccurred(kind || 'light');
+    } catch (err) { /* old client */ }
+  }
+
+  // Telegram's own light/dark choice wins; outside Telegram the inline script in app.html
+  // already picked one from the URL theme or the system setting.
+  const telegramThemed = () => Boolean(tg && tg.colorScheme && (inTelegram || (tg.themeParams && tg.themeParams.bg_color)));
+  function applyScheme() {
+    let scheme = '';
+    if (telegramThemed()) scheme = tg.colorScheme;
+    else if (!/[#&]tgWebAppThemeParams=/.test(location.hash)) scheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    if (scheme) document.documentElement.setAttribute('data-scheme', scheme);
+  }
+
+  // Only talks to Telegram when something actually changed (this runs on every keystroke in the editor).
+  const chromeNow = { back: null, main: null, header: null };
+  function syncChrome() {
+    const top = topLayer();
+    const back = Boolean(top);
+    if (hasBack && chromeNow.back !== back) {
+      chromeNow.back = back;
+      try { back ? tg.BackButton.show() : tg.BackButton.hide(); } catch (err) { /* ignore */ }
+    }
+    const kind = top && top.el.dataset.main;
+    const main = kind ? (kind === 'save' ? (draft && draft.id ? 'Save changes' : 'Save') : 'Done') : '';
+    if (hasMain && chromeNow.main !== main) {
+      chromeNow.main = main;
+      try {
+        if (main) tg.MainButton.setParams({ text: main, is_visible: true, is_active: true });
+        else tg.MainButton.hide();
+      } catch (err) { /* ignore */ }
+    }
+    const header = top && top.el.classList.contains('alt') ? 'secondary_bg_color' : 'bg_color';
+    if (inTelegram && tgAt('6.1') && typeof tg.setHeaderColor === 'function' && chromeNow.header !== header) {
+      chromeNow.header = header;
+      try { tg.setHeaderColor(header); } catch (err) { /* ignore */ }
+    }
+  }
+
+  function setupTelegram() {
+    const root = document.documentElement;
+    if (hasBack) root.classList.add('tg-back');
+    if (hasMain) root.classList.add('tg-main');
+    if (!tg) return;
+    try { tg.ready(); } catch (err) { /* ignore */ }
+    try { tg.expand(); } catch (err) { /* ignore */ }
+    if (!inTelegram) return;
+    try { if (tgAt('7.7') && tg.disableVerticalSwipes) tg.disableVerticalSwipes(); } catch (err) { /* ignore */ }
+    try { if (tgAt('6.1') && tg.setBackgroundColor) tg.setBackgroundColor('bg_color'); } catch (err) { /* ignore */ }
+    try { if (tgAt('7.10') && tg.setBottomBarColor) tg.setBottomBarColor('bg_color'); } catch (err) { /* ignore */ }
+    if (typeof tg.onEvent === 'function') {
+      tg.onEvent('themeChanged', () => { applyScheme(); syncChrome(); });
+      tg.onEvent('viewportChanged', (e) => {
+        const a = document.activeElement;
+        if (a && a.matches && a.matches('input, textarea') && !(e && e.isStateStable === false && motionOff())) {
+          a.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+        }
+      });
+    }
+    if (hasBack) tg.BackButton.onClick(closeTop);
+    if (hasMain) tg.MainButton.onClick(onMainButton);
+  }
+
+  // ---------------------------------------------------------------- Motion: springs, screens and sheets
+
+  const layers = [];
+  const topLayer = () => {
+    for (let i = layers.length - 1; i >= 0; i--) if (!layers[i].closing) return layers[i];
+    return null;
+  };
+
+  function layerDistance(L) {
+    if (L.kind === 'sheet') return (L.panel && L.panel.offsetHeight) || window.innerHeight;
+    return L.up ? window.innerHeight : window.innerWidth;
+  }
+  function setPos(L, x) {
+    L.x = x;
+    const target = L.kind === 'sheet' ? L.panel : L.el;
+    target.style.transform = x ? (L.kind === 'screen' && !L.up ? `translate3d(${x}px,0,0)` : `translate3d(0,${x}px,0)`) : '';
+    if (L.scrim) L.scrim.style.opacity = String(Math.max(0, Math.min(1, 1 - x / (L.dist || 1))));
+  }
+
+  // Critically damped by default (no bounce); `damping` < 1 only after a flick.
+  // Interruptible: a new call retargets from the current position and velocity.
+  function springTo(L, to, o) {
+    o = o || {};
+    const s = L.sp || (L.sp = { v: 0, raf: 0 });
+    if (typeof o.velocity === 'number' && isFinite(o.velocity)) s.v = o.velocity;
+    const response = o.response || 0.38;
+    const damping = o.damping == null ? 1 : o.damping;
+    s.k = Math.pow((2 * Math.PI) / response, 2);
+    s.c = (4 * Math.PI * damping) / response;
+    s.to = to;
+    s.done = o.done || null;
+    if (motionOff()) {
+      cancelAnimationFrame(s.raf);
+      s.raf = 0;
+      s.v = 0;
+      setPos(L, to);
+      const d = s.done;
+      s.done = null;
+      if (d) d();
+      return;
+    }
+    if (s.raf) return;
+    let last = performance.now();
+    const step = (now) => {
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      const n = Math.max(1, Math.ceil(dt * 240));
+      const h = dt / n;
+      let x = L.x || 0;
+      for (let i = 0; i < n; i++) {
+        s.v += (-s.k * (x - s.to) - s.c * s.v) * h;
+        x += s.v * h;
+      }
+      const offscreen = s.to > 0 && s.to >= (L.dist || 0) && x >= s.to - 1;
+      const settled = offscreen || (Math.abs(x - s.to) < 0.5 && Math.abs(s.v) < 30);
+      setPos(L, settled ? s.to : x);
+      if (settled) {
+        s.raf = 0;
+        s.v = 0;
+        const d = s.done;
+        s.done = null;
+        if (d) d();
+        return;
+      }
+      s.raf = requestAnimationFrame(step);
+    };
+    s.raf = requestAnimationFrame(step);
+  }
+  function stopSpring(L) {
+    if (L.sp) {
+      cancelAnimationFrame(L.sp.raf);
+      L.sp.raf = 0;
+    }
+  }
+
+  function openLayer(el, o) {
+    o = o || {};
+    let L = layers.find((l) => l.el === el);
+    if (L) {
+      if (L.closing) {
+        // Reopened mid-dismiss: reverse from where it is now.
+        L.closing = false;
+        layers.splice(layers.indexOf(L), 1);
+        layers.push(L);
+        springTo(L, 0, { response: 0.38 });
+        syncChrome();
+      }
+      return L;
+    }
+    L = {
+      el,
+      kind: el.classList.contains('sheet') ? 'sheet' : 'screen',
+      up: el.dataset.enter === 'up',
+      panel: el.querySelector('.panel'),
+      scrim: el.querySelector('.scrim'),
+      onClose: o.onClose || null,
+      closing: false
+    };
+    layers.push(L);
+    if (!el.open) el.showModal();
+    L.dist = layerDistance(L);
+    setPos(L, L.dist);
+    springTo(L, 0, { response: L.kind === 'sheet' ? 0.34 : 0.4 });
+    syncChrome();
+    return L;
+  }
+
+  function closeLayer(el, o) {
+    o = o || {};
+    const i = layers.findIndex((l) => l.el === el);
+    if (i < 0) return;
+    while (layers.length - 1 > i) finishClose(layers[layers.length - 1]);
+    const L = layers[i];
+    if (o.instant) return finishClose(L);
+    L.closing = true;
+    L.dist = layerDistance(L);
+    springTo(L, L.dist, { velocity: o.velocity, response: 0.32, done: () => finishClose(L) });
+    syncChrome();
+  }
+
+  function finishClose(L) {
+    const i = layers.indexOf(L);
+    if (i < 0) return;
+    layers.splice(i, 1);
+    stopSpring(L);
+    if (L.sp) L.sp.v = 0;
+    L.closing = false;
+    if (L.el.open) L.el.close();
+    setPos(L, 0);
+    if (L.onClose) L.onClose();
+    syncChrome();
+  }
+
+  function closeTop() {
+    const top = topLayer();
+    if (top) closeLayer(top.el);
+  }
+  const isOpen = (el) => layers.some((l) => l.el === el && !l.closing);
+
+  function rubberband(over, dim) {
+    const c = 0.55;
+    return (over * dim * c) / (dim + c * Math.abs(over));
+  }
+  // Apple's scroll-deceleration projection: where a flick at velocity v (px/s) comes to rest.
+  const project = (v) => ((v / 1000) * 0.998) / (1 - 0.998);
+
+  function bindSheetDrag(dialog) {
+    const zone = dialog.querySelector('.drag-zone');
+    if (!zone) return;
+    let drag = null;
+    zone.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('button, a, input, select, textarea')) return;
+      const L = layers.find((l) => l.el === dialog);
+      if (!L) return;
+      drag = { L, id: e.pointerId, y0: e.clientY, active: false, hist: [{ t: e.timeStamp, y: e.clientY }] };
+      // Touch captures implicitly; a mouse would lose the drag once it leaves the handle.
+      try { zone.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    });
+    zone.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const L = drag.L;
+      if (!drag.active) {
+        if (Math.abs(e.clientY - drag.y0) < 6) return;
+        drag.active = true;
+        stopSpring(L);
+        L.closing = false;
+        L.dist = layerDistance(L);
+        drag.y0 = e.clientY;
+        drag.x0 = L.x || 0;
+      }
+      let x = drag.x0 + (e.clientY - drag.y0);
+      if (x < 0) x = -rubberband(-x, L.dist);
+      setPos(L, x);
+      drag.hist.push({ t: e.timeStamp, y: e.clientY });
+      if (drag.hist.length > 8) drag.hist.shift();
+    });
+    const end = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const d = drag;
+      drag = null;
+      if (!d.active) return;
+      const last = d.hist[d.hist.length - 1];
+      const first = d.hist.find((h) => last.t - h.t <= 100) || last;
+      const dt = (last.t - first.t) / 1000;
+      const v = dt > 0 ? (last.y - first.y) / dt : 0;
+      const L = d.L;
+      if ((L.x || 0) + project(v) > L.dist * 0.5) closeLayer(L.el, { velocity: v });
+      else springTo(L, 0, { velocity: v, damping: 0.8, response: 0.32 });
+    };
+    zone.addEventListener('pointerup', end);
+    zone.addEventListener('pointercancel', end);
+  }
+
+  // Animated number change (summary and totals); instant when motion is reduced.
+  function tweenMoney(el, from, to, render) {
+    if (el._tw) cancelAnimationFrame(el._tw);
+    if (motionOff() || from === to || from == null) {
+      el.textContent = render(to);
+      return;
+    }
+    const t0 = performance.now();
+    const dur = 420;
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = 1 - Math.pow(1 - p, 3);
+      el.textContent = render(p < 1 ? Math.round(from + (to - from) * e) : to);
+      el._tw = p < 1 ? requestAnimationFrame(step) : 0;
+    };
+    el._tw = requestAnimationFrame(step);
+  }
+
+  // ---------------------------------------------------------------- Feedback: toast, live region, banner, gate
+
+  function announce(msg) {
+    const el = $('live-status');
+    el.textContent = '';
+    requestAnimationFrame(() => { el.textContent = msg; });
+  }
+
+  let toastTimer = 0;
+  function toast(msg, kind) {
+    const el = $('toast');
+    clearTimeout(toastTimer);
+    el.textContent = msg;
+    el.className = 'toast' + (kind === 'error' ? ' error' : '');
+    el.hidden = false;
+    try {
+      if (el.matches(':popover-open')) el.hidePopover();
+      el.showPopover();
+    } catch (err) { /* no popover support: plain fixed element */ }
+    announce(msg);
+    toastTimer = setTimeout(() => {
+      try { el.hidePopover(); } catch (err) { /* ignore */ }
+      el.hidden = true;
+    }, kind === 'error' ? 5200 : 2800);
+  }
+
+  function showBanner(msg, o) {
+    o = o || {};
+    $('app-error-text').textContent = msg;
+    $('app-error-retry').hidden = !o.retry;
+    const b = $('app-error');
+    b.classList.toggle('warn', Boolean(o.warn));
+    b.hidden = false;
+  }
+  const hideBanner = () => { $('app-error').hidden = true; };
+
+  let gateAction = null;
+  function showGate(title, text, hint, action) {
+    $('gate-title').textContent = title;
+    $('gate-text').textContent = text;
+    $('gate-hint').textContent = hint || '';
+    $('gate-hint').hidden = !hint;
+    const btn = $('gate-retry');
+    gateAction = action ? action.run : null;
+    btn.hidden = !action;
+    if (action) btn.textContent = action.label;
+    $('gate').hidden = false;
+    $('app').hidden = true;
+    $('fab-add').hidden = true;
+    while (layers.length) finishClose(layers[layers.length - 1]);
+    document.title = 'SplitBot';
+  }
+  function hideGate() {
+    $('gate').hidden = true;
+    $('app').hidden = false;
+  }
+
+  function friendlyError(err, op) {
+    const s = err && err.status;
+    const m = (err && err.message) || '';
+    if (s === 0) return navigator.onLine === false ? "You're offline. Connect to the internet and try again." : "Couldn't reach SplitBot. Check your connection and try again.";
+    if (s === 401) return 'Your Telegram login has expired. Close SplitBot and open it again from the group.';
+    if (/Only the receiver/i.test(m) && op && op.payload) return 'Only ' + nameOf(op.payload.to_id) + ' can mark this as received, once the money arrives.';
+    if (s === 404 || /no longer exists|Unknown (bill|member)|not a member of this group|Unknown member in split/i.test(m)) {
+      return 'Someone changed this group while you were busy. We loaded the latest, so please check and try again.';
+    }
+    return m || 'Something went wrong. Please try again.';
+  }
+  const isConflict = (err) => err && (err.status === 404 || /no longer exists|Unknown (bill|member)|not a member of this group|Unknown member in split/i.test(err.message || ''));
+
+  // ---------------------------------------------------------------- Data flow
+
+  let server = null;        // last server (or demo store) state
+  let state = null;         // what is on screen: server + pending ops
+  const ops = [];           // changes waiting for the server, oldest first
+  let opSeq = 0;
+  let pumping = false;
+  let lastSync = 0;         // time of the data on screen
+  let fromCache = false;
+  let refreshing = null;
+  let loadError = null;
+
+  const me = () => (state ? String(state.actor_id || '') : '');
+  const baseCur = () => (state && state.settings && state.settings.base_currency) || 'INR';
+  const memberOf = (id) => (state ? state.members.find((m) => m.id === String(id)) : null);
+  function rawName(id) {
+    const m = memberOf(id);
+    return m ? m.name : String(id || '?');
+  }
+  function nameOf(id, cap) {
+    if (state && String(id) === me()) return cap === false ? 'you' : 'You';
+    return rawName(id);
+  }
+  // Feed rows have one line for "X paid ₹…": long names shrink to "Bartholomew F." so the amount shows.
+  function shortName(id) {
+    const n = nameOf(id);
+    const parts = n.split(/\s+/);
+    return n.length > 14 && parts.length > 1 ? parts[0] + ' ' + parts[parts.length - 1].charAt(0) + '.' : n;
+  }
+  const isMemberMe = () => Boolean(memberOf(me()));
+  const currentPlan = () => (state.settings.simplify === false ? state.direct_debts : state.simplified_debts) || [];
+
+  function rebuildView() {
+    if (!server) return;
+    const live = ops.filter((o) => o.optimistic);
+    if (!live.length) {
+      state = server;
+      return;
+    }
+    const st = clone(server);
+    live.forEach((o) => {
+      try { applyAction(st, o.action, o.payload, String(st.actor_id || ''), o.tmp); } catch (err) { /* the server will answer */ }
+    });
+    state = recompute(st);
+  }
+
+  function setServer(s, o) {
+    o = o || {};
+    if (!s.settings) s.settings = {};
+    ['members', 'expenses', 'payments', 'bills'].forEach((k) => { if (!Array.isArray(s[k])) s[k] = []; });
+    if (!s.kitty) s.kitty = { perMember: {}, holder_id: '', total_in_paise: 0, total_spent_paise: 0, balance_paise: 0 };
+    if (!s.totals || !s.simplified_debts || !s.direct_debts || !s.report) recompute(s);
+    server = s;
+    fromCache = Boolean(o.cached);
+    lastSync = o.time || Date.now();
+    if (!o.cached) writeCache(s);
+    rebuildView();
+    render();
+    applyRoute(!o.cached);
+  }
+
+  async function refresh() {
+    if (refreshing) return refreshing;
+    if (!apiUrl) return null;
+    $('sync-status').hidden = false;
+    refreshing = (async () => {
+      try {
+        const s = await apiGet('state');
+        loadError = null;
+        hideBanner();
+        // A change in flight brings its own fresh state back; mixing both could count it twice.
+        if (!ops.length) setServer(s);
+      } catch (err) {
+        onLoadError(err);
+      } finally {
+        $('sync-status').hidden = true;
+        refreshing = null;
+      }
+    })();
+    return refreshing;
+  }
+
+  function onLoadError(err) {
+    loadError = err;
+    const s = err.status;
+    if (s === 403) {
+      dropCache();
+      return showGate("You're not in this group", 'Only members of this Telegram group can see its expenses. Ask someone to add you to the group, then open SplitBot again from there.', err.message);
+    }
+    if (s === 400 && /Missing group/i.test(err.message)) return gateNoGroup();
+    if (!server) {
+      if (s === 401) {
+        return showGate('Please reopen SplitBot', 'Your Telegram login has expired or was not sent. Close this window and open SplitBot again from your group.', err.message,
+          inTelegram && typeof tg.close === 'function' ? { label: 'Close', run: () => tg.close() } : { label: 'Try again', run: retryBoot });
+      }
+      if (s === 0) {
+        return showGate(navigator.onLine === false ? "You're offline" : "Can't reach SplitBot",
+          navigator.onLine === false ? 'Connect to the internet and SplitBot will load your group.' : 'The SplitBot server did not answer. Check your connection and try again.',
+          '', { label: 'Try again', run: retryBoot });
+      }
+      return showGate("SplitBot couldn't load this group", err.message, '', { label: 'Try again', run: retryBoot });
+    }
+    const when = timeFmt.format(new Date(lastSync));
+    if (s === 401) return showBanner('Your Telegram login has expired. Close SplitBot and open it again from the group to see the latest.', { warn: true });
+    if (s === 0) {
+      return showBanner(navigator.onLine === false
+        ? `You're offline. Showing what you saw at ${when}.`
+        : `Couldn't reach SplitBot. Showing what you saw at ${when}.`, { retry: true, warn: true });
+    }
+    showBanner(`Couldn't refresh: ${err.message} Showing what you saw at ${when}.`, { retry: true });
+  }
+
+  function retryBoot() {
+    hideGate();
+    if (!server) showSkeleton();
+    refresh();
+  }
+
+  // Every change goes through here. Optimistic changes show at once and roll back on error;
+  // the rest show a busy button. One request at a time, so taps can never race each other.
+  function mutate(action, payload, o) {
+    o = o || {};
+    if (!server) return Promise.resolve(false);
+    const op = { id: ++opSeq, action, payload, opts: o, tmp: 'tmp' + (++opSeq) + '_' + Date.now().toString(36) };
+    if (apiUrl && navigator.onLine === false) {
+      fail(op, new ApiError('offline', 0));
+      return Promise.resolve(false);
+    }
+    if (o.optimistic) {
+      try {
+        applyAction(clone(state), action, payload, me(), op.tmp);
+      } catch (err) {
+        fail(op, err);
+        return Promise.resolve(false);
+      }
+      op.optimistic = true;
+    }
+    if (o.button) setBusy(o.button, true);
+    ops.push(op);
+    if (op.optimistic) {
+      rebuildView();
+      render();
+    }
+    return new Promise((resolve) => {
+      op.resolve = resolve;
+      pump();
+    });
+  }
+
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    while (ops.length) {
+      const op = ops[0];
+      op.sent = true;
+      try {
+        const before = new Set(server.expenses.map((e) => e.event_id).concat(server.payments.map((p) => p.event_id)));
+        const res = await apiPost(op.action, op.payload);
+        ops.shift();
+        if (op.optimistic) adoptNewIds(op, before, res);
+        loadError = null;
+        hideBanner();
+        setServer(res);
+        succeed(op, res);
+        op.resolve(true);
+      } catch (err) {
+        ops.shift();
+        rebuildView();
+        render();
+        fail(op, err);
+        op.resolve(false);
+      }
+    }
+    pumping = false;
+  }
+
+  // The row drawn for a pending change keeps its place once the server gives it a real id.
+  function adoptNewIds(op, before, res) {
+    const kind = op.action === 'confirm_payment' ? 'p' : 'e';
+    const list = kind === 'p' ? res.payments || [] : res.expenses || [];
+    const fresh = list.find((x) => !before.has(x.event_id));
+    if (fresh && feedNodes.has(kind + ':' + op.tmp)) {
+      const node = feedNodes.get(kind + ':' + op.tmp);
+      feedNodes.delete(kind + ':' + op.tmp);
+      feedNodes.set(kind + ':' + fresh.event_id, node);
+    }
+  }
+
+  function succeed(op, res) {
+    const o = op.opts;
+    if (o.button) setBusy(o.button, false);
+    if (o.haptic !== false) haptic('success');
+    if (o.success) (o.toast ? toast(o.success) : announce(o.success));
+    if (o.onSuccess) o.onSuccess(res);
+  }
+
+  function fail(op, err) {
+    const o = op.opts;
+    if (o.button) setBusy(o.button, false);
+    haptic('error');
+    const msg = friendlyError(err, op);
+    if (isConflict(err) && apiUrl) refresh();
+    if (o.onError) o.onError(msg, err);
+    else toast(msg, 'error');
+  }
+
+  function setBusy(btn, on) {
+    if (!btn) return;
+    btn.disabled = on;
+    if (on) btn.setAttribute('aria-busy', 'true');
+    else btn.removeAttribute('aria-busy');
+  }
+
+  // Stops a fast double tap from acting twice on the same thing.
+  const tapTimes = {};
+  function tapGuard(key) {
+    const now = performance.now();
+    if (tapTimes[key] && now - tapTimes[key] < 600) return false;
+    tapTimes[key] = now;
+    return true;
+  }
+
+  // ---------------------------------------------------------------- Home
+
+  let firstRender = true;
+  let lastNet = null;
+
+  function showSkeleton() {
+    $('app').setAttribute('aria-busy', 'true');
+  }
+
+  function render() {
+    if (!state) return;
+    hideGate();
+    const app = $('app');
+    app.setAttribute('aria-busy', 'false');
+    renderHero();
+    renderSummary();
+    renderNotes();
+    renderFeed();
+    $('fab-add').hidden = false;
+    renderOpenLayers();
+    if (firstRender && performance.mark) performance.mark('splitbot-first-render');
+    firstRender = false;
+  }
+
+  function renderHero() {
+    const title = state.settings.title || 'Your group';
+    document.title = title + ' · SplitBot';
+    const h = $('group-title');
+    if (h.textContent !== title) h.textContent = title;
+    const tile = $('group-tile');
+    const emoji = (title.match(/\p{Extended_Pictographic}/u) || [])[0];
+    tile.className = 'group-tile' + (emoji ? ' emoji' : '');
+    tile.style.setProperty('--tile', AV_COLORS[hashStr(state.group_id || groupId) % AV_COLORS.length]);
+    tile.textContent = emoji || initials(title.replace(/\p{Extended_Pictographic}/gu, ''));
+    const members = state.members;
+    const shown = members.slice(0, 4).map((m) => avatar(m.id, 'xs')).join('');
+    $('member-stack').innerHTML = shown + (members.length > 4 ? `<span class="av xs more" aria-hidden="true">+${members.length - 4}</span>` : '');
+    $('member-count').textContent = members.length ? plural(members.length, 'person', 'people') : 'No members yet';
+    $('mode-badge').hidden = !isDemo;
+  }
+
+  function renderSummary() {
+    const el = $('summary');
+    const mine = me();
+    const t = state.totals[mine];
+    const net = t ? Math.round(t.net) : 0;
+    const plan = currentPlan();
+    const lines = plan.filter((p) => p.from === mine || p.to === mine);
+    let head;
+    if (!state.expenses.length && !state.payments.length) {
+      head = '<p class="sum-head">No expenses yet</p>';
+    } else if (net >= DUST_PAISE) {
+      head = '<p class="sum-head">You are owed <span class="pos" id="sum-amt"></span> overall</p>';
+    } else if (net <= -DUST_PAISE) {
+      head = '<p class="sum-head">You owe <span class="neg" id="sum-amt"></span> overall</p>';
+    } else {
+      head = '<p class="sum-head">You’re all settled up \u{1F389}</p>';
+    }
+    const rows = lines.slice(0, 3).map((p) => p.to === mine
+      ? `<p class="sum-line">${esc(nameOf(p.from))} owes you <strong class="pos">${fmtR(p.amount)}</strong></p>`
+      : `<p class="sum-line">You owe ${esc(nameOf(p.to))} <strong class="neg">${fmtR(p.amount)}</strong></p>`);
+    if (lines.length > 3) rows.push(`<button type="button" class="sum-more" data-open="balances">+ ${plural(lines.length - 3, 'more balance')}</button>`);
+    const others = plan.length - lines.length;
+    if (!lines.length && others > 0) rows.push(`<p class="sum-line">${plural(others, 'payment')} left between others</p>`);
+    el.innerHTML = head + rows.join('');
+    const amt = $('sum-amt');
+    if (amt) tweenMoney(amt, firstRender ? null : lastNet == null ? null : Math.abs(lastNet), Math.abs(net), (v) => fmt(v));
+    lastNet = net;
+  }
+
+  function renderNotes() {
+    const box = $('bill-banners');
+    const parts = state.bills.filter((b) => !b.finalized_event_id).map((b) => {
+      const open = (b.items || []).filter((it) => !(it.claimed_by || []).length).length;
+      return `<button type="button" class="bill-banner" data-bill="${esc(b.bill_id)}">
+        <svg class="ic" aria-hidden="true"><use href="#i-receipt"/></svg>
+        <span class="grow"><span class="t">${esc(b.merchant)} bill</span><span class="s">Tap what you had${open ? ' · ' + plural(open, 'item') + ' unclaimed' : ''}</span></span>
+        <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`;
+    });
+    if (state.members.length === 1) {
+      const only = isMemberMe() ? 'you' : rawName(state.members[0].id);
+      parts.push(`<button type="button" class="bill-banner" data-open="settings">
+        <svg class="ic" aria-hidden="true"><use href="#i-user-plus"/></svg>
+        <span class="grow"><span class="t">Only ${esc(only)} here so far</span><span class="s">People appear when they message the group, or add them yourself</span></span>
+        <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`);
+    }
+    const html = parts.join('');
+    if (box._html !== html) {
+      box.innerHTML = html;
+      box._html = html;
+    }
+  }
+
+  // ---- Activity feed (keyed: rows are reused, so refreshes never flash or lose scroll)
+
+  const feedNodes = new Map();   // key -> { li, html }
+  const monthNodes = new Map();  // yyyy-mm -> { sec, ul, h }
+  let feedLimit = 80;
+  let searchQuery = '';
+
+  function feedItems() {
+    const items = [];
+    state.expenses.forEach((e) => items.push({ k: 'e:' + e.event_id, t: tsOf(e.ts), e }));
+    state.payments.forEach((p) => items.push({ k: 'p:' + p.event_id, t: tsOf(p.ts), p }));
+    return items.sort((a, b) => b.t - a.t);
+  }
+  let busyIds = new Set();   // expenses with an edit on its way to the server
+  const isPending = (id) => String(id).startsWith('tmp') || busyIds.has(id);
+
+  function matches(it, q) {
+    if (it.e) {
+      const e = it.e;
+      return (e.desc + ' ' + catLabel(e.category) + ' ' + rawName(e.payer_id) + ' ' + toInput(e.amount_paise)).toLowerCase().includes(q);
+    }
+    const p = it.p;
+    return ('payment ' + rawName(p.from_id) + ' ' + rawName(p.to_id) + ' ' + toInput(p.amount_paise)).toLowerCase().includes(q);
+  }
+
+  function rowHTML(it) {
+    const d = new Date(it.t || Date.now());
+    const date = `<span class="date-block" aria-hidden="true"><span class="mon">${esc(monFmt.format(d))}</span><span class="day">${d.getDate()}</span></span>`;
+    const mine = me();
+    if (it.e) {
+      const e = it.e;
+      const pending = isPending(e.event_id);
+      const foreign = e.orig_currency && e.orig_currency !== baseCur();
+      const paidAmt = foreign ? fmt(e.orig_amount_paise, e.orig_currency) : fmt(e.amount_paise);
+      const who = e.from_kitty ? 'The kitty' : shortName(e.payer_id);
+      let sub = pending ? '<span class="spinner" aria-hidden="true"></span>Saving…' : `${esc(who)} paid ${paidAmt}`;
+      const myShare = (e.shares && e.shares[mine]) || 0;
+      const payer = e.from_kitty ? '' : e.payer_id;
+      let effect;
+      if (payer === mine && e.amount_paise - myShare > 0) effect = `<span class="effect pos"><span class="lbl">you lent</span><span class="amt">${fmt(e.amount_paise - myShare)}</span></span>`;
+      else if (payer !== mine && myShare > 0) effect = `<span class="effect neg"><span class="lbl">you borrowed</span><span class="amt">${fmt(myShare)}</span></span>`;
+      else if (payer === mine) effect = '<span class="effect none"><span class="lbl">just you</span></span>';
+      else effect = '<span class="effect none"><span class="lbl">not involved</span></span>';
+      return `<button type="button" class="feed-row" data-key="${esc(it.k)}"${pending ? ' aria-disabled="true"' : ''}>${date}${catTile(e.category)}<span class="row-text"><span class="row-title">${esc(e.desc)}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
+    }
+    const p = it.p;
+    const pending = isPending(p.event_id);
+    // When you are in it the amount sits on the right; otherwise it belongs in the title.
+    const mineToo = p.from_id === mine || p.to_id === mine;
+    const title = `${esc(nameOf(p.from_id))} paid ${esc(nameOf(p.to_id, false))}${mineToo ? '' : ' ' + fmt(p.amount_paise)}`;
+    const sub = pending ? '<span class="spinner" aria-hidden="true"></span>Saving…'
+      : p.status === 'confirmed' ? 'Payment' : `Waiting for ${esc(nameOf(p.to_id))} to confirm`;
+    let effect = '<span class="effect none"><span class="lbl">payment</span></span>';
+    if (p.from_id === mine) effect = `<span class="effect none"><span class="lbl">you paid</span><span class="amt">${fmt(p.amount_paise)}</span></span>`;
+    else if (p.to_id === mine) effect = `<span class="effect none"><span class="lbl">you received</span><span class="amt">${fmt(p.amount_paise)}</span></span>`;
+    return `<button type="button" class="feed-row payment${p.status === 'confirmed' ? '' : ' unconfirmed'}" data-key="${esc(it.k)}"${pending ? ' aria-disabled="true"' : ''}>${date}${catTile('payment').replace('cat-general', 'cat-payment').replace('#i-receipt', '#i-swap')}<span class="row-text"><span class="row-title">${title}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
+  }
+
+  function syncChildren(parent, nodes) {
+    for (let i = 0; i < nodes.length; i++) {
+      if (parent.children[i] !== nodes[i]) parent.insertBefore(nodes[i], parent.children[i] || null);
+    }
+    while (parent.children.length > nodes.length) parent.lastElementChild.remove();
+  }
+
+  function renderFeed() {
+    const feed = $('feed');
+    busyIds = new Set(ops.filter((o) => o.action === 'edit_expense').map((o) => o.payload.event_id));
+    const all = feedItems();
+    const q = searchQuery.trim().toLowerCase();
+    const items = q ? all.filter((it) => matches(it, q)) : all;
+    if (!all.length || !items.length) {
+      feedNodes.clear();
+      monthNodes.clear();
+      feed.innerHTML = !all.length ? emptyFeedHTML() : `<div class="feed-empty"><span class="big-ic"><svg class="ic"><use href="#i-search"/></svg></span><strong>No matches</strong><span>Nothing matches “${esc(searchQuery.trim())}”.</span></div>`;
+      return;
+    }
+    if (feed.querySelector('.sk-row, .feed-empty')) feed.innerHTML = '';
+    const shown = items.slice(0, feedLimit);
+    const sections = [];
+    let cur = null;
+    const seen = new Set();
+    shown.forEach((it) => {
+      const d = new Date(it.t || Date.now());
+      const mk = d.getFullYear() + '-' + d.getMonth();
+      if (!cur || cur.mk !== mk) {
+        let m = monthNodes.get(mk);
+        if (!m) {
+          const sec = document.createElement('section');
+          sec.className = 'feed-sec';
+          const h = document.createElement('h2');
+          h.className = 'feed-month';
+          const ul = document.createElement('ul');
+          ul.className = 'feed-list';
+          sec.append(h, ul);
+          m = { sec, ul, h };
+          monthNodes.set(mk, m);
+        }
+        const label = monthFmt.format(d);
+        if (m.h.textContent !== label) m.h.textContent = label;
+        cur = { mk, m, lis: [] };
+        sections.push(cur);
+      }
+      let node = feedNodes.get(it.k);
+      const html = rowHTML(it);
+      if (!node) {
+        const li = document.createElement('li');
+        node = { li, html: '' };
+        feedNodes.set(it.k, node);
+        if (!firstRender && !motionOff()) {
+          li.classList.add('enter');
+          li.addEventListener('animationend', () => li.classList.remove('enter'), { once: true });
+        }
+      }
+      if (node.html !== html) {
+        node.li.innerHTML = html;
+        node.html = html;
+      }
+      seen.add(it.k);
+      cur.lis.push(node.li);
+    });
+    feedNodes.forEach((_, k) => { if (!seen.has(k)) feedNodes.delete(k); });
+    const usedMonths = new Set(sections.map((s) => s.mk));
+    monthNodes.forEach((_, k) => { if (!usedMonths.has(k)) monthNodes.delete(k); });
+    sections.forEach((s) => syncChildren(s.m.ul, s.lis));
+    const blocks = sections.map((s) => s.m.sec);
+    if (items.length > feedLimit) {
+      let more = $('feed-more');
+      if (!more) {
+        more = document.createElement('button');
+        more.type = 'button';
+        more.id = 'feed-more';
+        more.className = 'btn tonal more-btn';
+      }
+      more.textContent = `Show ${Math.min(80, items.length - feedLimit)} earlier`;
+      blocks.push(more);
+    }
+    syncChildren(feed, blocks);
+  }
+
+  function emptyFeedHTML() {
+    const noMembers = !state.members.length;
+    return `<div class="feed-empty">
+      <span class="big-ic"><svg class="ic"><use href="#i-receipt"/></svg></span>
+      <strong>${noMembers ? 'Nobody has joined yet' : 'No expenses yet'}</strong>
+      <span>${noMembers
+        ? 'People join when they send a message in the group. You can also add someone who isn’t on Telegram.'
+        : 'Add the first one here, or tell the bot in the group chat, like “@bot dinner 2400 I paid”.'}</span>
+      <button type="button" class="btn primary" data-open="${noMembers ? 'settings' : 'add'}">${noMembers ? 'Add people' : 'Add the first expense'}</button>
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- Layer rendering hub
+
+  function renderOpenLayers() {
+    layers.forEach((L) => {
+      const id = L.el.id;
+      if (id === 'sheet-detail') renderDetail();
+      else if (id === 'sheet-settle') renderSettle();
+      else if (id === 'sheet-balances') renderBalances();
+      else if (id === 'sheet-totals') renderTotals();
+      else if (id === 'sheet-settings') renderSettings();
+      else if (id === 'sheet-member') renderMember();
+      else if (id === 'sheet-bill') renderBill();
+    });
+  }
+
+  function clearSheetError(id) {
+    const el = $(id);
+    if (el) el.hidden = true;
+  }
+  function sheetError(id, msg) {
+    const el = $(id);
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  // ---------------------------------------------------------------- Detail
+
+  let detailKey = '';
+  function findItem(key) {
+    if (!state || !key) return null;
+    const id = key.slice(2);
+    return key[0] === 'e' ? state.expenses.find((e) => e.event_id === id) : state.payments.find((p) => p.event_id === id);
+  }
+  function openDetail(key) {
+    if (!findItem(key)) return;
+    detailKey = key;
+    $('detail-confirm').hidden = true;
+    $('detail-delete').hidden = false;
+    clearSheetError('detail-error');
+    renderDetail();
+    openLayer($('sheet-detail'));
+  }
+  function renderDetail() {
+    const it = findItem(detailKey);
+    if (!it) {
+      if (isOpen($('sheet-detail'))) {
+        closeLayer($('sheet-detail'));
+        if ($('toast').hidden) toast('Someone deleted this, so it is no longer in the list.');
+      }
+      return;
+    }
+    const isExp = detailKey[0] === 'e';
+    const mine = me();
+    const body = [];
+    if (isExp) {
+      const e = it;
+      const foreign = e.orig_currency && e.orig_currency !== baseCur();
+      $('detail-icon').className = 'cat-tile big cat-' + catOf(e.category);
+      $('detail-icon').innerHTML = `<svg class="ic"><use href="#${CATS[catOf(e.category)].icon}"/></svg>`;
+      $('detail-title').textContent = e.desc;
+      $('detail-amount').textContent = foreign ? fmt(e.orig_amount_paise, e.orig_currency) : fmt(e.amount_paise);
+      const when = longDate.format(new Date(tsOf(e.ts) || Date.now()));
+      const by = e.actor_id && memberOf(e.actor_id) ? ' by ' + nameOf(e.actor_id, false) : '';
+      $('detail-meta').textContent = (foreign ? `≈ ${fmt(e.amount_paise)} at ${Number(e.fx_rate || 0).toFixed(2)} · ` : '') +
+        `Added${by} on ${when}${SOURCE_LABEL[e.source] ? ' from ' + SOURCE_LABEL[e.source] : ''} · ${catLabel(e.category)}`;
+      const payerId = e.from_kitty ? '' : e.payer_id;
+      body.push(`<div class="detail-section"><p class="hint">Paid by</p><div class="person-line">${e.from_kitty ? '<span class="av sm" aria-hidden="true">K</span>' : avatar(payerId, 'sm')}<span class="t"><strong>${esc(e.from_kitty ? 'The shared kitty' : nameOf(payerId))}</strong> paid ${fmt(e.amount_paise)}</span></div></div>`);
+      const ids = Object.keys(e.shares || {}).filter((id) => e.shares[id] > 0);
+      const amounts = ids.map((id) => e.shares[id]);
+      const even = amounts.length && Math.max.apply(null, amounts) - Math.min.apply(null, amounts) <= 1;
+      body.push(`<div class="detail-section"><p class="hint">${even ? 'Split equally between ' + plural(ids.length, 'person', 'people') : 'Split by amount between ' + plural(ids.length, 'person', 'people')}</p>` +
+        ids.map((id) => `<div class="person-line">${avatar(id, 'sm')}<span class="t">${id === payerId
+          ? `<strong>${esc(nameOf(id))}</strong> ${id === mine ? 'paid, and your' : 'paid, and their'} share is ${fmt(e.shares[id])}`
+          : `<strong>${esc(nameOf(id))}</strong> ${id === mine ? 'owe' : 'owes'} ${fmt(e.shares[id])}`}</span></div>`).join('') + '</div>');
+      if (ids.indexOf(mine) === -1 && payerId !== mine) body.push('<p class="hint detail-note">You are not part of this expense.</p>');
+      $('detail-edit').hidden = false;
+      $('detail-delete-label').textContent = 'Delete expense';
+      $('detail-confirm-text').textContent = `Delete “${e.desc}”? It is removed for everyone in the group.`;
+    } else {
+      const p = it;
+      $('detail-icon').className = 'cat-tile big cat-payment';
+      $('detail-icon').innerHTML = '<svg class="ic"><use href="#i-swap"/></svg>';
+      $('detail-title').textContent = `${nameOf(p.from_id)} paid ${nameOf(p.to_id, false)}`;
+      $('detail-amount').textContent = fmt(p.amount_paise);
+      $('detail-meta').textContent = `${longDate.format(new Date(tsOf(p.ts) || Date.now()))} · ` +
+        (p.status === 'confirmed' ? `Confirmed${p.confirmed_by && memberOf(p.confirmed_by) ? ' by ' + nameOf(p.confirmed_by, false) : ''}` : `Waiting for ${nameOf(p.to_id, false)} to confirm`);
+      body.push(`<div class="detail-section"><div class="person-line">${avatar(p.from_id, 'sm')}<span class="t"><strong>${esc(nameOf(p.from_id))}</strong> sent ${fmt(p.amount_paise)}</span></div><div class="person-line">${avatar(p.to_id, 'sm')}<span class="t"><strong>${esc(nameOf(p.to_id))}</strong> received it</span></div></div>`);
+      $('detail-edit').hidden = true;
+      $('detail-delete-label').textContent = 'Delete payment';
+      $('detail-confirm-text').textContent = `Delete this ${fmt(p.amount_paise)} payment? The debt comes back for everyone.`;
+    }
+    const html = body.join('');
+    const db = $('detail-body');
+    if (db._html !== html) {
+      db.innerHTML = html;
+      db._html = html;
+    }
+  }
+
+  function deleteFromDetail() {
+    const it = findItem(detailKey);
+    if (!it || !tapGuard('del' + detailKey)) return;
+    const isExp = detailKey[0] === 'e';
+    const label = isExp ? it.desc : 'Payment';
+    haptic('medium');
+    closeLayer($('sheet-detail'));
+    mutate('undo', { event_id: it.event_id }, {
+      optimistic: true,
+      success: isExp ? `Deleted “${label}”` : 'Payment deleted',
+      toast: true
+    });
+  }
+
+  // ---------------------------------------------------------------- Add / edit expense
+
+  let draft = null;
+  let draftTried = false;
+
+  function memberIds() {
+    return state.members.map((m) => m.id);
+  }
+
+  function newDraft(ex) {
+    const ids = memberIds();
+    const mine = me();
+    if (!ex) {
+      return {
+        id: '', desc: '', category: 'general', catAuto: true, currency: baseCur(), amount: '',
+        payer: isMemberMe() ? mine : ids[0] || '', fromKitty: false, mode: 'equal',
+        included: ids.slice(), values: {}
+      };
+    }
+    const cur = ex.orig_currency || baseCur();
+    const amountPaise = cur === baseCur() ? ex.amount_paise : ex.orig_amount_paise;
+    const shareIds = Object.keys(ex.shares || {}).filter((id) => ex.shares[id] > 0);
+    const amounts = shareIds.map((id) => ex.shares[id]);
+    const even = amounts.length && Math.max.apply(null, amounts) - Math.min.apply(null, amounts) <= 1;
+    let mode = 'equal';
+    const values = {};
+    if (!even && cur === baseCur()) {
+      mode = 'exact';
+      shareIds.forEach((id) => { values[id] = toInput(ex.shares[id]); });
+      if (ex.split_mode === 'percent') {
+        const pct = {};
+        let sum = 0;
+        shareIds.forEach((id) => { pct[id] = Math.round((ex.shares[id] * 10000) / ex.amount_paise) / 100; sum += pct[id]; });
+        if (Math.abs(sum - 100) < 0.001) {
+          mode = 'percent';
+          shareIds.forEach((id) => { values[id] = String(pct[id]); });
+        }
+      }
+    }
+    return {
+      id: ex.event_id, desc: ex.desc, category: ex.category || 'general', catAuto: false, currency: cur,
+      amount: toInput(amountPaise), payer: ex.payer_id, fromKitty: Boolean(ex.from_kitty), mode,
+      included: shareIds.length ? shareIds : ids.slice(), values
+    };
+  }
+
+  // Parses what people type for money: "1,250.50", "₹ 80", "12." → paise, or an error.
+  function parseMoney(str) {
+    const s = String(str == null ? '' : str).replace(/[\s,₹]/g, '');
+    if (!s) return { empty: true, error: 'Enter an amount' };
+    if (!/^\d*\.?\d*$/.test(s) || s === '.') return { error: 'Amounts can only use numbers, like 249.50' };
+    if (/\.\d{3,}$/.test(s)) return { error: 'Use at most 2 decimal places' };
+    const paise = Math.round(parseFloat(s) * 100);
+    if (!(paise > 0)) return { zero: true, error: 'The amount must be more than zero' };
+    if (paise > 1e12) return { error: 'That amount is too large' };
+    return { paise };
+  }
+  function parseNumber(str) {
+    const s = String(str == null ? '' : str).replace(/[\s,%]/g, '');
+    if (!s) return 0;
+    if (!/^\d*\.?\d*$/.test(s) || s === '.') return NaN;
+    return parseFloat(s);
+  }
+
+  // Works out shares for the current draft: { shares, perHead, error, status }.
+  function splitResult(d) {
+    const amt = parseMoney(d.amount);
+    const foreign = d.currency !== baseCur();
+    const base = amt.paise ? (foreign ? Math.round(amt.paise * (baseCur() === 'INR' ? FX_INR[d.currency] || 1 : 1)) : amt.paise) : 0;
+    const ids = memberIds();
+    if (!ids.length) return { error: 'Add people to the group first (Group settings, Members).' };
+    if (d.mode === 'equal' || foreign) {
+      const inc = ids.filter((id) => d.included.indexOf(id) !== -1);
+      if (!inc.length) return { error: 'Pick at least one person to split with', status: 'Pick at least one person' };
+      return { ids: inc, shares: base ? splitEqual(base, inc) : null, perHead: base ? base / inc.length : 0, base };
+    }
+    if (!base) return { error: amt.error, needAmount: true };
+    if (d.mode === 'exact') {
+      const shares = {};
+      let sum = 0;
+      for (const id of ids) {
+        const raw = d.values[id];
+        if (raw == null || String(raw).trim() === '') continue;
+        const v = parseMoney(raw);
+        if (v.zero) continue;
+        if (v.error) return { error: `Check the amount for ${nameOf(id)}: ${v.error.toLowerCase()}`, status: 'Check the amounts' };
+        shares[id] = v.paise;
+        sum += v.paise;
+      }
+      if (!Object.keys(shares).length) return { error: 'Enter how much each person owes', status: `${fmt(base)} left`, sum, base };
+      if (sum !== base) {
+        const diff = base - sum;
+        return { error: `The amounts add up to ${fmt(sum)}, not ${fmt(base)}`, status: diff > 0 ? `${fmt(diff)} left` : `${fmt(-diff)} too much`, sum, base };
+      }
+      return { shares, sum, base, status: 'All assigned' };
+    }
+    if (d.mode === 'percent') {
+      const w = {};
+      let sum = 0;
+      for (const id of ids) {
+        const v = parseNumber(d.values[id]);
+        if (isNaN(v)) return { error: `Check the percentage for ${nameOf(id)}`, status: 'Check the percentages' };
+        if (v > 0) { w[id] = v; sum += v; }
+      }
+      sum = Math.round(sum * 100) / 100;
+      if (Math.abs(sum - 100) > 0.001) {
+        return { error: `The percentages add up to ${sum}%, not 100%`, status: sum < 100 ? `${Math.round((100 - sum) * 100) / 100}% left` : `${Math.round((sum - 100) * 100) / 100}% too much`, sum, base };
+      }
+      return { shares: splitWeighted(base, w), sum, base, status: '100% assigned' };
+    }
+    const w = {};
+    let total = 0;
+    for (const id of ids) {
+      const v = parseNumber(d.values[id]);
+      if (isNaN(v)) return { error: `Check the shares for ${nameOf(id)}`, status: 'Check the shares' };
+      if (v > 0) { w[id] = v; total += v; }
+    }
+    if (!total) return { error: 'Give at least one person a share', status: '0 shares', sum: 0, base };
+    return { shares: splitWeighted(base, w), sum: total, base, status: plural(Math.round(total * 100) / 100, 'share') };
+  }
+
+  function openEditor(ex, o) {
+    o = o || {};
+    if (!state) return;
+    draft = o.draft || newDraft(ex);
+    draftTried = Boolean(o.error);
+    $('exp-title').textContent = draft.id ? 'Edit expense' : 'Add expense';
+    $('exp-save').textContent = 'Save';
+    $('exp-desc').value = draft.desc;
+    $('exp-amount').value = draft.amount;
+    fillCurrencies();
+    $('exp-currency').value = draft.currency;
+    const err = $('exp-form-error');
+    err.hidden = !o.error;
+    err.textContent = o.error || '';
+    paintEditor();
+    openLayer($('sheet-expense'));
+    if (!draft.id && !o.draft) {
+      try { $('exp-desc').focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function fillCurrencies() {
+    const sel = $('exp-currency');
+    const base = baseCur();
+    if (sel._base === base) return;
+    const symbols = { INR: '₹', USD: '$', EUR: '€', GBP: '£', THB: '฿', AED: 'AED' };
+    const codes = [base].concat(Object.keys(FX_INR).filter((c) => c !== base));
+    sel.innerHTML = codes.map((c) => `<option value="${c}">${symbols[c] && symbols[c] !== c ? symbols[c] + ' ' : ''}${c}</option>`).join('');
+    sel._base = base;
+  }
+
+  function paintEditor() {
+    const d = draft;
+    const ids = memberIds();
+    const mine = me();
+    const withLabel = $('exp-with-label');
+    withLabel.innerHTML = isMemberMe() ? 'With <strong>you</strong> and:' : 'Split between:';
+    const others = d.included.filter((id) => id !== mine);
+    const all = ids.length && ids.every((id) => d.included.indexOf(id) !== -1);
+    $('exp-with').textContent = d.mode !== 'equal' ? 'Custom split' : all ? `All of ${state.settings.title || 'the group'}` :
+      others.length ? listNames(others.slice(0, 3).map((id) => rawName(id))) + (others.length > 3 ? ` +${others.length - 3}` : '') : 'Just you';
+    const cat = $('exp-cat-btn');
+    cat.className = 'cat-tile big cat-' + catOf(d.category);
+    cat.innerHTML = `<svg class="ic"><use href="#${CATS[catOf(d.category)].icon}"/></svg>`;
+    cat.setAttribute('aria-label', 'Category: ' + catLabel(d.category) + '. Change');
+    const payerBtn = $('exp-payer-btn');
+    payerBtn.textContent = d.fromKitty ? 'the kitty' : d.payer === mine ? 'you' : rawName(d.payer) || 'someone';
+    payerBtn.disabled = d.fromKitty || ids.length === 0;
+    $('exp-split-btn').textContent = d.mode === 'equal' || d.currency !== baseCur() ? 'equally' : d.mode === 'exact' ? 'by exact amounts' : d.mode === 'percent' ? 'by percentages' : 'by shares';
+    const r = splitResult(d);
+    const sum = $('exp-split-summary');
+    sum.classList.remove('split-bad');
+    if (!ids.length) {
+      sum.textContent = 'Nobody is in this group yet. Add people in Group settings first.';
+    } else if (ids.length === 1) {
+      sum.textContent = 'Only one person is in this group so far, so they cover it all.';
+    } else if (r.error && !r.needAmount && (draftTried || d.mode !== 'equal')) {
+      sum.textContent = r.error;
+      sum.classList.add('split-bad');
+    } else if (d.mode === 'equal' || d.currency !== baseCur()) {
+      sum.textContent = r.perHead ? `${fmt(Math.round(r.perHead))}/person · ${plural(r.ids.length, 'person', 'people')}` : r.ids ? `Split between ${plural(r.ids.length, 'person', 'people')}` : '';
+    } else {
+      sum.textContent = r.shares ? `${d.mode === 'exact' ? 'Exact amounts' : d.mode === 'percent' ? 'Percentages' : 'Shares'} for ${plural(Object.keys(r.shares).length, 'person', 'people')}` : '';
+    }
+    syncChrome();
+  }
+
+  function validateDraft() {
+    const d = draft;
+    d.desc = $('exp-desc').value;
+    d.amount = $('exp-amount').value;
+    if (!d.desc.trim()) return { error: 'Add a description, like “Dinner”', field: 'exp-desc' };
+    const amt = parseMoney(d.amount);
+    if (amt.error) return { error: amt.error, field: 'exp-amount' };
+    if (!memberIds().length) return { error: 'Add people to the group first (Group settings, Members).' };
+    if (!d.fromKitty && !memberOf(d.payer)) return { error: 'Choose who paid', field: 'exp-payer-btn' };
+    const r = splitResult(d);
+    if (r.error) return { error: r.error, field: 'exp-split-btn' };
+    return { amt, r };
+  }
+
+  function markInvalid(field) {
+    ['exp-desc', 'exp-amount'].forEach((id) => $(id).setAttribute('aria-invalid', String(id === field)));
+  }
+
+  function saveExpense() {
+    if (!draft) return;
+    draftTried = true;
+    const v = validateDraft();
+    const err = $('exp-form-error');
+    if (v.error) {
+      err.textContent = v.error;
+      err.hidden = false;
+      markInvalid(v.field);
+      haptic('error');
+      paintEditor();
+      if (v.field && $(v.field)) $(v.field).focus();
+      return;
+    }
+    if (apiUrl && navigator.onLine === false) {
+      err.textContent = "You're offline. Connect to the internet and try again.";
+      err.hidden = false;
+      haptic('error');
+      return;
+    }
+    err.hidden = true;
+    markInvalid('');
+    const d = draft;
+    const id = d.id;
+    const payload = { desc: d.desc.trim(), category: d.category, amount: v.amt.paise / 100, currency: d.currency };
+    if (!d.fromKitty) payload.payer_id = d.payer;
+    if (d.mode === 'equal' || d.currency !== baseCur()) payload.split_ids = v.r.ids;
+    else {
+      payload.shares_paise = v.r.shares;
+      payload.split_mode = d.mode;
+    }
+    if (id) payload.event_id = id;
+    const saved = clone(Object.assign({}, d, { included: d.included.slice() }));
+    haptic('light');
+    closeLayer($('sheet-expense'));
+    if (!id && window.scrollY > 200) window.scrollTo({ top: 0, behavior: motionOff() ? 'auto' : 'smooth' });
+    mutate(id ? 'edit_expense' : 'add_expense', payload, {
+      optimistic: true,
+      success: id ? 'Expense updated' : `Added “${payload.desc}”`,
+      onError: (msg, e) => {
+        if (isConflict(e) && id) return toast(msg, 'error');
+        // Bring the form back exactly as it was, with the reason, so nothing typed is lost.
+        openEditor(null, { draft: saved, error: msg });
+      }
+    });
+  }
+
+  // ---- Payer, category and split pickers
+
+  function openPayer() {
+    if (!draft || draft.fromKitty) return;
+    const mine = me();
+    $('payer-list').innerHTML = state.members.map((m) => `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${m.id === draft.payer}" data-payer="${esc(m.id)}">
+      ${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span></span>
+      <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>`).join('');
+    openLayer($('sheet-payer'));
+  }
+
+  function openCategory() {
+    if (!draft) return;
+    $('cat-grid').innerHTML = Object.keys(CATS).map((c) => `<button type="button" class="cat-pick" data-cat="${c}" aria-pressed="${c === catOf(draft.category)}">${catTile(c)}<span>${CATS[c].label}</span></button>`).join('');
+    openLayer($('sheet-category'));
+  }
+
+  function openSplit() {
+    if (!draft) return;
+    draft.desc = $('exp-desc').value;
+    draft.amount = $('exp-amount').value;
+    if (draft.currency !== baseCur()) draft.mode = 'equal';
+    paintSplit(true);
+    openLayer($('sheet-split'));
+  }
+
+  function paintSplit(rebuild) {
+    const d = draft;
+    const foreign = d.currency !== baseCur();
+    document.querySelectorAll('#sheet-split [role="tab"]').forEach((tab) => {
+      const on = tab.dataset.mode === d.mode;
+      tab.setAttribute('aria-selected', String(on));
+      tab.tabIndex = on ? 0 : -1;
+      tab.disabled = foreign && tab.dataset.mode !== 'equal';
+    });
+    const amt = parseMoney(d.amount);
+    $('split-hint').textContent = foreign
+      ? `Exact amounts, percentages and shares need the amount in ${baseCur()}. This one is in ${d.currency}, so it is split equally.`
+      : d.mode === 'equal' ? 'Tick everyone who shares this.'
+      : d.mode === 'exact' ? (amt.paise ? `Enter what each person owes. Total ${fmt(amt.paise)}.` : 'Enter the total amount first.')
+      : d.mode === 'percent' ? 'Enter each person’s percentage. It must add up to 100%.'
+      : 'Give people shares, like 2 for a couple and 1 for everyone else.';
+    const list = $('split-list');
+    if (rebuild) {
+      list.innerHTML = state.members.map((m) => {
+        const name = esc(m.id === me() ? m.name + ' (you)' : m.name);
+        if (d.mode === 'equal' || foreign) {
+          return `<label class="list-row split-row">${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${name}</span><span class="row-sub" data-each="${esc(m.id)}"></span></span>
+            <input type="checkbox" class="tick" data-inc="${esc(m.id)}" ${d.included.indexOf(m.id) !== -1 ? 'checked' : ''} aria-label="Include ${esc(m.name)}"></label>`;
+        }
+        const unit = d.mode === 'exact' ? `<span class="unit">${esc(fmt(0).replace(/[\d.,\s]/g, '') || baseCur())}</span>` : '';
+        const tail = d.mode === 'percent' ? '<span class="unit">%</span>' : '';
+        return `<label class="list-row split-row">${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${name}</span><span class="row-sub" data-each="${esc(m.id)}"></span></span>
+          <span class="split-input-wrap">${unit}<input class="split-input" type="text" inputmode="decimal" autocomplete="off" data-val="${esc(m.id)}" value="${esc(d.values[m.id] || '')}" placeholder="0" aria-label="${d.mode === 'exact' ? 'Amount' : d.mode === 'percent' ? 'Percent' : 'Shares'} for ${esc(m.name)}">${tail}</span></label>`;
+      }).join('');
+    }
+    paintSplitStatus();
+  }
+
+  function paintSplitStatus() {
+    const d = draft;
+    const r = splitResult(d);
+    const foreign = d.currency !== baseCur();
+    document.querySelectorAll('#split-list [data-each]').forEach((el) => {
+      const id = el.dataset.each;
+      const v = r.shares && r.shares[id];
+      el.textContent = v ? fmt(v) : (d.mode === 'equal' || foreign) && d.included.indexOf(id) === -1 ? 'Not included' : '';
+    });
+    const foot = $('split-footer');
+    const status = $('split-status');
+    const allBtn = $('split-all');
+    status.className = 'hint';
+    if (d.mode === 'equal' || foreign) {
+      foot.textContent = r.perHead ? `${fmt(Math.round(r.perHead))}/person` : r.error ? '' : 'Split equally';
+      status.textContent = r.ids ? `(${plural(r.ids.length, 'person', 'people')})` : r.status || '';
+      if (r.error && !r.ids) status.classList.add('split-bad');
+      allBtn.hidden = false;
+      const all = state.members.every((m) => d.included.indexOf(m.id) !== -1);
+      allBtn.textContent = all ? 'None' : 'All';
+    } else {
+      allBtn.hidden = true;
+      if (r.needAmount) {
+        foot.textContent = 'Enter the amount first';
+        status.textContent = '';
+      } else if (d.mode === 'exact') {
+        foot.textContent = `${fmt(r.sum || 0)} of ${fmt(r.base || 0)}`;
+        status.textContent = r.status || '';
+        status.classList.add(r.error ? 'split-bad' : 'split-ok');
+      } else if (d.mode === 'percent') {
+        foot.textContent = `${r.sum || 0}% of 100%`;
+        status.textContent = r.status || '';
+        status.classList.add(r.error ? 'split-bad' : 'split-ok');
+      } else {
+        foot.textContent = r.status || '';
+        status.textContent = r.error ? r.error : `${fmt(r.base || 0)} shared out`;
+        status.classList.add(r.error ? 'split-bad' : 'split-ok');
+      }
+    }
+  }
+
+  function splitDone() {
+    const r = splitResult(draft);
+    if (r.error && !r.needAmount) {
+      const status = $('split-status');
+      status.textContent = r.error;
+      status.className = 'hint split-bad';
+      haptic('error');
+      return;
+    }
+    haptic('light');
+    closeLayer($('sheet-split'));
+    paintEditor();
+  }
+
+  function onMainButton() {
+    const top = topLayer();
+    if (!top) return;
+    if (top.el.id === 'sheet-expense') saveExpense();
+    else if (top.el.id === 'sheet-split') splitDone();
+  }
+
+  // ---------------------------------------------------------------- Settle up
+
+  function payPageHref(p) {
+    const rec = memberOf(p.to) || {};
+    const from = memberOf(p.from) || {};
+    const base = new URL(state.pay_page_url || 'pay.html', location.href);
+    base.hash = '';
+    const q = { to: rec.name || p.to, from: from.name || p.from, pa: rec.upi_id || '', am: p.amount, tn: state.settings.title || 'Group split' };
+    // Same encoding as ImportExport.buildPayPageUrl in the bot.
+    const qs = Object.keys(q)
+      .filter((k) => q[k] !== '' && q[k] !== undefined && q[k] !== null)
+      .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(String(q[k])))
+      .join('&');
+    return base.href + (base.search ? '&' : '?') + qs;
+  }
+  const pairKey = (p) => p.from + '->' + p.to;
+
+  function openSettle() {
+    clearSheetError('settle-error');
+    renderSettle();
+    openLayer($('sheet-settle'));
+  }
+
+  function renderSettle() {
+    const plan = currentPlan();
+    const mine = me();
+    const iOwe = plan.filter((p) => p.from === mine);
+    const owedMe = plan.filter((p) => p.to === mine);
+    const others = plan.filter((p) => p.from !== mine && p.to !== mine);
+    const pendingMine = state.payments.filter((p) => p.status !== 'confirmed' && p.from_id === mine);
+    const out = [];
+    const whyBtn = (p) => `<button type="button" class="btn sm ghost why-btn" data-why="${esc(pairKey(p))}"><svg class="ic sm" aria-hidden="true"><use href="#i-help"/></svg>Why?</button>`;
+    const whyIcon = (p) => `<button type="button" class="icon-btn why-btn" data-why="${esc(pairKey(p))}" aria-label="Why does ${esc(rawName(p.from))} pay ${esc(rawName(p.to))}?"><svg class="ic" aria-hidden="true"><use href="#i-help"/></svg></button>`;
+    if (!plan.length) {
+      out.push(`<div class="empty-state"><span class="big-ic"><svg class="ic"><use href="#i-checkc"/></svg></span>
+        <strong>${state.expenses.length ? 'Everyone is settled up' : 'Nothing to settle yet'}</strong>
+        <p class="hint">${state.expenses.length ? 'No payments are needed right now.' : 'Once expenses are added, this shows who pays whom.'}</p></div>`);
+    }
+    if (iOwe.length) {
+      out.push('<section class="settle-group"><h3 class="section-title">You owe</h3>' + iOwe.map((p) => {
+        const waiting = pendingMine.find((x) => x.to_id === p.to);
+        return `<div class="settle-card" data-pair="${esc(pairKey(p))}">
+          <div class="settle-who">${avatar(p.to)}<span class="t">You owe <strong>${esc(rawName(p.to))}</strong></span><span class="amt neg">${fmtR(p.amount)}</span></div>
+          <div class="settle-actions"><a class="btn primary pay-link" href="${esc(payPageHref(p))}" data-external>Pay ${fmtR(p.amount)} with UPI</a>${whyBtn(p)}</div>
+          <p class="settle-note">${waiting ? `You said you paid ${fmt(waiting.amount_paise)}. Waiting for ${esc(rawName(p.to))} to confirm.` : `${esc(rawName(p.to))} marks it as received once the money arrives.`}</p>
+        </div>`;
+      }).join('') + '</section>');
+    }
+    if (owedMe.length) {
+      out.push('<section class="settle-group"><h3 class="section-title">Owes you</h3>' + owedMe.map((p) => {
+        const from = memberOf(p.from) || {};
+        const remind = from.is_offline ? `<a class="btn sm ghost" href="https://wa.me/?text=${encodeURIComponent(`Hi ${from.name || ''}, you owe ${rawName(p.to)} ${fmtR(p.amount)} for ${state.settings.title || 'our group'}. Pay here: ${payPageHref(p)}`)}" data-external target="_blank" rel="noopener"><svg class="ic sm" aria-hidden="true"><use href="#i-send"/></svg>Remind</a>` : '';
+        return `<div class="settle-card" data-pair="${esc(pairKey(p))}">
+          <div class="settle-who">${avatar(p.from)}<span class="t"><strong>${esc(rawName(p.from))}</strong> owes you</span><span class="amt pos">${fmtR(p.amount)}</span></div>
+          <div class="settle-actions"><button type="button" class="btn good" data-receive="${esc(pairKey(p))}" aria-label="Mark ${fmtR(p.amount)} from ${esc(rawName(p.from))} as received"><svg class="ic sm" aria-hidden="true"><use href="#i-check"/></svg>Mark as received</button>${whyBtn(p)}${remind}</div>
+        </div>`;
+      }).join('') + '</section>');
+    }
+    if (others.length) {
+      out.push('<section class="settle-group"><h3 class="section-title">Between others</h3><div class="list">' + others.map((p) =>
+        `<div class="list-row other-row" data-pair="${esc(pairKey(p))}">${avatar(p.from, 'sm')}<span class="row-main"><span class="row-title">${esc(rawName(p.from))} pays ${esc(rawName(p.to))}</span><span class="row-sub">${fmtR(p.amount)}</span></span>${whyIcon(p)}</div>`
+      ).join('') + '</div></section>');
+    }
+    const html = out.join('');
+    const list = $('settle-list');
+    if (list._html !== html) {
+      list.innerHTML = html;
+      list._html = html;
+    }
+    const simplified = state.settings.simplify !== false;
+    $('settle-mode-hint').textContent = !plan.length ? '' : simplified
+      ? `Simplified: ${plural(state.simplified_debts.length, 'payment')} settle everyone (instead of ${state.direct_debts.length}). You can change this in Balances.`
+      : 'Showing who owes whom directly. Turn on “Simplify group debts” in Balances for fewer payments.';
+  }
+
+  function findPair(key) {
+    return currentPlan().find((p) => pairKey(p) === key);
+  }
+
+  function markReceived(key, btn) {
+    const p = findPair(key);
+    if (!p || !tapGuard('recv' + key)) return;
+    if (btn) btn.disabled = true;
+    haptic('medium');
+    clearSheetError('settle-error');
+    mutate('confirm_payment', { from_id: p.from, to_id: p.to, amount: p.amount }, {
+      optimistic: true,
+      success: `Marked ${fmtR(p.amount)} from ${rawName(p.from)} as received`,
+      toast: true,
+      onError: (msg) => {
+        if (isOpen($('sheet-settle'))) sheetError('settle-error', msg);
+        else toast(msg, 'error');
+      }
+    });
+  }
+
+  let whyPair = null;
+  function pairWhy(p) {
+    const lines = [`Why ${rawName(p.from)} → ${rawName(p.to)} ${fmtR(p.amount)}?`, ''];
+    const holder = state.kitty && state.kitty.holder_id;
+    let n = 0;
+    state.expenses.forEach((e) => {
+      const payer = e.from_kitty ? holder : e.payer_id;
+      if (n >= 12) return;
+      if (payer === p.to && e.shares[p.from] > 0) { lines.push(`• ${e.desc}: ${rawName(p.from)}'s share ${fmt(e.shares[p.from])}, paid by ${rawName(p.to)}`); n++; }
+      if (payer === p.from && e.shares[p.to] > 0) { lines.push(`• ${e.desc}: ${rawName(p.to)}'s share ${fmt(e.shares[p.to])}, paid by ${rawName(p.from)} (counts back)`); n++; }
+    });
+    state.payments.forEach((x) => {
+      if (x.status !== 'confirmed') return;
+      if ((x.from_id === p.from && x.to_id === p.to) || (x.from_id === p.to && x.to_id === p.from)) lines.push(`• Payment: ${rawName(x.from_id)} paid ${rawName(x.to_id)} ${fmt(x.amount_paise)}`);
+    });
+    if (n >= 12) lines.push('• …and more expenses between them.');
+    return lines.join('\n');
+  }
+  function openWhy(key) {
+    const p = findPair(key);
+    if (!p) return;
+    whyPair = p;
+    const mine = me();
+    const text = (state.settings.simplify !== false && state.why_map && state.why_map[key]) || pairWhy(p);
+    $('why-body').textContent = text;
+    clearSheetError('why-error');
+    const box = $('why-record-box');
+    const btn = $('why-record');
+    if (p.to === mine) {
+      box.hidden = true;
+    } else if (p.from === mine) {
+      box.hidden = false;
+      box.querySelector('.hint').textContent = `Only ${rawName(p.to)} can mark this as received, once the money arrives. That keeps everyone’s balance honest.`;
+      btn.hidden = true;
+    } else {
+      box.hidden = false;
+      box.querySelector('.hint').textContent = 'Saw this money change hands? You can record it for them.';
+      btn.hidden = false;
+      btn.textContent = `Record ${fmtR(p.amount)} from ${rawName(p.from)} to ${rawName(p.to)}`;
+    }
+    openLayer($('sheet-why'));
+  }
+  function recordFromWhy() {
+    const p = whyPair;
+    if (!p || !tapGuard('rec' + pairKey(p))) return;
+    haptic('medium');
+    closeLayer($('sheet-why'));
+    mutate('confirm_payment', { from_id: p.from, to_id: p.to, amount: p.amount }, {
+      optimistic: true,
+      success: `Recorded ${fmtR(p.amount)} from ${rawName(p.from)} to ${rawName(p.to)}`,
+      toast: true
+    });
+  }
+
+  // ---------------------------------------------------------------- Balances
+
+  const expandedBalances = new Set();
+  function openBalances() {
+    clearSheetError('balances-error');
+    renderBalances();
+    openLayer($('sheet-balances'));
+  }
+  function renderBalances() {
+    const plan = currentPlan();
+    const t = state.totals;
+    const mine = me();
+    const ids = state.members.map((m) => m.id);
+    const html = ids.map((id, i) => {
+      const r = t[id] || { net: 0, paid: 0, share: 0 };
+      const net = Math.round(r.net);
+      const status = net >= DUST_PAISE ? `<span class="row-sub pos">${id === mine ? 'get' : 'gets'} back ${fmt(net)}</span>`
+        : net <= -DUST_PAISE ? `<span class="row-sub neg">${id === mine ? 'owe' : 'owes'} ${fmt(-net)}</span>` : '<span class="row-sub">settled up</span>';
+      const rel = plan.filter((p) => p.from === id || p.to === id).map((p) => p.from === id
+        ? `<span>${esc(nameOf(id))} ${id === mine ? 'owe' : 'owes'} ${esc(nameOf(p.to, false))} <strong>${fmtR(p.amount)}</strong></span>`
+        : `<span>${esc(nameOf(p.from))} ${p.from === mine ? 'owe' : 'owes'} ${esc(nameOf(id, false))} <strong>${fmtR(p.amount)}</strong></span>`);
+      rel.push(`<span>Paid ${fmt(r.paid)} · share of expenses ${fmt(r.share)}</span>`);
+      const open = expandedBalances.has(id);
+      return `<div class="bal-item"><button type="button" class="list-row tap bal-row" data-bal="${esc(id)}" aria-expanded="${open}" aria-controls="bal-d-${i}">${avatar(id)}
+        <span class="row-main"><span class="row-title">${esc(id === mine ? rawName(id) + ' (you)' : rawName(id))}</span>${status}</span>
+        <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
+        <div class="bal-detail" id="bal-d-${i}"${open ? '' : ' hidden'}>${rel.join('')}</div></div>`;
+    }).join('') || '<p class="list-row row-sub-only">Nobody is in this group yet.</p>';
+    const list = $('balance-list');
+    if (list._html !== html) {
+      list.innerHTML = html;
+      list._html = html;
+    }
+    const sw = $('simplify-switch');
+    sw.checked = state.settings.simplify !== false;
+    $('simplify-hint').textContent = state.simplified_debts.length < state.direct_debts.length
+      ? `${plural(state.simplified_debts.length, 'payment')} instead of ${state.direct_debts.length}`
+      : 'Fewest payments to settle everyone';
+  }
+
+  // ---------------------------------------------------------------- Totals
+
+  let lastTotal = null;
+  function openTotals() {
+    renderTotals();
+    openLayer($('sheet-totals'));
+  }
+  function renderTotals() {
+    const rep = state.report || {};
+    const mine = me();
+    const t = state.totals[mine] || { share: 0, paid: 0 };
+    $('total-spent').classList.toggle('long', fmt(rep.total_paise || 0).length > 11);
+    tweenMoney($('total-spent'), lastTotal, rep.total_paise || 0, (v) => fmt(v));
+    lastTotal = rep.total_paise || 0;
+    $('total-sub').textContent = rep.expense_count ? `across ${plural(rep.expense_count, 'expense')}${rep.top_spender ? ' · most paid by ' + nameOf(rep.top_spender.id, false) : ''}` : 'No expenses yet';
+    $('my-share').textContent = fmt(t.share);
+    $('my-paid').textContent = fmt(t.paid);
+    const budget = state.settings.budget_paise || 0;
+    $('budget-section').hidden = !(budget > 0);
+    if (budget > 0) {
+      const spent = rep.total_paise || 0;
+      const pct = Math.round((spent / budget) * 100);
+      $('budget-summary').innerHTML = `<strong>${fmt(spent)}</strong> of ${fmt(budget)} used · ${pct}%${pct >= 100 ? ' · over budget' : pct >= 80 ? ' · nearly there' : ''}`;
+      const bar = $('budget-bar');
+      bar.style.inlineSize = Math.min(100, pct) + '%';
+      bar.classList.toggle('warn', pct >= 80);
+    }
+    const cats = rep.categories || [];
+    const max = cats.length ? cats[0].amount_paise : 1;
+    $('category-bars').innerHTML = cats.length ? cats.map((c) => `<div class="cat-bar cat-${catOf(c.category)}">${catTile(c.category)}<span class="name">${esc(catLabel(c.category))}</span><span class="val">${fmt(c.amount_paise)}</span>
+      <div class="bar-track" aria-hidden="true"><div class="bar-fill" style="inline-size:${Math.max(3, Math.round((c.amount_paise / max) * 100))}%"></div></div></div>`).join('')
+      : '<p class="hint">Categories appear once you add expenses.</p>';
+    const k = state.kitty || {};
+    $('kitty-section').hidden = !(k.total_in_paise > 0);
+    if (k.total_in_paise > 0) {
+      $('kitty-summary').textContent = `${fmt(k.total_in_paise)} collected · ${fmt(k.total_spent_paise)} spent · ${fmt(k.balance_paise)} left${k.holder_id ? ' · held by ' + nameOf(k.holder_id, false) : ''}`;
+    }
+    renderCard();
+  }
+
+  function renderCard() {
+    const rep = state.report || {};
+    const title = state.settings.title || 'Trip summary';
+    const short = Array.from(title).length > 26 ? Array.from(title).slice(0, 25).join('') + '…' : title;
+    const topName = rep.top_spender ? String(rep.top_spender.name || '') : '';
+    const top = rep.top_spender ? `${topName.length > 22 ? topName.slice(0, 21) + '…' : topName} (${fmt(rep.top_spender.amount_paise)})` : '—';
+    const f = 'font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif"';
+    const svg = `<svg id="trip-card-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(title)} summary card" viewBox="0 0 520 220" width="520" height="220">
+      <defs><linearGradient id="cardg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2b2875"/><stop offset="1" stop-color="#5753d6"/></linearGradient></defs>
+      <rect width="520" height="220" rx="18" fill="url(#cardg)"/>
+      <circle cx="470" cy="40" r="16" fill="#fff" opacity="0.14"/><path d="M466 29.6a10.4 10.4 0 0 0 0 20.8zM474 29.6a10.4 10.4 0 0 1 0 20.8z" fill="#fff"/>
+      <text x="28" y="44" fill="#c9c7ff" ${f} font-size="13" font-weight="700" letter-spacing="1.2">SPLITBOT SUMMARY</text>
+      <text x="28" y="80" fill="#ffffff" ${f} font-size="26" font-weight="800">${esc(short)}</text>
+      <text x="28" y="124" fill="#ffffff" ${f} font-size="30" font-weight="800">${esc(fmt(rep.total_paise || 0))}</text>
+      <text x="28" y="150" fill="#dcdaff" ${f} font-size="14">spent across ${esc(plural(rep.expense_count || 0, 'expense'))}</text>
+      <text x="28" y="182" fill="#dcdaff" ${f} font-size="14">Most paid by ${esc(top)}</text>
+      <text x="28" y="202" fill="#dcdaff" ${f} font-size="14">${esc(plural(currentPlan().length, 'payment'))} left to settle</text>
+    </svg>`;
+    const wrap = $('summary-card-wrap');
+    if (wrap._html !== svg) {
+      wrap.innerHTML = svg;
+      wrap._html = svg;
+    }
+  }
+
+  function cardPngBlob() {
+    const svg = $('trip-card-svg');
+    const xml = new XMLSerializer().serializeToString(svg);
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1040;
+        canvas.height = 440;
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        try {
+          canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not draw the card'))), 'image/png');
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.onerror = () => reject(new Error('Could not draw the card'));
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+    });
+  }
+
+  function downloadBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  const canShareFiles = (() => {
+    try {
+      return typeof navigator.canShare === 'function' && navigator.canShare({ files: [new File([''], 'x.png', { type: 'image/png' })] });
+    } catch (err) {
+      return false;
+    }
+  })();
+
+  // ---------------------------------------------------------------- Settings, members, bills
+
+  function openSettings() {
+    clearSheetError('settings-error');
+    renderSettings();
+    openLayer($('sheet-settings'));
+  }
+  function setIfIdle(el, value) {
+    if (document.activeElement !== el && el.value !== value) el.value = value;
+  }
+  function renderSettings() {
+    const s = state.settings;
+    const mine = me();
+    setIfIdle($('title-input'), s.title || '');
+    const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
+      <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
+      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? ' · not on Telegram' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
+      <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`).join('');
+    const ml = $('member-list');
+    const mhtml = members || '<p class="list-row row-sub-only">Nobody yet. People join when they message the group.</p>';
+    if (ml._html !== mhtml) {
+      ml.innerHTML = mhtml;
+      ml._html = mhtml;
+    }
+    $('trip-switch').checked = Boolean(s.trip_mode);
+    $('nightly-switch').checked = s.nightly_summary !== false;
+    $('settings-simplify-switch').checked = s.simplify !== false;
+    $('budget-input').placeholder = s.budget_paise ? toInput(s.budget_paise) : 'e.g. 40000';
+    setIfIdle($('budget-input'), s.budget_paise ? toInput(s.budget_paise) : '');
+    const k = state.kitty || {};
+    $('settings-kitty').textContent = k.total_in_paise > 0
+      ? `${fmt(k.balance_paise)} left of ${fmt(k.total_in_paise)} collected${k.holder_id ? ' · held by ' + nameOf(k.holder_id, false) : ''}`
+      : 'A shared pot for group costs. Add money when someone chips in.';
+    const ks = $('kitty-member');
+    const prev = ks.value;
+    const opts = state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('');
+    if (ks._html !== opts) {
+      ks.innerHTML = opts;
+      ks._html = opts;
+    }
+    ks.value = prev && memberOf(prev) ? prev : isMemberMe() ? mine : (state.members[0] || {}).id || '';
+    const bills = state.bills.map((b) => {
+      const items = b.items || [];
+      const claimed = items.filter((it) => (it.claimed_by || []).length).length;
+      return `<button type="button" class="list-row tap" data-bill="${esc(b.bill_id)}"><span class="row-icon"><svg class="ic"><use href="#i-receipt"/></svg></span>
+        <span class="row-main"><span class="row-title">${esc(b.merchant)}</span><span class="row-sub">${fmt(b.total_paise)} · ${claimed} of ${plural(items.length, 'item')} claimed</span></span>
+        <span class="status-pill${b.finalized_event_id ? '' : ' open'}">${b.finalized_event_id ? 'Saved' : 'Open'}</span></button>`;
+    }).join('');
+    const bl = $('settings-bills');
+    const bhtml = bills || '<p class="list-row row-sub-only">Send a photo of a bill in the group and the bot lists its items here.</p>';
+    if (bl._html !== bhtml) {
+      bl.innerHTML = bhtml;
+      bl._html = bhtml;
+    }
+    const cg = state.cross_group && state.cross_group[mine];
+    const cross = cg && cg.groups && cg.groups.length
+      ? cg.groups.map((g) => crossRow(esc(g.title || 'Group'), g.net_paise, g.currency)).join('') + crossOverall(cg)
+      : '<p class="list-row row-sub-only">Only this group so far.</p>';
+    const cl = $('cross-group-list');
+    if (cl._html !== cross) {
+      cl.innerHTML = cross;
+      cl._html = cross;
+    }
+    $('settings-about').textContent = isDemo
+      ? 'Demo mode: this sample group lives only on this device.'
+      : `Synced with your SplitBot server${lastSync ? ' at ' + timeFmt.format(new Date(lastSync)) : ''}.`;
+  }
+
+  function crossRow(label, net, cur) {
+    const cls = net >= DUST_PAISE ? 'pos' : net <= -DUST_PAISE ? 'neg' : 'none';
+    const text = Math.abs(net) < DUST_PAISE ? 'settled' : (net > 0 ? 'you’re owed ' : 'you owe ') + fmt(net, cur);
+    return `<div class="list-row"><span class="row-main"><span class="row-title">${label}</span></span><span class="row-end"><span class="amt ${cls}">${text}</span></span></div>`;
+  }
+  // Different currencies are never added together.
+  function crossOverall(cg) {
+    const byCur = cg.by_currency || {};
+    const curs = Object.keys(byCur);
+    if (curs.length > 1) return curs.map((c) => crossRow('<strong>Overall in ' + esc(c) + '</strong>', byCur[c], c)).join('');
+    return crossRow('<strong>Overall</strong>', cg.net_paise, curs[0]);
+  }
+
+  function toggleSetting(input) {
+    const key = input.dataset.setting;
+    const value = input.checked;
+    haptic('light');
+    const settings = {};
+    settings[key] = value;
+    mutate('update_settings', { settings }, {
+      optimistic: true,
+      haptic: false,
+      success: (key === 'simplify' ? 'Simplify debts ' : key === 'trip_mode' ? 'Trip mode ' : 'Nightly summary ') + (value ? 'on' : 'off')
+    });
+  }
+
+  let memberId = '';
+  function openMember(id) {
+    if (!memberOf(id)) return;
+    memberId = id;
+    clearSheetError('member-error');
+    $('upi-input').value = memberOf(id).upi_id || '';
+    $('rule-text').value = '';
+    renderMember();
+    openLayer($('sheet-member'));
+  }
+  function renderMember() {
+    const m = memberOf(memberId);
+    if (!m) {
+      if (isOpen($('sheet-member'))) closeLayer($('sheet-member'));
+      return;
+    }
+    $('member-title').textContent = m.id === me() ? m.name + ' (you)' : m.name;
+    setIfIdle($('upi-input'), m.upi_id || '');
+    const rules = (m.rules || []).map((r) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(r)}</span></span>
+      <button type="button" class="btn sm danger-text" data-rule="${esc(r)}" aria-label="Remove rule ${esc(r)}">Remove</button></div>`).join('');
+    const rl = $('rules-list');
+    const html = rules || '<p class="list-row row-sub-only">No rules. Every expense can include them.</p>';
+    if (rl._html !== html) {
+      rl.innerHTML = html;
+      rl._html = html;
+    }
+  }
+
+  let billId = '';
+  function openBill(id) {
+    if (!state.bills.some((b) => b.bill_id === id)) return false;
+    billId = id;
+    clearSheetError('bill-error');
+    renderBill();
+    openLayer($('sheet-bill'));
+    return true;
+  }
+  function renderBill() {
+    const b = state.bills.find((x) => x.bill_id === billId);
+    if (!b) {
+      if (isOpen($('sheet-bill'))) closeLayer($('sheet-bill'));
+      return;
+    }
+    $('bill-title').textContent = b.merchant;
+    $('bill-meta').textContent = `Paid by ${nameOf(b.payer_id, false)} · ${fmt(b.total_paise)}${b.tax_paise ? ' incl. ' + fmt(b.tax_paise) + ' tax' : ''}`;
+    const sel = $('bill-claimer');
+    const prev = sel.value;
+    const opts = state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.id === me() ? m.name + ' (you)' : m.name)}</option>`).join('');
+    if (sel._html !== opts) {
+      sel.innerHTML = opts;
+      sel._html = opts;
+    }
+    sel.value = prev && memberOf(prev) ? prev : isMemberMe() ? me() : (state.members[0] || {}).id || '';
+    const claimer = sel.value;
+    const done = Boolean(b.finalized_event_id);
+    const items = (b.items || []).map((it) => {
+      const by = it.claimed_by || [];
+      const on = by.indexOf(claimer) !== -1;
+      return `<div class="list-row bill-item"><span class="row-main"><span class="row-title">${esc(it.name)}</span>
+        <span class="row-sub">${fmt(it.amount_paise)}${by.length ? ' · ' + esc(by.map((id) => rawName(id)).join(', ')) : ' · nobody yet'}</span></span>
+        <button type="button" class="claim-btn" data-item="${esc(it.id)}" aria-pressed="${on}"${done ? ' disabled' : ''} aria-label="${esc((on ? 'Remove ' : 'Claim ') + it.name)}">${on ? '<svg class="ic sm" aria-hidden="true"><use href="#i-check"/></svg>Mine' : 'I had it'}</button></div>`;
+    }).join('');
+    const il = $('bill-items');
+    if (il._html !== items) {
+      il.innerHTML = items;
+      il._html = items;
+    }
+    const unclaimed = (b.items || []).filter((it) => !(it.claimed_by || []).length);
+    $('bill-unclaimed').hidden = !unclaimed.length || done;
+    $('bill-unclaimed').textContent = unclaimed.length ? `Nobody has tapped ${listNames(unclaimed.map((it) => it.name))} yet.` : '';
+    const act = done
+      ? `<div class="row gap center"><span class="status-pill">Saved to expenses</span><button type="button" class="btn sm tonal" data-open-expense="${esc(b.finalized_event_id)}">View expense</button></div>`
+      : '<button type="button" id="bill-finalize" class="btn primary block">Save to expenses</button>';
+    const ab = $('bill-actions');
+    if (ab._html !== act) {
+      ab.innerHTML = act;
+      ab._html = act;
+    }
+  }
+
+  // ---------------------------------------------------------------- CSV export
+
+  function demoCsv() {
+    const header = ['Date', 'Description', 'Category', 'Cost', 'Currency'].concat(state.members.map((m) => m.name)).join(',');
+    const lines = state.expenses.map((e) => {
+      const d = new Date(tsOf(e.ts) || Date.now()).toISOString().slice(0, 10);
+      const cols = [d, e.desc, e.category, (e.amount_paise / 100).toFixed(2), baseCur()].concat(
+        state.members.map((m) => (((e.payer_id === m.id ? e.amount_paise : 0) - ((e.shares || {})[m.id] || 0)) / 100).toFixed(2)));
+      return cols.map((c) => (/[",\n]/.test(String(c)) ? '"' + String(c).replace(/"/g, '""') + '"' : c)).join(',');
+    });
+    return [header].concat(lines).join('\n');
+  }
+  async function exportCsv(btn) {
+    if (!state || (btn && btn.getAttribute('aria-busy') === 'true')) return;
+    let csv = '';
+    if (apiUrl) {
+      setBusy(btn, true);
+      try {
+        csv = (await apiGet('export_csv')).csv || '';
+      } catch (err) {
+        haptic('error');
+        toast(friendlyError(err), 'error');
+        return;
+      } finally {
+        setBusy(btn, false);
+      }
+    } else {
+      csv = demoCsv();
+    }
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const name = 'splitbot-export.csv';
+    if (inTelegram && canShareFiles) {
+      try {
+        await navigator.share({ files: [new File([blob], name, { type: 'text/csv' })], title: state.settings.title || 'SplitBot export' });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    downloadBlob(blob, name);
+    toast(`Exported ${plural(state.expenses.length, 'expense')}`);
+  }
+
+  // ---------------------------------------------------------------- Deep links
+
+  function applyRoute(fresh) {
+    const r = pendingRoute;
+    if (!r || !state) return;
+    if (r.report) {
+      pendingRoute = null;
+      if (!isOpen($('sheet-totals'))) openTotals();
+    } else if (r.edit) {
+      const ex = state.expenses.find((e) => e.event_id === r.edit);
+      if (ex) {
+        pendingRoute = null;
+        if (!isOpen($('sheet-expense'))) openEditor(ex);
+      } else if (fresh) {
+        pendingRoute = null;
+        toast('That expense was deleted or no longer exists.', 'error');
+      }
+    } else if (r.bill) {
+      if (state.bills.some((b) => b.bill_id === r.bill)) {
+        pendingRoute = null;
+        if (!isOpen($('sheet-bill'))) openBill(r.bill);
+      } else if (fresh) {
+        pendingRoute = null;
+        toast('That bill no longer exists.', 'error');
+      }
+    } else {
+      pendingRoute = null;
+    }
+  }
+
+  // ---------------------------------------------------------------- Events
+
+  function wire() {
+    // iOS only shows :active press states when a touch listener exists.
+    document.addEventListener('touchstart', () => {}, { passive: true });
+
+    document.addEventListener('click', (e) => {
+      const t = e.target;
+      const ext = t.closest('a[data-external]');
+      if (ext && inTelegram && typeof tg.openLink === 'function') {
+        e.preventDefault();
+        tg.openLink(ext.href);
+        return;
+      }
+      const closer = t.closest('[data-close]');
+      if (closer) {
+        const d = closer.closest('dialog');
+        if (d) closeLayer(d);
+        return;
+      }
+      const opener = t.closest('[data-open]');
+      if (opener) {
+        const what = opener.dataset.open;
+        if (what === 'add') openEditor(null);
+        else if (what === 'settings') openSettings();
+        else if (what === 'balances') openBalances();
+        return;
+      }
+      const bill = t.closest('[data-bill]');
+      if (bill && state) {
+        if (!openBill(bill.dataset.bill)) toast('That bill no longer exists.', 'error');
+      }
+    });
+
+    document.querySelectorAll('dialog').forEach((d) => {
+      d.addEventListener('cancel', (e) => {
+        e.preventDefault();
+        closeTop();
+      });
+      // Closed by the browser itself (e.g. a second Escape): keep the stack in step.
+      d.addEventListener('close', () => {
+        const L = layers.find((l) => l.el === d);
+        if (L && !d.open) finishClose(L);
+      });
+      bindSheetDrag(d);
+    });
+
+    $('fab-add').addEventListener('click', () => openEditor(null));
+    $('settings-btn').addEventListener('click', () => state && openSettings());
+    $('chip-settle').addEventListener('click', () => state && openSettle());
+    $('chip-balances').addEventListener('click', () => state && openBalances());
+    $('chip-totals').addEventListener('click', () => state && openTotals());
+    $('chip-export').addEventListener('click', (e) => exportCsv(e.currentTarget));
+    $('export-csv-btn').addEventListener('click', (e) => exportCsv(e.currentTarget));
+    $('app-error-retry').addEventListener('click', () => { hideBanner(); refresh(); });
+    $('app-error-close').addEventListener('click', hideBanner);
+    $('gate-retry').addEventListener('click', () => { if (gateAction) gateAction(); });
+
+    // Search (debounced so typing stays smooth with hundreds of rows)
+    const sb = $('search-btn');
+    sb.addEventListener('click', () => {
+      const bar = $('search-bar');
+      const show = bar.hidden;
+      bar.hidden = !show;
+      sb.setAttribute('aria-expanded', String(show));
+      if (show) $('feed-search').focus();
+      else if (searchQuery) {
+        searchQuery = '';
+        $('feed-search').value = '';
+        renderFeed();
+      }
+    });
+    let searchTimer = 0;
+    $('feed-search').addEventListener('input', (e) => {
+      clearTimeout(searchTimer);
+      const v = e.target.value;
+      searchTimer = setTimeout(() => {
+        searchQuery = v;
+        feedLimit = 80;
+        if (state) renderFeed();
+      }, 120);
+    });
+    $('feed-search').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        sb.click();
+        sb.focus();
+      }
+    });
+
+    $('feed').addEventListener('click', (e) => {
+      if (e.target.closest('#feed-more')) {
+        feedLimit += 80;
+        renderFeed();
+        return;
+      }
+      const row = e.target.closest('.feed-row');
+      if (!row) return;
+      if (row.getAttribute('aria-disabled') === 'true') return toast('Still saving this one…');
+      openDetail(row.dataset.key);
+    });
+
+    // Detail
+    $('detail-edit').addEventListener('click', () => {
+      const it = findItem(detailKey);
+      if (it && detailKey[0] === 'e') openEditor(it);
+    });
+    $('detail-delete').addEventListener('click', () => {
+      $('detail-delete').hidden = true;
+      $('detail-confirm').hidden = false;
+      haptic('warning');
+      $('detail-delete-cancel').focus();
+    });
+    $('detail-delete-cancel').addEventListener('click', () => {
+      $('detail-confirm').hidden = true;
+      $('detail-delete').hidden = false;
+      $('detail-delete').focus();
+    });
+    $('detail-delete-confirm').addEventListener('click', deleteFromDetail);
+
+    // Expense form
+    $('expense-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      saveExpense();
+    });
+    $('exp-desc').addEventListener('input', (e) => {
+      draft.desc = e.target.value;
+      if (draft.catAuto) {
+        const c = guessCategory(draft.desc);
+        if (c !== draft.category) {
+          draft.category = c;
+          paintEditor();
+        }
+      }
+      if (draftTried) e.target.setAttribute('aria-invalid', String(!e.target.value.trim()));
+    });
+    $('exp-desc').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('exp-amount').focus();
+      }
+    });
+    $('exp-amount').addEventListener('input', (e) => {
+      draft.amount = e.target.value;
+      if (draftTried) e.target.setAttribute('aria-invalid', String(Boolean(parseMoney(draft.amount).error)));
+      paintEditor();
+    });
+    $('exp-currency').addEventListener('change', (e) => {
+      draft.currency = e.target.value;
+      if (draft.currency !== baseCur() && draft.mode !== 'equal') {
+        draft.mode = 'equal';
+        toast('Other currencies are split equally');
+      }
+      paintEditor();
+    });
+    $('exp-cat-btn').addEventListener('click', openCategory);
+    $('exp-payer-btn').addEventListener('click', openPayer);
+    $('exp-split-btn').addEventListener('click', openSplit);
+    $('exp-with').addEventListener('click', openSplit);
+    $('payer-list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-payer]');
+      if (!b) return;
+      draft.payer = b.dataset.payer;
+      haptic('select');
+      document.querySelectorAll('#payer-list [data-payer]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+      paintEditor();
+      closeLayer($('sheet-payer'));
+    });
+    $('cat-grid').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-cat]');
+      if (!b) return;
+      draft.category = b.dataset.cat;
+      draft.catAuto = false;
+      haptic('select');
+      paintEditor();
+      closeLayer($('sheet-category'));
+    });
+
+    // Split options
+    document.querySelectorAll('#sheet-split [role="tab"]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        if (tab.disabled || draft.mode === tab.dataset.mode) return;
+        const prev = draft.mode;
+        draft.mode = tab.dataset.mode;
+        // Start each mode from something sensible instead of blanks.
+        const amt = parseMoney(draft.amount);
+        const inc = memberIds().filter((id) => draft.included.indexOf(id) !== -1);
+        if (draft.mode !== 'equal' && prev !== draft.mode && inc.length) {
+          draft.values = {};
+          if (draft.mode === 'exact' && amt.paise) {
+            const s = splitEqual(amt.paise, inc);
+            inc.forEach((id) => { draft.values[id] = toInput(s[id]); });
+          } else if (draft.mode === 'percent') {
+            const s = splitEqual(10000, inc);
+            inc.forEach((id) => { draft.values[id] = String(s[id] / 100); });
+          } else if (draft.mode === 'shares') {
+            inc.forEach((id) => { draft.values[id] = '1'; });
+          }
+        }
+        haptic('select');
+        paintSplit(true);
+      });
+      tab.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        const tabs = Array.from(document.querySelectorAll('#sheet-split [role="tab"]:not(:disabled)'));
+        const i = tabs.indexOf(tab);
+        const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+        next.focus();
+        next.click();
+      });
+    });
+    $('split-list').addEventListener('change', (e) => {
+      const inc = e.target.dataset.inc;
+      if (!inc) return;
+      const on = e.target.checked;
+      draft.included = memberIds().filter((id) => (id === inc ? on : draft.included.indexOf(id) !== -1));
+      haptic('select');
+      paintSplitStatus();
+    });
+    $('split-list').addEventListener('input', (e) => {
+      const id = e.target.dataset.val;
+      if (!id) return;
+      draft.values[id] = e.target.value;
+      paintSplitStatus();
+    });
+    $('split-all').addEventListener('click', () => {
+      const all = state.members.every((m) => draft.included.indexOf(m.id) !== -1);
+      draft.included = all ? [] : memberIds();
+      haptic('select');
+      paintSplit(true);
+    });
+    $('split-done').addEventListener('click', splitDone);
+    $('sheet-split').addEventListener('close', () => draft && paintEditor());
+
+    // Settle up and Why?
+    $('settle-list').addEventListener('click', (e) => {
+      const recv = e.target.closest('[data-receive]');
+      if (recv) return markReceived(recv.dataset.receive, recv);
+      const why = e.target.closest('[data-why]');
+      if (why) openWhy(why.dataset.why);
+    });
+    $('why-record').addEventListener('click', recordFromWhy);
+
+    // Balances
+    $('balance-list').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-bal]');
+      if (!row) return;
+      const id = row.dataset.bal;
+      const open = !expandedBalances.has(id);
+      if (open) expandedBalances.add(id);
+      else expandedBalances.delete(id);
+      row.setAttribute('aria-expanded', String(open));
+      $(row.getAttribute('aria-controls')).hidden = !open;
+      $('balance-list')._html = '';
+    });
+    document.querySelectorAll('input[data-setting]').forEach((input) => {
+      input.addEventListener('change', () => toggleSetting(input));
+    });
+
+    // Totals
+    $('download-card-btn').addEventListener('click', async () => {
+      if (!$('trip-card-svg')) return;
+      try {
+        downloadBlob(await cardPngBlob(), 'trip-summary.png');
+      } catch (err) {
+        downloadBlob(new Blob([new XMLSerializer().serializeToString($('trip-card-svg'))], { type: 'image/svg+xml;charset=utf-8' }), 'trip-summary.svg');
+      }
+    });
+    const shareBtn = $('share-card-btn');
+    shareBtn.hidden = !canShareFiles;
+    shareBtn.addEventListener('click', async () => {
+      try {
+        const file = new File([await cardPngBlob()], 'trip-summary.png', { type: 'image/png' });
+        await navigator.share({ files: [file], title: state.settings.title || 'Trip summary' });
+      } catch (err) {
+        if (err && err.name !== 'AbortError') toast('Sharing failed: ' + err.message, 'error');
+      }
+    });
+
+    // Settings
+    $('title-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = $('title-input').value.trim();
+      if (!v) {
+        sheetError('settings-error', 'Give the group a name.');
+        haptic('error');
+        return $('title-input').focus();
+      }
+      clearSheetError('settings-error');
+      if (v === state.settings.title) return;
+      $('title-input').blur();
+      mutate('update_settings', { settings: { title: v } }, { optimistic: true, success: 'Group renamed', toast: true });
+    });
+    $('member-list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-member]');
+      if (b) openMember(b.dataset.member);
+    });
+    $('member-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = $('new-member-name');
+      const name = input.value.trim();
+      if (!name) {
+        sheetError('settings-error', 'Type the name of the person to add.');
+        haptic('error');
+        return input.focus();
+      }
+      if (state.members.some((m) => m.name.trim().toLowerCase() === name.toLowerCase())) {
+        sheetError('settings-error', `${name} is already in this group.`);
+        haptic('error');
+        return input.focus();
+      }
+      clearSheetError('settings-error');
+      const ok = await mutate('add_member', { name }, {
+        button: e.submitter || e.target.querySelector('button'), success: `${name} added`, toast: true,
+        onError: (msg) => sheetError('settings-error', msg)
+      });
+      if (ok) input.value = '';
+    });
+    $('budget-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = $('budget-input').value.trim();
+      let paise = 0;
+      if (raw) {
+        const v = parseMoney(raw);
+        if (v.error && !v.zero) {
+          sheetError('settings-error', 'Budget: ' + v.error.toLowerCase());
+          haptic('error');
+          return $('budget-input').focus();
+        }
+        paise = v.paise || 0;
+      }
+      clearSheetError('settings-error');
+      $('budget-input').blur();
+      mutate('update_settings', { settings: { budget_paise: paise } }, { optimistic: true, success: paise ? `Budget set to ${fmt(paise)}` : 'Budget cleared', toast: true });
+    });
+    $('kitty-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = parseMoney($('kitty-amt').value);
+      if (v.error) {
+        sheetError('settings-error', 'Kitty: ' + v.error.toLowerCase());
+        haptic('error');
+        return $('kitty-amt').focus();
+      }
+      clearSheetError('settings-error');
+      const mid = $('kitty-member').value;
+      const ok = await mutate('kitty_add', { member_id: mid, amount: v.paise / 100 }, {
+        button: e.submitter || e.target.querySelector('button'), success: `${fmt(v.paise)} added to the kitty`, toast: true,
+        onError: (msg) => sheetError('settings-error', msg)
+      });
+      if (ok) $('kitty-amt').value = '';
+    });
+    $('import-csv-btn').addEventListener('click', async (e) => {
+      const csv = $('csv-paste').value.trim();
+      if (!csv) {
+        sheetError('settings-error', 'Paste a CSV first. It needs a header row like Date,Description,Category,Cost,Currency, then one column per person.');
+        haptic('error');
+        return $('csv-paste').focus();
+      }
+      clearSheetError('settings-error');
+      const before = state.expenses.length;
+      const ok = await mutate('import_csv', { csv }, {
+        button: e.currentTarget,
+        onError: (msg) => sheetError('settings-error', msg),
+        onSuccess: () => toast(`Imported ${plural(Math.max(0, state.expenses.length - before), 'expense')}`)
+      });
+      if (ok) $('csv-paste').value = '';
+    });
+
+    // Member
+    $('upi-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = $('upi-input').value.trim();
+      if (v && !/^[\w.\-]{2,}@[A-Za-z][\w]{1,}$/.test(v)) {
+        sheetError('member-error', 'That does not look like a UPI ID. It should be like name@okbank.');
+        haptic('error');
+        return $('upi-input').focus();
+      }
+      clearSheetError('member-error');
+      $('upi-input').blur();
+      mutate('update_member', { member_id: memberId, upi_id: v }, { optimistic: true, success: v ? 'UPI ID saved' : 'UPI ID removed', toast: true });
+    });
+    $('rule-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const rule = $('rule-text').value.trim().toLowerCase();
+      if (!rule) {
+        sheetError('member-error', 'Type a rule, like “no drinks”.');
+        haptic('error');
+        return $('rule-text').focus();
+      }
+      clearSheetError('member-error');
+      const m = memberOf(memberId);
+      const rules = ((m && m.rules) || []).filter((r) => r !== rule).concat(rule);
+      $('rule-text').value = '';
+      mutate('update_member', { member_id: memberId, rules }, { optimistic: true, success: 'Rule added', toast: true });
+    });
+    $('rules-list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-rule]');
+      if (!b) return;
+      const m = memberOf(memberId);
+      const rules = ((m && m.rules) || []).filter((r) => r !== b.dataset.rule);
+      haptic('light');
+      mutate('update_member', { member_id: memberId, rules }, { optimistic: true, success: 'Rule removed', toast: true });
+    });
+
+    // Bill
+    $('bill-claimer').addEventListener('change', () => {
+      $('bill-items')._html = '';
+      renderBill();
+    });
+    $('bill-items').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-item]');
+      if (!b || b.disabled) return;
+      const claimed = b.getAttribute('aria-pressed') !== 'true';
+      haptic('select');
+      mutate('bill_claim', { bill_id: billId, item_id: b.dataset.item, member_id: $('bill-claimer').value, claimed }, {
+        optimistic: true, haptic: false,
+        onError: (msg) => sheetError('bill-error', msg)
+      });
+    });
+    $('bill-actions').addEventListener('click', (e) => {
+      const view = e.target.closest('[data-open-expense]');
+      if (view) {
+        const key = 'e:' + view.dataset.openExpense;
+        if (findItem(key)) openDetail(key);
+        else toast('That expense was deleted.', 'error');
+        return;
+      }
+      const fin = e.target.closest('#bill-finalize');
+      if (!fin) return;
+      const b = state.bills.find((x) => x.bill_id === billId);
+      if (b && !(b.items || []).some((it) => (it.claimed_by || []).length)) {
+        sheetError('bill-error', 'Tap at least one item first, so SplitBot knows who had what.');
+        haptic('error');
+        return;
+      }
+      clearSheetError('bill-error');
+      mutate('bill_finalize', { bill_id: billId }, {
+        button: fin, success: 'Bill saved to expenses', toast: true,
+        onError: (msg) => sheetError('bill-error', msg)
+      });
+    });
+
+    // Keep focused fields above the keyboard.
+    document.addEventListener('focusin', (e) => {
+      const el = e.target;
+      if (!el.matches || !el.matches('input:not([type="checkbox"]), textarea')) return;
+      setTimeout(() => {
+        if (document.activeElement === el) el.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+      }, 300);
+    });
+
+    window.addEventListener('hashchange', () => {
+      const r = routeFromUrl();
+      if (r) {
+        pendingRoute = r;
+        applyRoute(true);
+      }
+    });
+    window.addEventListener('online', () => {
+      if (!apiUrl || !groupId) return;
+      if (!server) {
+        if (loadError) retryBoot();
+      } else {
+        refresh();
+      }
+    });
+    window.addEventListener('offline', () => {
+      if (server && apiUrl) showBanner(`You're offline. Changes can't be saved until you're back online.`, { warn: true });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && server && apiUrl && Date.now() - lastSync > 30000) refresh();
+    });
+    const schemeMQ = window.matchMedia('(prefers-color-scheme: dark)');
+    if (schemeMQ.addEventListener) schemeMQ.addEventListener('change', () => { if (!telegramThemed()) applyScheme(); });
+  }
+
+  // ---------------------------------------------------------------- Boot
+
+  function gateNoGroup() {
+    showGate('Open SplitBot from your group', 'Tap \u{1F4CA} Open under any expense the bot posts in your Telegram group.', 'SplitBot needs to know which group to show.');
+  }
+
+  function boot() {
+    setupTelegram();
+    if (telegramThemed()) applyScheme();
+    wire();
+    if (!apiUrl && inTelegram && !isDemoQuery) {
+      return showGate('Almost set up',
+        'This app link is missing its server address. Open your Google Sheet → Split → Check Bot Status and set the Mini App link it shows in @BotFather (Bot Settings → Configure Mini App).');
+    }
+    if (!groupId) return gateNoGroup();
+    if (isDemo) {
+      setServer(clone(loadDemoStore()));
+      return;
+    }
+    const cached = readCache();
+    if (cached) setServer(cached.s, { cached: true, time: cached.t });
+    if (!navigator.onLine && cached) {
+      showBanner(`You're offline. Showing what you saw at ${timeFmt.format(new Date(cached.t))}.`, { retry: true, warn: true });
+      loadError = new ApiError('offline', 0);
+      return;
+    }
+    refresh();
+  }
+
+  boot();
+})();

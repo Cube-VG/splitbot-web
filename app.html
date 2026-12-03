@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>SplitBot</title>
+  <link rel="preconnect" href="https://script.google.com" crossorigin>
+  <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
+  <script>
+    // Paint the first frame in Telegram's colours: read the theme from the launch hash
+    // (what telegram-web-app.js does later) so dark mode never flashes white.
+    (function () {
+      var d = document.documentElement, scheme = 'light';
+      try {
+        var m = /[#&]tgWebAppThemeParams=([^&]*)/.exec(location.hash);
+        if (m) {
+          var t = JSON.parse(decodeURIComponent(m[1]));
+          for (var k in t) d.style.setProperty('--tg-theme-' + k.replace(/_/g, '-'), t[k]);
+          var n = /^#[0-9a-f]{6}$/i.test(t.bg_color || '') ? parseInt(t.bg_color.slice(1), 16) : 0xffffff;
+          scheme = ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 < 128 ? 'dark' : 'light';
+        } else if (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) {
+          scheme = 'dark';
+        }
+      } catch (e) {}
+      d.setAttribute('data-scheme', scheme);
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body class="miniapp">
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M18.65 9.24 19.09 10.76 21.54 10.95 21.54 13.05 19.09 13.24 18.65 14.76 17.89 16.14 19.49 18 18 19.49 16.14 17.89 14.76 18.65 13.24 19.09 13.05 21.54 10.95 21.54 10.76 19.09 9.24 18.65 7.86 17.89 6 19.49 4.51 18 6.11 16.14 5.35 14.76 4.91 13.24 2.46 13.05 2.46 10.95 4.91 10.76 5.35 9.24 6.11 7.86 4.51 6 6 4.51 7.86 6.11 9.24 5.35 10.76 4.91 10.95 2.46 13.05 2.46 13.24 4.91 14.76 5.35 16.14 6.11 18 4.51 19.49 6 17.89 7.86Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-food" viewBox="0 0 24 24"><path d="M6 3v6a2 2 0 0 0 4 0V3M8 11v10M17 21V3c-2 1.5-3 4-3 7v3h3"/></symbol>
+    <symbol id="i-drinks" viewBox="0 0 24 24"><path d="M6 4h12l-1.4 6.5a4.7 4.7 0 0 1-9.2 0L6 4zM12 15.2V20M8.5 20h7M6.6 7.5h10.8"/></symbol>
+    <symbol id="i-car" viewBox="0 0 24 24"><path d="M5 17H4v-4l1.8-4.6A2 2 0 0 1 7.7 7h8.6a2 2 0 0 1 1.9 1.4L20 13v4h-1M9.3 17h5.4M4 13h16"/><circle cx="7.5" cy="17" r="1.8"/><circle cx="16.5" cy="17" r="1.8"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-6.5 8 6.5M6 9.5V20h12V9.5M10 20v-5h4v5"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/></symbol>
+    <symbol id="i-receipt" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6M9 16h3"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 8h14l-3.5-3.5M20 16H6l3.5 3.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.2a5 5 0 0 1 5 5.8"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 20v-9M12 20V5M19 20v-7"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V5M7.5 9.5 12 5l4.5 4.5M5 20h14"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M19 8V6a1 1 0 0 0-1-1H6a2 2 0 0 0 0 4h13a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V7M16 14h.01"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 1 1 3.4 2.4c-.6.3-1 .9-1 1.6v.3M12 17h.01"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 12v8h14v-8"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-6.5-5.6-6.5-10.5a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.2"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3 3 10.5l7 2.5 2.5 7zM10 13l11-10"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9.5L5 20v-4H4z"/></symbol>
+    <symbol id="i-user-plus" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.5"/><path d="M3.5 20a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6"/></symbol>
+    <symbol id="i-checkc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16 9.6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></symbol>
+    <symbol id="i-logo" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M11 4.6a7.4 7.4 0 0 0 0 14.8zM13 4.6a7.4 7.4 0 0 1 0 14.8z"/></symbol>
+  </svg>
+
+  <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
+
+  <!-- Full-screen notices: no group to show, or no server address -->
+  <section id="gate" class="gate" hidden aria-labelledby="gate-title">
+    <div class="gate-inner">
+      <span class="logo-mark lg" aria-hidden="true"><svg class="ic"><use href="#i-logo"/></svg></span>
+      <h1 id="gate-title"></h1>
+      <p id="gate-text"></p>
+      <p id="gate-hint" class="hint"></p>
+      <button id="gate-retry" type="button" class="btn primary gate-retry" hidden>Try again</button>
+    </div>
+  </section>
+
+  <main id="app" class="app" aria-busy="true">
+    <header class="hero">
+      <div class="hero-top">
+        <div id="group-tile" class="group-tile sk" aria-hidden="true"></div>
+        <div class="hero-titles">
+          <h1 id="group-title" class="group-title"><span class="sk sk-line w60"></span></h1>
+          <div class="hero-meta">
+            <span id="member-stack" class="avatar-stack" aria-hidden="true"></span>
+            <span id="member-count"></span>
+            <span id="mode-badge" class="badge" hidden>Demo</span>
+            <span id="sync-status" class="sync" hidden><span class="spinner" aria-hidden="true"></span>Updating…</span>
+          </div>
+        </div>
+        <button id="search-btn" type="button" class="icon-btn" aria-label="Search expenses" aria-expanded="false" aria-controls="search-bar"><svg class="ic"><use href="#i-search"/></svg></button>
+        <button id="settings-btn" type="button" class="icon-btn" aria-label="Group settings"><svg class="ic"><use href="#i-gear"/></svg></button>
+      </div>
+      <div id="summary" class="summary">
+        <span class="sk sk-line w70 tall"></span>
+        <span class="sk sk-line w50"></span>
+        <span class="sk sk-line w40"></span>
+      </div>
+      <nav class="chips" aria-label="Group actions">
+        <button id="chip-settle" type="button" class="chip primary">Settle up</button>
+        <button id="chip-balances" type="button" class="chip">Balances</button>
+        <button id="chip-totals" type="button" class="chip">Totals</button>
+        <button id="chip-export" type="button" class="chip"><svg class="ic sm"><use href="#i-download"/></svg>Export</button>
+      </nav>
+    </header>
+
+    <div id="app-error" class="banner" role="alert" hidden>
+      <p id="app-error-text"></p>
+      <div class="banner-actions">
+        <button id="app-error-retry" type="button" class="btn sm primary" hidden>Try again</button>
+        <button id="app-error-close" type="button" class="btn sm ghost">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="search-bar" class="search-bar" hidden>
+      <label for="feed-search" class="visually-hidden">Search expenses</label>
+      <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="feed-search" type="search" placeholder="Search expenses" autocomplete="off" enterkeyhint="search">
+    </div>
+
+    <div id="bill-banners"></div>
+
+    <section id="feed" class="feed" aria-label="Activity">
+      <div class="feed-month sk-month"><span class="sk sk-line w30"></span></div>
+      <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w60"></span><span class="sk sk-line w40"></span></span></div>
+      <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w50"></span><span class="sk sk-line w30"></span></span></div>
+      <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w70"></span><span class="sk sk-line w40"></span></span></div>
+      <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w40"></span><span class="sk sk-line w30"></span></span></div>
+    </section>
+
+    <button id="fab-add" type="button" class="fab" hidden><svg class="ic"><use href="#i-plus"/></svg>Add expense</button>
+  </main>
+
+  <div id="toast" class="toast" popover="manual" aria-hidden="true" hidden></div>
+
+  <!-- ADD / EDIT EXPENSE -->
+  <dialog id="sheet-expense" class="screen" data-enter="up" aria-labelledby="exp-title" data-main="save">
+    <form id="expense-form" novalidate>
+      <header class="sheet-head">
+        <button type="button" class="icon-btn sheet-back" data-close aria-label="Cancel"><svg class="ic"><use href="#i-close"/></svg></button>
+        <h2 id="exp-title" tabindex="-1" autofocus>Add expense</h2>
+        <button id="exp-save" type="submit" class="btn text-btn main-fallback">Save</button>
+      </header>
+      <div class="sheet-body">
+        <div class="with-row">
+          <span id="exp-with-label" class="hint">With <strong>you</strong> and:</span>
+          <button id="exp-with" type="button" class="with-chip"></button>
+        </div>
+        <div class="exp-fields">
+          <div class="exp-line">
+            <button id="exp-cat-btn" type="button" class="cat-tile big" aria-label="Category"></button>
+            <div class="uline">
+              <label for="exp-desc" class="visually-hidden">Description</label>
+              <input id="exp-desc" name="desc" type="text" required maxlength="80" placeholder="Enter a description" autocomplete="off" enterkeyhint="next">
+            </div>
+          </div>
+          <div class="exp-line">
+            <label for="exp-currency" class="visually-hidden">Currency</label>
+            <select id="exp-currency" name="currency" class="cur-select">
+              <option value="INR">₹ INR</option>
+              <option value="USD">$ USD</option>
+              <option value="EUR">€ EUR</option>
+              <option value="GBP">£ GBP</option>
+              <option value="THB">฿ THB</option>
+              <option value="AED">AED</option>
+            </select>
+            <div class="uline">
+              <label for="exp-amount" class="visually-hidden">Amount</label>
+              <input id="exp-amount" name="amount" class="amount-input" type="text" inputmode="decimal" required placeholder="0.00" autocomplete="off" enterkeyhint="done">
+            </div>
+          </div>
+        </div>
+        <p class="sentence">Paid by <button id="exp-payer-btn" type="button" class="word-btn"></button> and split <button id="exp-split-btn" type="button" class="word-btn"></button>.</p>
+        <p id="exp-split-summary" class="hint center"></p>
+        <p id="exp-form-error" class="form-error sheet-error" role="alert" hidden></p>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- WHO PAID -->
+  <dialog id="sheet-payer" class="sheet" aria-labelledby="payer-title">
+    <div class="scrim" data-close></div>
+    <div class="panel">
+      <div class="drag-zone"><div class="grab" aria-hidden="true"></div>
+      <header class="sheet-head">
+      <h2 id="payer-title" tabindex="-1" autofocus>Who paid?</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header></div>
+      <div class="panel-body">
+    <div id="payer-list" class="list flush" role="radiogroup" aria-labelledby="payer-title"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- CATEGORY -->
+  <dialog id="sheet-category" class="sheet" aria-labelledby="cat-title">
+    <div class="scrim" data-close></div>
+    <div class="panel">
+      <div class="drag-zone"><div class="grab" aria-hidden="true"></div>
+      <header class="sheet-head">
+      <h2 id="cat-title" tabindex="-1" autofocus>Category</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header></div>
+      <div class="panel-body">
+    <div id="cat-grid" class="cat-grid"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- SPLIT OPTIONS -->
+  <dialog id="sheet-split" class="screen" aria-labelledby="split-title" data-main="split">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="split-title" tabindex="-1" autofocus>Split options</h2>
+      <button id="split-done" type="button" class="btn text-btn main-fallback">Done</button>
+    </header>
+    <div class="sheet-body">
+      <div class="segmented" role="tablist" aria-label="How to split">
+        <button type="button" role="tab" id="split-tab-equal" data-mode="equal" aria-controls="split-list">Equally</button>
+        <button type="button" role="tab" id="split-tab-exact" data-mode="exact" aria-controls="split-list">Exact</button>
+        <button type="button" role="tab" id="split-tab-percent" data-mode="percent" aria-controls="split-list">Percent</button>
+        <button type="button" role="tab" id="split-tab-shares" data-mode="shares" aria-controls="split-list">Shares</button>
+      </div>
+      <p id="split-hint" class="hint center"></p>
+      <div id="split-list" class="list" role="tabpanel"></div>
+    </div>
+    <footer class="sheet-foot split-foot">
+      <div>
+        <strong id="split-footer"></strong>
+        <div id="split-status" class="hint" aria-live="polite"></div>
+      </div>
+      <button id="split-all" type="button" class="btn sm" hidden>All</button>
+    </footer>
+  </dialog>
+
+  <!-- EXPENSE / PAYMENT DETAIL -->
+  <dialog id="sheet-detail" class="screen" aria-labelledby="detail-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 class="head-title" tabindex="-1" autofocus>Details</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <div class="detail-hero">
+        <span id="detail-icon" class="cat-tile big"></span>
+        <div>
+          <h3 id="detail-title"></h3>
+          <div id="detail-amount" class="detail-amount"></div>
+          <div id="detail-meta" class="hint"></div>
+        </div>
+      </div>
+      <div id="detail-body"></div>
+      <p id="detail-error" class="form-error sheet-error" role="alert" hidden></p>
+      <div class="detail-actions">
+        <button id="detail-edit" type="button" class="btn tonal block"><svg class="ic sm"><use href="#i-edit"/></svg>Edit expense</button>
+        <button id="detail-delete" type="button" class="btn danger-text block"><svg class="ic sm"><use href="#i-trash"/></svg><span id="detail-delete-label">Delete expense</span></button>
+        <div id="detail-confirm" class="confirm-box" hidden>
+          <p id="detail-confirm-text"></p>
+          <div class="row gap">
+            <button id="detail-delete-cancel" type="button" class="btn">Keep</button>
+            <button id="detail-delete-confirm" type="button" class="btn danger">Delete</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- SETTLE UP -->
+  <dialog id="sheet-settle" class="screen alt" aria-labelledby="settle-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="settle-title" tabindex="-1" autofocus>Settle up</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p id="settle-error" class="form-error sheet-error" role="alert" hidden></p>
+      <div id="settle-list"></div>
+      <p id="settle-mode-hint" class="hint foot-note"></p>
+    </div>
+  </dialog>
+
+  <!-- WHY? -->
+  <dialog id="sheet-why" class="sheet" aria-labelledby="why-title">
+    <div class="scrim" data-close></div>
+    <div class="panel">
+      <div class="drag-zone"><div class="grab" aria-hidden="true"></div>
+      <header class="sheet-head">
+      <h2 id="why-title" tabindex="-1" autofocus>Why this payment?</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header></div>
+      <div class="panel-body">
+    <div class="sheet-body">
+      <p id="why-body" class="why-body"></p>
+      <p id="why-error" class="form-error sheet-error" role="alert" hidden></p>
+      <div id="why-record-box" class="why-record" hidden>
+        <p class="hint">Saw this money change hands? You can record it for them.</p>
+        <button id="why-record" type="button" class="btn block"></button>
+      </div>
+      <button type="button" class="btn tonal block" data-close>Got it</button>
+    </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- BALANCES -->
+  <dialog id="sheet-balances" class="screen alt" aria-labelledby="balances-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="balances-title" tabindex="-1" autofocus>Balances</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p id="balances-error" class="form-error sheet-error" role="alert" hidden></p>
+      <div id="balance-list" class="list"></div>
+      <div class="list">
+        <label class="list-row switch-row">
+          <span class="row-main"><span class="row-title">Simplify group debts</span><span id="simplify-hint" class="row-sub"></span></span>
+          <input id="simplify-switch" type="checkbox" role="switch" class="switch" data-setting="simplify">
+        </label>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- TOTALS -->
+  <dialog id="sheet-totals" class="screen alt" aria-labelledby="totals-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="totals-title" tabindex="-1" autofocus>Totals</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <div class="stat-card">
+        <span class="hint">Total group spending</span>
+        <strong id="total-spent" class="stat-big"></strong>
+        <div id="total-sub" class="hint"></div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat"><span class="hint">Your share</span><strong id="my-share"></strong></div>
+        <div class="stat"><span class="hint">You paid</span><strong id="my-paid"></strong></div>
+      </div>
+      <section id="budget-section" class="group-section" aria-labelledby="budget-h">
+        <h3 id="budget-h" class="section-title">Trip budget</h3>
+        <div class="list pad">
+          <p id="budget-summary"></p>
+          <div class="bar-track" aria-hidden="true"><div id="budget-bar" class="bar-fill"></div></div>
+        </div>
+      </section>
+      <section class="group-section" aria-labelledby="cats-h">
+        <h3 id="cats-h" class="section-title">By category</h3>
+        <div id="category-bars" class="list pad"></div>
+      </section>
+      <section id="kitty-section" class="group-section" aria-labelledby="kitty-h">
+        <h3 id="kitty-h" class="section-title">Shared kitty</h3>
+        <div class="list pad"><p id="kitty-summary"></p></div>
+      </section>
+      <section class="group-section" aria-labelledby="card-h">
+        <h3 id="card-h" class="section-title">Summary card</h3>
+        <div class="list pad">
+          <div id="summary-card-wrap" class="card-wrap"></div>
+          <div class="row gap wrap">
+            <button id="share-card-btn" type="button" class="btn primary" hidden><svg class="ic sm"><use href="#i-share"/></svg>Share card</button>
+            <button id="download-card-btn" type="button" class="btn"><svg class="ic sm"><use href="#i-download"/></svg>Download PNG</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- GROUP SETTINGS / MORE -->
+  <dialog id="sheet-settings" class="screen alt" aria-labelledby="settings-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="settings-title" tabindex="-1" autofocus>Group settings</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p id="settings-error" class="form-error sheet-error" role="alert" hidden></p>
+
+      <section class="group-section" aria-labelledby="set-group-h">
+        <h3 id="set-group-h" class="section-title">Group name</h3>
+        <form id="title-form" class="list inline-form" novalidate>
+          <label for="title-input" class="visually-hidden">Group name</label>
+          <input id="title-input" type="text" maxlength="60" required autocomplete="off">
+          <button type="submit" class="btn sm primary">Save</button>
+        </form>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-members-h">
+        <h3 id="set-members-h" class="section-title">Members</h3>
+        <div id="member-list" class="list"></div>
+        <form id="member-form" class="list inline-form" novalidate>
+          <svg class="ic lead" aria-hidden="true"><use href="#i-user-plus"/></svg>
+          <label for="new-member-name" class="visually-hidden">Name of person to add</label>
+          <input id="new-member-name" type="text" maxlength="40" required placeholder="Add someone by name" autocomplete="off">
+          <button type="submit" class="btn sm">Add</button>
+        </form>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-trip-h">
+        <h3 id="set-trip-h" class="section-title">Trip &amp; reminders</h3>
+        <div class="list">
+          <label class="list-row switch-row">
+            <span class="row-icon"><svg class="ic"><use href="#i-pin"/></svg></span>
+            <span class="row-main"><span class="row-title">Trip mode</span><span class="row-sub">Day-by-day tracking and budget alerts</span></span>
+            <input id="trip-switch" type="checkbox" role="switch" class="switch" data-setting="trip_mode">
+          </label>
+          <form id="budget-form" class="list-row inline-form" novalidate>
+            <span class="row-icon"><svg class="ic"><use href="#i-chart"/></svg></span>
+            <label for="budget-input" class="row-title nowrap">Budget</label>
+            <input id="budget-input" type="text" inputmode="decimal" placeholder="e.g. 40000" autocomplete="off">
+            <button type="submit" class="btn sm">Set</button>
+          </form>
+          <label class="list-row switch-row">
+            <span class="row-icon"><svg class="ic"><use href="#i-bell"/></svg></span>
+            <span class="row-main"><span class="row-title">Nightly summary</span><span class="row-sub">The bot posts the day's spending each night</span></span>
+            <input id="nightly-switch" type="checkbox" role="switch" class="switch" data-setting="nightly_summary">
+          </label>
+          <label class="list-row switch-row">
+            <span class="row-icon"><svg class="ic"><use href="#i-swap"/></svg></span>
+            <span class="row-main"><span class="row-title">Simplify group debts</span><span class="row-sub">Fewest payments to settle everyone</span></span>
+            <input id="settings-simplify-switch" type="checkbox" role="switch" class="switch" data-setting="simplify">
+          </label>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-kitty-h">
+        <h3 id="set-kitty-h" class="section-title">Shared kitty</h3>
+        <div class="list">
+          <p id="settings-kitty" class="list-row row-sub-only"></p>
+          <form id="kitty-form" class="list-row inline-form" novalidate>
+            <label for="kitty-member" class="visually-hidden">Who is adding money</label>
+            <select id="kitty-member"></select>
+            <label for="kitty-amt" class="visually-hidden">Amount to add</label>
+            <input id="kitty-amt" type="text" inputmode="decimal" placeholder="Amount" autocomplete="off">
+            <button type="submit" class="btn sm">Add</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-bills-h">
+        <h3 id="set-bills-h" class="section-title">Bill photos</h3>
+        <div id="settings-bills" class="list"></div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-csv-h">
+        <h3 id="set-csv-h" class="section-title">Import &amp; export</h3>
+        <div class="list pad">
+          <label for="csv-paste" class="field-label">Paste a CSV exported from another app</label>
+          <textarea id="csv-paste" rows="3" placeholder="Date,Description,Category,Cost,Currency,Rahul,Amit"></textarea>
+          <div class="row gap wrap">
+            <button id="import-csv-btn" type="button" class="btn primary"><svg class="ic sm"><use href="#i-upload"/></svg>Import CSV</button>
+            <button id="export-csv-btn" type="button" class="btn"><svg class="ic sm"><use href="#i-download"/></svg>Export CSV</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-cross-h">
+        <h3 id="set-cross-h" class="section-title">You across all groups</h3>
+        <div id="cross-group-list" class="list"></div>
+      </section>
+
+      <p id="settings-about" class="hint foot-note"></p>
+    </div>
+  </dialog>
+
+  <!-- MEMBER -->
+  <dialog id="sheet-member" class="screen alt" aria-labelledby="member-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="member-title" tabindex="-1" autofocus>Member</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p id="member-error" class="form-error sheet-error" role="alert" hidden></p>
+      <section class="group-section" aria-labelledby="upi-h">
+        <h3 id="upi-h" class="section-title">UPI ID</h3>
+        <form id="upi-form" class="list inline-form" novalidate>
+          <label for="upi-input" class="visually-hidden">UPI ID</label>
+          <input id="upi-input" type="text" inputmode="email" autocapitalize="off" spellcheck="false" placeholder="name@okbank" autocomplete="off">
+          <button type="submit" class="btn sm primary">Save</button>
+        </form>
+        <p class="hint section-foot">Used for “Pay with UPI” links when someone settles up with them.</p>
+      </section>
+      <section class="group-section" aria-labelledby="rules-h">
+        <h3 id="rules-h" class="section-title">Standing rules</h3>
+        <div id="rules-list" class="list"></div>
+        <form id="rule-form" class="list inline-form" novalidate>
+          <label for="rule-text" class="visually-hidden">New rule</label>
+          <input id="rule-text" type="text" maxlength="40" placeholder="e.g. no drinks, veg" autocomplete="off">
+          <button type="submit" class="btn sm">Add rule</button>
+        </form>
+        <p class="hint section-foot">The bot leaves this person out of matching expenses, e.g. “no drinks”.</p>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- BILL ITEMS -->
+  <dialog id="sheet-bill" class="screen alt" aria-labelledby="bill-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="bill-title" tabindex="-1" autofocus>Bill</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p id="bill-error" class="form-error sheet-error" role="alert" hidden></p>
+      <p id="bill-meta" class="hint center"></p>
+      <div class="list inline-form">
+        <label for="bill-claimer" class="row-title nowrap">Tapping as</label>
+        <select id="bill-claimer"></select>
+      </div>
+      <p class="hint section-foot">Tap what you had. Shared items split between everyone who taps them; tax is shared in proportion.</p>
+      <div id="bill-items" class="list"></div>
+      <p id="bill-unclaimed" class="hint section-foot" hidden></p>
+      <div id="bill-actions" class="pad-x"></div>
+    </div>
+  </dialog>
+</body>
+</html>

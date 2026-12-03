@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>5-Minute Organiser Setup | SplitBot</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a href="#main" class="skip-link visually-hidden">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">SplitBot</a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html">Overview</a>
+        <a href="app.html?demo=1">Live Mini App Demo</a>
+        <a href="pay.html?to=Rahul&pa=rahul@okicici&am=1050&tn=Goa+trip">UPI Pay Demo</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="card">
+      <span class="pill">5-minute setup · Once per organiser</span>
+      <h1>Put SplitBot in your own Google account</h1>
+      <p class="muted">No server of ours, no monthly hosting fee, and your group's expenses stay in your own Google Sheet.</p>
+    </section>
+
+    <div class="grid-cards" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));">
+      <article class="card">
+        <span class="pill">Step 1 · 1 min</span>
+        <h2 style="margin-top: 0.5rem;">Create your Telegram bot</h2>
+        <p>In Telegram, open <strong>@BotFather</strong> and send <code>/newbot</code>. Pick a name like <em>Goa Split Bot</em> and copy the HTTP API token.</p>
+        <div class="chat-box" aria-label="Example BotFather chat">
+          <div class="bubble user">/newbot</div>
+          <div class="bubble bot">Done! Token: <span class="mono">712345:AAH...xyz</span></div>
+        </div>
+        <p class="hint" style="margin-top: 0.6rem;">Optional: send <code>/setprivacy</code> → Disable in @BotFather if you want the bot to hear every voice note without replying to it.</p>
+      </article>
+
+      <article class="card">
+        <span class="pill">Step 2 · 1 min</span>
+        <h2 style="margin-top: 0.5rem;">Paste 1 file into a Google Sheet</h2>
+        <p>Create a blank <a href="https://sheets.new" target="_blank" rel="noopener">Google Sheet</a>, open <strong>Extensions → Apps Script</strong>, replace <code>Code.gs</code> with <strong>one paste</strong> of <code>dist/SplitBot.gs</code>, and save.</p>
+        <p class="hint">No <code>clasp</code> login, no 12 files, and no separate library or HTML file needed — everything is inside that single <code>SplitBot.gs</code> bundle.</p>
+      </article>
+
+      <article class="card">
+        <span class="pill">Step 3 · 2 min</span>
+        <h2 style="margin-top: 0.5rem;">Deploy &amp; click Split → Connect</h2>
+        <ol style="padding-inline-start: 1.2rem; margin: 0;">
+          <li>In Apps Script, click <strong>Deploy → New deployment → Web app</strong> (Execute as: <em>Me</em>, Who has access: <em>Anyone</em>). Copy the <code>/exec</code> URL.</li>
+          <li>Back in your Google Sheet, open the <strong>Split → Connect bot &amp; AI…</strong> menu.</li>
+          <li>Paste your Telegram bot token, your UPI ID, and your deployed Web App URL.</li>
+          <li><em>For Pro AI (free, no card):</em> paste a <strong>Groq</strong> key from <code>console.groq.com/keys</code> (starts with <code>gsk_</code>). It is the fastest and answers loose text and voice notes first. Add a free <strong>Gemini API key</strong> from <code>aistudio.google.com</code> (skip "Set up billing") for bill photos and as a backup. If Connect says Google's models are busy, that is temporary.</li>
+          <li><em>So 📊 Open works right inside your group:</em> in Telegram open <strong>@BotFather → /mybots → your bot → Bot Settings → Configure Mini App → Enable Mini App</strong> and send the link Connect shows you (it ends in <code>app.html?api=…</code>).</li>
+        </ol>
+        <p class="hint" style="margin-top: 0.6rem;">Bot not replying? Click <strong>Split → Check Bot Status</strong>. It repairs the connection and tells you what is wrong.</p>
+        <p class="hint">Pasted a newer <code>SplitBot.gs</code>? Also click <strong>Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy</strong>, or the bot keeps running the old code.</p>
+      </article>
+
+      <article class="card">
+        <span class="pill">Step 4 · 30 sec</span>
+        <h2 style="margin-top: 0.5rem;">Add bot to your group</h2>
+        <p>Add your bot to your Telegram group. It immediately posts the <strong>[I'm in ✋]</strong> button. Friends tap once — nothing to install.</p>
+        <div class="chat-box" aria-label="Group welcome message">
+          <div class="bubble bot">
+            Hi! I keep this group's money straight. Tap "I'm in ✋" so I can include you in splits.
+            <div class="bubble-btns"><span class="bubble-chip">I'm in ✋</span></div>
+          </div>
+        </div>
+        <p class="hint" style="margin-top: 0.6rem;">Not on Telegram? Run <code>@bot add Mom</code> and the bot creates a ready-made WhatsApp message with her balance and pay link.</p>
+      </article>
+    </div>
+
+    <section class="card">
+      <h2>Single-file simplicity (with optional Library mode)</h2>
+      <p>For your own Sheet, pasting <code>dist/SplitBot.gs</code> once gives you the entire bot, Sheet menu, and Connect dialog in a single file. If you manage multiple Sheets and prefer one-tap version bumps, use <code>dist/SplitBotLib.gs</code> as a shared Apps Script library with the thin wrapper in <code>gas-sheet/</code>.</p>
+      <div class="row-actions">
+        <a class="btn primary" href="app.html?demo=1">Try the Mini App Demo</a>
+        <a class="btn" href="index.html">Back to Overview</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
