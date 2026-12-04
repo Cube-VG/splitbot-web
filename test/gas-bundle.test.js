@@ -115,8 +115,8 @@ test("the person who adds the bot is in even when they aren't an admin; admins a
   const arjun = w.user(111, 'Arjun');
   const welcome = w.addBotToGroup(GROUP, arjun, [100, 111, 222], { admins: [owner] })[0];
   assert.match(welcome.text, /In the splits so far: Arjun and Neha\./, welcome.text);
-  assert.match(welcome.text, /the 1 other person here/);
-  assert.match(welcome.text, /Make me an admin/, 'Group Privacy is on and the bot is no admin, so it says how to fix that');
+  assert.match(welcome.text, /reply to this message and tag the 1 other person here \(type @ and pick each name\)/, welcome.text);
+  assert.doesNotMatch(welcome.text, /admin|the moment they write/);
   assertHealthy(w);
 });
 
@@ -150,16 +150,22 @@ test('with Group Privacy off, anyone who writes is added without the bot replyin
   const arjun = w.user(111, 'Arjun');
   const riya = w.user(222, 'Riya');
   const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333])[0];
-  assert.match(welcome.text, /I'll add the other 2 people here the moment they write anything/);
+  assert.match(welcome.text, /tag the other 2 people here/);
   assert.doesNotMatch(welcome.text, /admin/);
   const chat = riya.say(GROUP, 'my secret plan for saturday');
   assert.equal(chat.replies.length, 0, 'the bot stays quiet');
   const log = w.scriptProps.getProperty('BOT_LOG') || '';
   assert.doesNotMatch(log, /secret plan/, 'chatter is not written down');
   assert.ok(!w.eventsSheetRows().some((row) => row.join(' ').includes('secret plan')));
+  // Amit (333) is still not in, so "everyone" waits; "just the 2 of us" saves it and stops asking.
   const r = arjun.say(GROUP, '@SplitDemoBot dinner 1000 I paid');
-  assert.match(texts(r), /₹500/, texts(r));
-  assert.match(texts(r), /haven't seen 1 person here yet/, texts(r));
+  assert.match(texts(r), /Not saved yet: 1 person here isn't in the splits/, texts(r));
+  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 0, 'nothing saved yet');
+  const justUs = arjun.tap(r.replies[0], 'Split among just the 2 of us');
+  assert.match(texts(justUs), /₹500/, texts(justUs));
+  assert.doesNotMatch(texts(justUs), /isn't in the splits/);
+  const next = arjun.say(GROUP, '@SplitDemoBot tea 200 I paid');
+  assert.match(texts(next), /₹100/, 'not asked again: ' + texts(next));
   // A second message costs no Sheet read: the bot remembers it has seen her.
   const rowsBefore = w.eventsSheetRows().length;
   riya.say(GROUP, 'ok');
@@ -173,12 +179,11 @@ test('with Group Privacy on, chatter never reaches the bot, and making it an adm
   const riya = w.user(222, 'Riya');
   const amit = w.user(333, 'Amit');
   const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333])[0];
-  assert.match(welcome.text, /Make me an admin \(every permission can stay off\)/);
+  assert.match(welcome.text, /tag the other 2 people here/);
   riya.say(GROUP, 'hello');
   const r = arjun.say(GROUP, '@SplitDemoBot split 3000 among all');
-  assert.match(texts(r), /haven't seen anyone else/, texts(r));
-  assert.match(texts(r), /Make me an admin/);
-  assert.equal(allButtons(r.replies[0]).length, 0, 'no button to tap');
+  assert.match(texts(r), /Not saved yet: 2 people here aren't in the splits/, texts(r));
+  assert.equal(allButtons(r.replies[0]).length, 0, 'nobody else to split with, so no "just us" button');
   assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 0, 'nothing saved');
 
   // Riya was made an admin meanwhile; then the bot is promoted.
@@ -218,7 +223,7 @@ test('tapping any button, or opening a group link in a private chat, puts that p
   const amit = w.user(333, 'Amit');
   w.addBotToGroup(GROUP, arjun, [111, 222, 333]);
   arjun.say(GROUP, '@SplitDemoBot add Mom');
-  const exp = arjun.say(GROUP, '@SplitDemoBot dinner 900 I paid');
+  const exp = arjun.say(GROUP, '@SplitDemoBot dinner 900 I paid, split with Mom');
   assert.match(texts(exp), /₹450/, texts(exp));
   riya.tap(exp.replies[0], 'Edit');
   const dm = { id: 333, type: 'private', first_name: 'Amit' };
@@ -285,14 +290,104 @@ test('a phrase corpus parses into the right entries', () => {
   assertHealthy(w);
 });
 
-test('a split across "all" says who the bot has not seen yet', () => {
+// Telegram's @ list: picking someone with a username types "@username"; picking someone
+// without one gives a "text_mention" that carries their account.
+function tagMessage(text, people) {
+  const entities = [];
+  let out = text;
+  people.forEach((p) => {
+    const label = p.username ? '@' + p.username : p.first_name;
+    const offset = out.length + 1;
+    out += ' ' + label;
+    entities.push(p.username ? { type: 'mention', offset, length: label.length } : { type: 'text_mention', offset, length: label.length, user: p });
+  });
+  return { text: out.trim(), entities: entities.map((e) => Object.assign(e, { offset: e.offset - (text ? 0 : 1) })) };
+}
+
+test('one reply tagging everyone puts the whole group in; nobody else has to write or tap', () => {
+  const { w } = connected();
+  const shubham = w.user(111, 'Shubham', 'Shinde');
+  const rahul = w.user(222, 'Rahul', 'Sharma', 'rahul_s');
+  const priya = w.user(333, 'Priya');
+  const amit = w.user(444, 'Amit', 'K', 'amitk');
+  const neha = w.user(555, 'Neha');
+  const welcome = w.addBotToGroup(GROUP, shubham, [111, 222, 333, 444, 555], { admins: [shubham] })[0];
+  assert.match(welcome.text, /In the splits so far: Shubham Shinde\./);
+  assert.match(welcome.text, /reply to this message and tag the other 4 people here/);
+
+  const tags = tagMessage('', [rahul.from, priya.from, amit.from, neha.from]);
+  const r = shubham.say(GROUP, tags.text, { entities: tags.entities, reply_to_message: welcome });
+  assert.match(texts(r), /Everyone's in the splits: Shubham Shinde, rahul_s, Priya, amitk and Neha\. Nothing for them to do\./, texts(r));
+
+  // Only Shubham writes, and "I paid" splits among all five.
+  const d = shubham.say(GROUP, '@SplitDemoBot dinner 2500 I paid');
+  assert.match(texts(d), /₹500/, texts(d));
+  assert.doesNotMatch(texts(d), /Not saved|isn't in/);
+
+  // Rahul turns up later: he *is* rahul_s (same @username), so he isn't in the splits twice.
+  const before = w.telegram.chats[GROUP.id].messages.length;
+  const bal = rahul.say(GROUP, '@SplitDemoBot balances');
+  assert.match(texts(bal), /Rahul Sharma/, texts(bal));
+  assert.doesNotMatch(texts(bal), /rahul_s/);
+  assert.ok(!w.telegram.chats[GROUP.id].messages.slice(before).some((m) => /🔗/.test(m.text)), 'a @username match needs no announcement');
+  const cab = shubham.say(GROUP, '@SplitDemoBot cab 500 I paid');
+  assert.match(texts(cab), /₹100/, 'still five people: ' + texts(cab));
+  // Tagging someone already in changes nothing.
+  const again = shubham.say(GROUP, '@SplitDemoBot add @rahul_s');
+  assert.match(texts(again), /Everyone's in the splits: Shubham Shinde, Rahul Sharma, Priya, amitk and Neha/, texts(again));
+  // Chatter under the welcome adds nobody; a list of plain names there is pointed to tagging.
+  assert.doesNotMatch(texts(shubham.say(GROUP, 'Nice 👍', { reply_to_message: welcome })), /in the splits/);
+  assert.match(texts(shubham.say(GROUP, 'Mom, Dad', { reply_to_message: welcome })), /Tag them so I know exactly who they are/);
+  const mixed = tagMessage('', [rahul.from]);
+  const mx = shubham.say(GROUP, mixed.text + ' Mom', { entities: mixed.entities, reply_to_message: welcome });
+  assert.match(texts(mx), /Everyone's in the splits[\s\S]*Tag Mom too so I know exactly who they are/, texts(mx));
+  // Amit (tagged as @amitk, never wrote) leaves: he drops out of "everyone".
+  w.telegram.chats[GROUP.id].members.delete(444);
+  amit.send(GROUP, { left_chat_member: amit.from });
+  const four = shubham.say(GROUP, '@SplitDemoBot water 400 I paid');
+  assert.match(texts(four), /₹100/, 'four left: ' + texts(four));
+  // /start in the group shows the same welcome (it used to crash).
+  assert.match(texts(shubham.say(GROUP, 'balances @SplitDemoBot')), /Amit K → Shubham Shinde/, 'he keeps his balance under his real name');
+  assert.match(texts(shubham.say(GROUP, '/start')), /Everyone's in the splits: Shubham Shinde, Rahul Sharma, Priya and Neha\./);
+  assertHealthy(w);
+});
+
+test('an "everyone" expense waits for the missing people, and the reply naming them saves it', () => {
   const { w } = connected();
   const arjun = w.user(111, 'Arjun');
-  w.addBotToGroup(GROUP, arjun, [111, 222, 333, 444], { admins: [arjun, w.user(222, 'Riya')] });
-  const r = arjun.say(GROUP, '@SplitDemoBot dinner 3000 split all');
-  assert.match(texts(r), /₹1,500/);
-  assert.match(texts(r), /haven't seen 2 people here yet, so this split leaves them out/, texts(r));
-  assert.match(texts(r), /tap Undo and send it again/);
+  const riya = w.user(222, 'Riya', 'Sen');
+  const priya = w.user(333, 'Priya', 'Nair');
+  w.addBotToGroup(GROUP, arjun, [111, 222, 333], { admins: [arjun] });
+  const ask = arjun.say(GROUP, '@SplitDemoBot dinner 3000 split all');
+  assert.match(texts(ask), /Not saved yet: 2 people here aren't in the splits/, texts(ask));
+  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 0);
+
+  // Plain names work in a reply to the bot's question.
+  const saved = arjun.say(GROUP, 'Riya and Priya', { reply_to_message: ask.replies[0] });
+  assert.match(texts(saved), /₹1,000/, texts(saved));
+  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 1);
+  // The same reply again saves nothing more.
+  arjun.say(GROUP, 'Riya and Priya', { reply_to_message: ask.replies[0] });
+  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 1);
+
+  // Riya Sen writes: she matches the only "Riya" by name, so the group is told, with an undo.
+  const hi = riya.say(GROUP, '@SplitDemoBot balances');
+  const link = hi.replies.find((m) => /🔗/.test(m.text));
+  assert.ok(link, texts(hi));
+  assert.match(link.text, /Riya Sen is the "Riya" already in the splits/);
+  const hiBal = hi.replies.filter((m) => !/🔗/.test(m.text)).map((m) => m.text).join(' ');
+  assert.match(hiBal, /Riya Sen → Arjun  ₹1,000/, hiBal);
+  assert.doesNotMatch(hiBal, /Riya\b(?! Sen)/, 'one Riya, not two');
+
+  // Priya Nair matches "Priya" too, but it was someone else: one tap keeps them apart.
+  const p = priya.say(GROUP, '@SplitDemoBot balances');
+  const plink = p.replies.find((m) => /🔗/.test(m.text));
+  const undo = arjun.tap(plink, 'Not the same person');
+  assert.equal(undo.answered, true);
+  const edited = w.telegram.chats[GROUP.id].messages.find((m) => m.message_id === plink.message_id);
+  assert.match(edited.text, /Priya Nair and "Priya" are two different people/);
+  const four = arjun.say(GROUP, '@SplitDemoBot tea 400 I paid');
+  assert.match(texts(four), /₹100/, 'Arjun, Riya Sen, Priya and Priya Nair: ' + texts(four));
   assertHealthy(w);
 });
 

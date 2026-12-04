@@ -571,3 +571,45 @@ test('crossGroupTotals keeps currencies apart and skips people with no activity'
   assert.deepEqual(cg.u1.groups.map((g) => [g.title, g.currency, g.net_paise]), [['g1', 'INR', 10000], ['NYC', 'USD', -500]]);
   assert.deepEqual(cg.u3.groups, []);
 });
+
+test('member_link: a placeholder becomes the real account everywhere; undoing the link splits them again', () => {
+  const base = [
+    ev('m1', 'member_join', { id: '1', name: 'Shubham' }),
+    ev('m2', 'member_join', { id: 'tg_rahul_s', name: 'rahul_s', username: 'rahul_s', is_offline: true, in_chat: true }),
+    ev('m3', 'member_join', { id: 'off_priya_x1z', name: 'Priya', is_offline: true, in_chat: true }),
+    ev('e1', 'expense', { amount_paise: 90000, payer_id: '1', shares: { '1': 30000, tg_rahul_s: 30000, off_priya_x1z: 30000 } })
+  ];
+  let st = Ledger.reduceGroup(base, 'g');
+  assert.equal(st.members.tg_rahul_s.in_chat, true);
+  assert.deepEqual(Ledger.linkCandidates(st, { id: 2, first_name: 'Rahul', username: 'RAHUL_S' }), { ids: ['tg_rahul_s'], how: 'username' });
+  assert.deepEqual(Ledger.linkCandidates(st, { id: 3, first_name: 'Priya', last_name: 'Nair' }), { ids: ['off_priya_x1z'], how: 'name' });
+  assert.deepEqual(Ledger.linkCandidates(st, { id: 4, first_name: 'Priyanka' }).ids, [], 'a longer name is not a match');
+
+  const linked = base.concat([
+    ev('l1', 'member_link', { from: 'tg_rahul_s', to: '2', name: 'Rahul Sharma', username: 'rahul_s' }),
+    ev('p1', 'payment', { from_id: '2', to_id: '1', amount_paise: 30000 }),
+    ev('c1', 'payment_confirm', {}, { ref_event_id: 'p1' })
+  ]);
+  st = Ledger.reduceGroup(linked, 'g');
+  assert.deepEqual(st.memberOrder, ['1', '2', 'off_priya_x1z'], 'the account takes the placeholder\'s place');
+  assert.equal(st.members['2'].name, 'Rahul Sharma');
+  assert.equal(st.members['2'].is_offline, false);
+  assert.equal(st.members.tg_rahul_s, undefined);
+  let t = Ledger.totals(st);
+  assert.equal(t['2'].net, 0, 'his share from before the link and his payment after it are one person');
+  assert.equal(t['1'].net, 30000);
+  assert.equal(Object.values(t).reduce((a, x) => a + x.net, 0), 0);
+  assert.equal(base[3].payload.shares.tg_rahul_s, 30000, 'the stored events are not changed');
+
+  // A share recorded under both names adds up.
+  st = Ledger.reduceGroup(linked.concat([ev('e2', 'expense', { amount_paise: 1000, payer_id: '1', shares: { tg_rahul_s: 500, '2': 500 } })]), 'g');
+  assert.equal(st.expensesById.e2.shares['2'], 1000);
+
+  // Undo the link: the placeholder is back with its share; the account keeps its own payment.
+  st = Ledger.reduceGroup(linked.concat([ev('u1', 'undo', {}, { ref_event_id: 'l1' })]), 'g');
+  assert.ok(st.members.tg_rahul_s);
+  t = Ledger.totals(st);
+  assert.equal(t.tg_rahul_s.net, -30000);
+  assert.equal(t['2'].net, 30000);
+  assert.equal(Object.values(t).reduce((a, x) => a + x.net, 0), 0);
+});

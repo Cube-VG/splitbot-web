@@ -14,6 +14,7 @@ if (typeof Money === 'undefined' && typeof require === 'function') {
   var Simplify = require('./03_Simplify.js');
   var ImportExport = require('./05_ImportExport.js');
   var Telegram = require('./09_Telegram.js');
+  var Bot = require('./10_Bot.js');
 }
 
 var Api = (function () {
@@ -51,23 +52,17 @@ var Api = (function () {
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
-    joinOnOpen(store, groupId, verified.user);
+    joinOnOpen(store, groupId, verified.user, { token: botToken, http: http });
     if (store.cache) store.cache.put(memberKey, '1', 21600);
     return { ok: true, groupId: groupId, user: verified.user };
   }
 
-  // Opening the app from the group puts the person in its splits, like writing there does.
-  function joinOnOpen(store, groupId, user) {
-    var uid = String(user.id);
-    if (!/^\d+$/.test(uid)) return;
+  // Opening the app from the group puts the person in its splits, like writing there does
+  // (as the placeholder they were tagged or named as, if there is one).
+  function joinOnOpen(store, groupId, user, tg) {
+    if (!/^\d+$/.test(String(user.id))) return;
     var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
-    var m = st.members[uid];
-    if (m && !m.left) return;
-    var name = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || user.username || 'User ' + uid;
-    store.appendEvent(m
-      ? { group_id: groupId, type: 'member_update', actor_id: uid, payload: { id: uid, left: false } }
-      : { group_id: groupId, type: 'member_join', actor_id: uid, payload: { id: uid, name: name, username: user.username || '' } });
-    if (store.rebuildTabs) store.rebuildTabs();
+    if (Bot.ensureInGroup(store, st, groupId, user, tg) && store.rebuildTabs) store.rebuildTabs();
   }
 
   function buildGroupPayload(store, groupId, actorId) {

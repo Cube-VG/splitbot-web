@@ -39,8 +39,86 @@ var Ledger = (function () {
       active_days: null,
       rules: [],
       // Left the Telegram chat: kept for their balance, no longer in "everyone" splits.
-      left: false
+      left: false,
+      // Someone tagged in the chat whose account the bot hasn't seen yet. They count as
+      // in the group; the first time they show up, a member_link makes them this person.
+      in_chat: false
     };
+  }
+
+  // member_link {from, to}: the placeholder "from" (someone tagged or named before the bot
+  // saw them) is the Telegram account "to". Every event about "from", before or after the
+  // link, counts as "to". An undone link counts for nothing.
+  function linkAliases(events, gid, isUndone) {
+    var alias = null;
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || ev.type !== 'member_link' || String(ev.group_id) !== gid || isUndone(ev.event_id)) continue;
+      var p = typeof ev.payload === 'object' && ev.payload ? ev.payload : {};
+      if (!hasId(p.from) || !hasId(p.to) || String(p.from) === String(p.to)) continue;
+      alias = alias || {};
+      alias[String(p.from)] = String(p.to);
+    }
+    if (!alias) return null;
+    Object.keys(alias).forEach(function (k) {
+      var v = alias[k];
+      for (var hop = 0; hop < 10 && alias[v] && alias[v] !== k; hop++) v = alias[v];
+      alias[k] = v;
+    });
+    return alias;
+  }
+
+  // A copy of v with every id in alias swapped, as values and as keys. Two keys that become
+  // one (a share under both names) add up.
+  function aliasIds(v, alias) {
+    if (typeof v === 'string') return Object.prototype.hasOwnProperty.call(alias, v) ? alias[v] : v;
+    if (Array.isArray(v)) {
+      var arr = [];
+      v.forEach(function (x) {
+        var y = aliasIds(x, alias);
+        if (typeof y !== 'string' || arr.indexOf(y) === -1 || y === x) arr.push(y);
+      });
+      return arr;
+    }
+    if (!v || typeof v !== 'object') return v;
+    var out = {};
+    Object.keys(v).forEach(function (k) {
+      var nk = Object.prototype.hasOwnProperty.call(alias, k) ? alias[k] : k;
+      var nv = aliasIds(v[k], alias);
+      out[nk] = Object.prototype.hasOwnProperty.call(out, nk) && typeof out[nk] === 'number' && typeof nv === 'number' ? out[nk] + nv : nv;
+    });
+    return out;
+  }
+
+  function aliasEvent(ev, alias) {
+    var copy = {};
+    Object.keys(ev).forEach(function (k) { copy[k] = ev[k]; });
+    copy.actor_id = aliasIds(ev.actor_id, alias);
+    if (ev.payload && typeof ev.payload === 'object') copy.payload = aliasIds(ev.payload, alias);
+    return copy;
+  }
+
+  // The placeholders a Telegram account could be: the one tagged with their @username
+  // (certain), else every placeholder named exactly their first or full name.
+  function linkCandidates(state, user) {
+    var uname = String((user && user.username) || '').toLowerCase();
+    var first = String((user && user.first_name) || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    var full = [user && user.first_name, user && user.last_name].filter(Boolean).join(' ').trim().toLowerCase().replace(/\s+/g, ' ');
+    var byUsername = [];
+    var byName = [];
+    state.memberOrder.forEach(function (id) {
+      var m = state.members[id];
+      if (!m || !m.is_offline || m.left || /^-?\d+$/.test(id)) return;
+      var mu = String(m.username || '').replace(/^@/, '').toLowerCase();
+      if (mu) {
+        if (uname && mu === uname) byUsername.push(id);
+        return;
+      }
+      var mn = String(m.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (mn && (mn === full || mn === first)) byName.push(id);
+    });
+    if (byUsername.length) return { ids: [byUsername[0]], how: 'username' };
+    return { ids: byName, how: 'name' };
   }
 
   function hasId(v) {
@@ -138,6 +216,7 @@ var Ledger = (function () {
     function isUndone(eventId) {
       return undoState[String(eventId)] === true;
     }
+    var alias = linkAliases(events, gid, isUndone);
 
     function ensureMember(id, fallbackName) {
       var sid = String(id);
@@ -158,6 +237,10 @@ var Ledger = (function () {
       var evId = hasId(ev.event_id) ? String(ev.event_id) : '__row_' + i;
       if (seenIds[evId]) continue;
       seenIds[evId] = true;
+      if (alias) {
+        ev = aliasEvent(ev, alias);
+        p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+      }
 
       switch (ev.type) {
         case 'member_join': {
@@ -168,6 +251,7 @@ var Ledger = (function () {
           if (p.username !== undefined) m.username = p.username || '';
           if (p.private_chat_id) m.private_chat_id = String(p.private_chat_id);
           if (typeof p.is_offline === 'boolean') m.is_offline = p.is_offline;
+          if (typeof p.in_chat === 'boolean') m.in_chat = p.in_chat;
           m.left = p.left === true;
           if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
           if (p.active_days !== undefined) m.active_days = p.active_days;
@@ -177,6 +261,17 @@ var Ledger = (function () {
           }
           break;
         }
+        case 'member_link': {
+          if (isUndone(ev.event_id) || !hasId(p.to)) break;
+          var linked = ensureMember(p.to, p.name);
+          if (p.name) linked.name = p.name;
+          if (p.username !== undefined) linked.username = p.username || '';
+          linked.is_offline = false;
+          linked.in_chat = false;
+          linked.left = false;
+          if (!state.settings.kitty_holder_id) state.settings.kitty_holder_id = linked.id;
+          break;
+        }
         case 'member_update': {
           var updId = hasId(p.id) ? p.id : ev.actor_id;
           if (!hasId(updId)) break;
@@ -184,6 +279,7 @@ var Ledger = (function () {
           if (p.name) target.name = p.name;
           if (p.username !== undefined) target.username = p.username || '';
           if (typeof p.is_offline === 'boolean') target.is_offline = p.is_offline;
+          if (typeof p.in_chat === 'boolean') target.in_chat = p.in_chat;
           if (typeof p.left === 'boolean') target.left = p.left;
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
@@ -641,6 +737,7 @@ var Ledger = (function () {
     totalSpentPaise: totalSpentPaise,
     totals: totals,
     activeMembersForDay: activeMembersForDay,
+    linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
     crossGroupTotals: crossGroupTotals
   };

@@ -301,8 +301,86 @@ var Ledger = (function () {
       active_days: null,
       rules: [],
       // Left the Telegram chat: kept for their balance, no longer in "everyone" splits.
-      left: false
+      left: false,
+      // Someone tagged in the chat whose account the bot hasn't seen yet. They count as
+      // in the group; the first time they show up, a member_link makes them this person.
+      in_chat: false
     };
+  }
+
+  // member_link {from, to}: the placeholder "from" (someone tagged or named before the bot
+  // saw them) is the Telegram account "to". Every event about "from", before or after the
+  // link, counts as "to". An undone link counts for nothing.
+  function linkAliases(events, gid, isUndone) {
+    var alias = null;
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || ev.type !== 'member_link' || String(ev.group_id) !== gid || isUndone(ev.event_id)) continue;
+      var p = typeof ev.payload === 'object' && ev.payload ? ev.payload : {};
+      if (!hasId(p.from) || !hasId(p.to) || String(p.from) === String(p.to)) continue;
+      alias = alias || {};
+      alias[String(p.from)] = String(p.to);
+    }
+    if (!alias) return null;
+    Object.keys(alias).forEach(function (k) {
+      var v = alias[k];
+      for (var hop = 0; hop < 10 && alias[v] && alias[v] !== k; hop++) v = alias[v];
+      alias[k] = v;
+    });
+    return alias;
+  }
+
+  // A copy of v with every id in alias swapped, as values and as keys. Two keys that become
+  // one (a share under both names) add up.
+  function aliasIds(v, alias) {
+    if (typeof v === 'string') return Object.prototype.hasOwnProperty.call(alias, v) ? alias[v] : v;
+    if (Array.isArray(v)) {
+      var arr = [];
+      v.forEach(function (x) {
+        var y = aliasIds(x, alias);
+        if (typeof y !== 'string' || arr.indexOf(y) === -1 || y === x) arr.push(y);
+      });
+      return arr;
+    }
+    if (!v || typeof v !== 'object') return v;
+    var out = {};
+    Object.keys(v).forEach(function (k) {
+      var nk = Object.prototype.hasOwnProperty.call(alias, k) ? alias[k] : k;
+      var nv = aliasIds(v[k], alias);
+      out[nk] = Object.prototype.hasOwnProperty.call(out, nk) && typeof out[nk] === 'number' && typeof nv === 'number' ? out[nk] + nv : nv;
+    });
+    return out;
+  }
+
+  function aliasEvent(ev, alias) {
+    var copy = {};
+    Object.keys(ev).forEach(function (k) { copy[k] = ev[k]; });
+    copy.actor_id = aliasIds(ev.actor_id, alias);
+    if (ev.payload && typeof ev.payload === 'object') copy.payload = aliasIds(ev.payload, alias);
+    return copy;
+  }
+
+  // The placeholders a Telegram account could be: the one tagged with their @username
+  // (certain), else every placeholder named exactly their first or full name.
+  function linkCandidates(state, user) {
+    var uname = String((user && user.username) || '').toLowerCase();
+    var first = String((user && user.first_name) || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    var full = [user && user.first_name, user && user.last_name].filter(Boolean).join(' ').trim().toLowerCase().replace(/\s+/g, ' ');
+    var byUsername = [];
+    var byName = [];
+    state.memberOrder.forEach(function (id) {
+      var m = state.members[id];
+      if (!m || !m.is_offline || m.left || /^-?\d+$/.test(id)) return;
+      var mu = String(m.username || '').replace(/^@/, '').toLowerCase();
+      if (mu) {
+        if (uname && mu === uname) byUsername.push(id);
+        return;
+      }
+      var mn = String(m.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (mn && (mn === full || mn === first)) byName.push(id);
+    });
+    if (byUsername.length) return { ids: [byUsername[0]], how: 'username' };
+    return { ids: byName, how: 'name' };
   }
 
   function hasId(v) {
@@ -400,6 +478,7 @@ var Ledger = (function () {
     function isUndone(eventId) {
       return undoState[String(eventId)] === true;
     }
+    var alias = linkAliases(events, gid, isUndone);
 
     function ensureMember(id, fallbackName) {
       var sid = String(id);
@@ -420,6 +499,10 @@ var Ledger = (function () {
       var evId = hasId(ev.event_id) ? String(ev.event_id) : '__row_' + i;
       if (seenIds[evId]) continue;
       seenIds[evId] = true;
+      if (alias) {
+        ev = aliasEvent(ev, alias);
+        p = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+      }
 
       switch (ev.type) {
         case 'member_join': {
@@ -430,6 +513,7 @@ var Ledger = (function () {
           if (p.username !== undefined) m.username = p.username || '';
           if (p.private_chat_id) m.private_chat_id = String(p.private_chat_id);
           if (typeof p.is_offline === 'boolean') m.is_offline = p.is_offline;
+          if (typeof p.in_chat === 'boolean') m.in_chat = p.in_chat;
           m.left = p.left === true;
           if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
           if (p.active_days !== undefined) m.active_days = p.active_days;
@@ -439,6 +523,17 @@ var Ledger = (function () {
           }
           break;
         }
+        case 'member_link': {
+          if (isUndone(ev.event_id) || !hasId(p.to)) break;
+          var linked = ensureMember(p.to, p.name);
+          if (p.name) linked.name = p.name;
+          if (p.username !== undefined) linked.username = p.username || '';
+          linked.is_offline = false;
+          linked.in_chat = false;
+          linked.left = false;
+          if (!state.settings.kitty_holder_id) state.settings.kitty_holder_id = linked.id;
+          break;
+        }
         case 'member_update': {
           var updId = hasId(p.id) ? p.id : ev.actor_id;
           if (!hasId(updId)) break;
@@ -446,6 +541,7 @@ var Ledger = (function () {
           if (p.name) target.name = p.name;
           if (p.username !== undefined) target.username = p.username || '';
           if (typeof p.is_offline === 'boolean') target.is_offline = p.is_offline;
+          if (typeof p.in_chat === 'boolean') target.in_chat = p.in_chat;
           if (typeof p.left === 'boolean') target.left = p.left;
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
@@ -903,6 +999,7 @@ var Ledger = (function () {
     totalSpentPaise: totalSpentPaise,
     totals: totals,
     activeMembersForDay: activeMembersForDay,
+    linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
     crossGroupTotals: crossGroupTotals
   };
@@ -3908,9 +4005,11 @@ var Bot = (function () {
   }
 
   // Telegram never shows a bot a group's member list. So people are added the moment the bot
-  // can see them: the admins when it arrives, then whoever joins, writes, taps a button or
-  // opens the app. Returns true when it saved something.
-  function ensureInGroup(store, state, groupId, user) {
+  // can see them: the admins when it arrives, anyone tagged in a message to it, then whoever
+  // joins, writes, taps a button or opens the app. Someone tagged or named before the bot saw
+  // their account becomes that placeholder, so nobody is in the splits twice. tg ({token,
+  // http}) lets it say so in the group. Returns true when it saved something.
+  function ensureInGroup(store, state, groupId, user, tg) {
     if (!user || user.is_bot || !hasTgId(user.id)) return false;
     var id = String(user.id);
     var m = state.members[id];
@@ -3920,15 +4019,63 @@ var Bot = (function () {
       m.left = false;
       return true;
     }
+    var match = Ledger.linkCandidates(state, user);
+    if (match.ids.length === 1) return linkPlaceholder(store, state, groupId, match.ids[0], user, match.how, tg);
+    joinMember(store, state, groupId, user);
+    if (match.ids.length > 1 && tg) askWhichPlaceholder(store, state, groupId, user, match.ids, tg);
+    return true;
+  }
+
+  function joinMember(store, state, groupId, user) {
+    var id = String(user.id);
     store.appendEvent({
       group_id: groupId,
       type: 'member_join',
       actor_id: id,
       payload: { id: id, name: displayNameFromTg(user), username: user.username || '' }
     });
-    state.members[id] = { id: id, name: displayNameFromTg(user), username: user.username || '', left: false, is_offline: false, rules: [] };
+    state.members[id] = { id: id, name: displayNameFromTg(user), username: user.username || '', left: false, is_offline: false, in_chat: false, rules: [] };
     state.memberOrder.push(id);
+  }
+
+  // From now on the placeholder is this account: its shares, payments and balance are theirs.
+  // A match on name alone is said in the group with a button to undo it.
+  function linkPlaceholder(store, state, groupId, placeholderId, user, how, tg) {
+    var id = String(user.id);
+    var ph = state.members[placeholderId];
+    var oldName = ph ? ph.name : placeholderId;
+    var name = displayNameFromTg(user);
+    var ev = store.appendEvent({
+      group_id: groupId,
+      type: 'member_link',
+      actor_id: id,
+      payload: { from: placeholderId, to: id, name: name, username: user.username || '' }
+    });
+    var merged = { id: id, name: name, username: user.username || '', left: false, is_offline: false, in_chat: false, rules: (ph && ph.rules) || [] };
+    if (ph) {
+      Object.keys(ph).forEach(function (k) { if (!(k in merged)) merged[k] = ph[k]; });
+      delete state.members[placeholderId];
+    }
+    state.members[id] = merged;
+    var at = state.memberOrder.indexOf(placeholderId);
+    if (at === -1) state.memberOrder.push(id);
+    else state.memberOrder[at] = id;
+    if (how === 'name' && tg && tg.token && ev && ev.event_id) {
+      Telegram.sendMessage(tg.token, groupId, '🔗 ' + name + ' is the "' + oldName + '" already in the splits, so ' + oldName + "'s shares are theirs now.",
+        { reply_markup: { inline_keyboard: [[{ text: 'Not the same person', callback_data: 'unlink:' + ev.event_id }]] } }, tg.http);
+    }
     return true;
+  }
+
+  // Two or more placeholders carry this person's name: they're in as themselves, and the group
+  // says which (if any) they are.
+  function askWhichPlaceholder(store, state, groupId, user, ids, tg) {
+    var name = displayNameFromTg(user);
+    var rows = ids.slice(0, 4).map(function (pid) {
+      return [{ text: 'Yes, ' + state.members[pid].name + ' (' + (state.memberOrder.indexOf(pid) + 1) + ')', callback_data: 'lnk:' + memberRef(state, pid) + ':' + user.id }];
+    });
+    rows.push([{ text: 'No, someone new', callback_data: 'noop' }]);
+    Telegram.sendMessage(tg.token, groupId, 'Is ' + name + ' one of the people already in the splits under this name?', { reply_markup: { inline_keyboard: rows } }, tg.http);
   }
 
   function hasTgId(v) {
@@ -3944,7 +4091,7 @@ var Bot = (function () {
     var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
     var added = false;
     [adder].concat(admins).forEach(function (u) {
-      if (ensureInGroup(store, st, groupId, u)) added = true;
+      if (ensureInGroup(store, st, groupId, u, { token: token, http: http })) added = true;
     });
     if (added) store.rebuildTabs();
     return added;
@@ -3994,24 +4141,36 @@ var Bot = (function () {
     if (!res || !res.ok || typeof res.result !== 'number') return 0;
     var known = state.memberOrder.filter(function (id) {
       var m = state.members[id];
-      return !m.is_offline && !m.left && hasTgId(id);
+      return !m.left && ((!m.is_offline && hasTgId(id)) || m.in_chat);
     }).length;
     if (!store.cache.get('bots_' + chatId)) fetchAdmins(store, chatId, token, http);
     var otherBots = Number(store.cache.get('bots_' + chatId)) || 0;
-    return Math.max(0, res.result - 1 - otherBots - known);
+    var outside = Number(state.settings.outside_count) || 0;
+    return Math.max(0, res.result - 1 - otherBots - known - outside);
   }
 
-  function unseenLine(n, seesAll) {
+  function tagLine(n) {
     var who = n === 1 ? 'the 1 other person here' : 'the other ' + n + ' people here';
-    return seesAll
-      ? "Telegram doesn't show bots the member list, so I'll add " + who + ' the moment they write anything.'
-      : "Telegram doesn't show bots the member list. Make me an admin (every permission can stay off) and I'll add " + who + ' the moment they write anything.';
+    return "Telegram doesn't show bots who's in a group, so reply to this message and tag " + who +
+      ' (type @ and pick each name). That puts them in the splits, with nothing for them to do.';
   }
 
   function notSeenHint(store, state, chatId, token, http) {
-    return seesAllMessages(store, state, token, http)
-      ? "If they're in this chat, I add them the moment they write anything here."
-      : "If they're in this chat, make me an admin (every permission can stay off) and I'll add them the moment they write.";
+    return "If they're in this chat, tag them once: " + botTag(store.props) + ' add @their name (type @ and pick them).';
+  }
+
+  // Remembers a bot message whose replies may name people (plain names as well as tags), and
+  // what to do once they're in: hold = the token of an expense waiting for them.
+  function rememberAsk(store, chatId, res, hold) {
+    var mid = res && res.result && res.result.message_id;
+    if (mid) store.cache.put('ask_' + chatId + '_' + mid, JSON.stringify({ hold: hold || '' }), 21600);
+  }
+
+  function sendWelcome(store, state, chatId, token, http) {
+    var wel = welcomeMessage(store, state, chatId, token, http);
+    var res = Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
+    rememberAsk(store, chatId, res, '');
+    return res;
   }
 
   // A deep link from a group opened by someone the bot hasn't seen there: ask Telegram.
@@ -4023,13 +4182,164 @@ var Bot = (function () {
       (status === 'restricted' && res.result.is_member);
     if (!inChat) return false;
     var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
-    if (ensureInGroup(store, st, groupId, user)) store.rebuildTabs();
+    if (ensureInGroup(store, st, groupId, user, { token: token, http: http })) store.rebuildTabs();
     return true;
   }
 
   function inGroupNames(state) {
     return state.memberOrder.filter(function (id) { return !state.members[id].left; })
       .map(function (id) { return state.members[id].name; });
+  }
+
+  // People tagged in a message, picked from Telegram's @ list: with their account
+  // ("text_mention", for people without a username) or as @username. Bots are skipped
+  // (every bot's username ends in "bot").
+  function taggedPeople(msg, botUser) {
+    var text = msg.text || msg.caption || '';
+    var ents = msg.entities || msg.caption_entities || [];
+    var me = String(botUser || '').replace(/^@/, '').toLowerCase();
+    var out = [];
+    ents.forEach(function (e) {
+      if (!e || typeof e.offset !== 'number') return;
+      var piece = text.substr(e.offset, e.length);
+      if (e.type === 'text_mention' && e.user) {
+        if (!e.user.is_bot) out.push({ user: e.user, text: piece });
+      } else if (e.type === 'mention') {
+        var u = piece.replace(/^@/, '');
+        if (!u || u.toLowerCase() === me || /bot$/i.test(u)) return;
+        out.push({ username: u, text: piece });
+      }
+    });
+    return out;
+  }
+
+  function sameUsername(m, u) {
+    return String(m.username || '').replace(/^@/, '').toLowerCase() === String(u).toLowerCase();
+  }
+
+  // Tagged people are in the splits at once: an account as itself, an @username as a
+  // placeholder that becomes them the first time they show up. Returns true if anyone was added.
+  function addTagged(store, state, groupId, tagged, actorId, tg) {
+    var added = false;
+    tagged.forEach(function (t) {
+      if (t.user) {
+        if (ensureInGroup(store, state, groupId, t.user, tg)) added = true;
+        return;
+      }
+      var have = state.memberOrder.filter(function (id) { return sameUsername(state.members[id], t.username); })[0];
+      if (have) {
+        if (state.members[have].left) {
+          store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: actorId, payload: { id: have, left: false } });
+          state.members[have].left = false;
+          added = true;
+        }
+        return;
+      }
+      var pid = 'tg_' + t.username.toLowerCase();
+      store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: pid, name: t.username, username: t.username, is_offline: true, in_chat: true } });
+      state.members[pid] = { id: pid, name: t.username, username: t.username, left: false, is_offline: true, in_chat: true, rules: [] };
+      state.memberOrder.push(pid);
+      added = true;
+    });
+    return added;
+  }
+
+  var NOT_NAMES = { me: 1, myself: 1, us: 1, everyone: 1, all: 1, them: 1 };
+  // Words that make a reply a sentence rather than a list of names.
+  var NOT_NAME_WORDS = /^(?:ok|okay|k|thanks|thank|thx|ty|you|yes|yeah|yep|no|nope|np|done|sure|cool|nice|great|good|awesome|perfect|fine|alright|noted|got|lol|haha|hmm|wow|hi|hello|hey|the|a|an|for|from|with|to|of|in|on|at|by|is|are|was|were|only|just|price|paid|pay|split|cost|total|expense|kitty|upi|money|cash|bill|site|it|this|that|my|our|their)$/i;
+
+  // "Rahul, Priya and Amit", "Rahul Sharma" or "Rahul Priya Amit" → names; null when it reads
+  // like a sentence. A run of 3+ words is several names only if each starts with a capital.
+  function splitNames(text) {
+    var chunks = String(text || '').split(/\s*(?:[,;&+\n]|\band\b)\s*/i)
+      .map(function (c) { return c.trim().replace(/[.!]+$/, ''); }).filter(Boolean);
+    var out = [];
+    for (var i = 0; i < chunks.length; i++) {
+      var words = chunks[i].split(/\s+/);
+      if (words.some(function (w) { return NOT_NAME_WORDS.test(w); })) return null;
+      var parts = [chunks[i]];
+      if (words.length >= 3) {
+        if (!words.every(function (w) { return /^[^a-z\d]/.test(w); })) return null;
+        parts = words;
+      }
+      for (var j = 0; j < parts.length; j++) {
+        if (!/^[^\d@\/#:][^\d@#:]{0,29}$/.test(parts[j]) || !/[A-Za-z\u00C0-\u1FFF\u3040-\u9FFF]/.test(parts[j])) return null;
+        if (!NOT_NAMES[parts[j].toLowerCase()]) out.push(parts[j]);
+      }
+    }
+    return out.length ? out : null;
+  }
+
+  // People named in plain words. inChat: they're in this Telegram chat (they count as in the
+  // group, and become their account when it shows up). Names already in the splits are skipped.
+  function addNamed(store, state, groupId, names, actorId, inChat) {
+    var added = [];
+    names.forEach(function (name) {
+      var low = name.toLowerCase();
+      var have = state.memberOrder.some(function (id) {
+        var m = state.members[id];
+        var full = String(m.name || '').toLowerCase();
+        return !m.left && (full === low || full.split(/\s+/)[0] === low || sameUsername(m, low));
+      });
+      if (have) return;
+      var oid = 'off_' + low.replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+      var payload = { id: oid, name: name, is_offline: true };
+      if (inChat) payload.in_chat = true;
+      store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: payload });
+      state.members[oid] = { id: oid, name: name, username: '', left: false, is_offline: true, in_chat: Boolean(inChat), rules: [] };
+      state.memberOrder.push(oid);
+      added.push(name);
+    });
+    return added;
+  }
+
+  function rosterText(store, state, chatId, token, http) {
+    var names = inGroupNames(state);
+    var unseen = unseenCount(store, state, chatId, token, http);
+    if (!unseen) return "✅ Everyone's in the splits: " + listNames(names) + '. Nothing for them to do.';
+    return '✅ In the splits: ' + listNames(names) + '.\n' +
+      (unseen === 1 ? '1 more person here isn\'t in yet' : unseen + ' more people here aren\'t in yet') +
+      ': reply to this message and tag them (type @ and pick each name).';
+  }
+
+  // A message that only tags people (or, replying to the bot's question, only names them):
+  // they're in, and an expense that was waiting for them is saved. False if it says more.
+  function handleTagReply(store, state, msg, tagged, botUser, chatId, actorId, token, http, grew) {
+    var rest = Parser.stripBotMention(msg.text || '', botUser);
+    tagged.forEach(function (t) { rest = rest.split(t.text).join(' '); });
+    rest = rest.replace(/^\s*\/?add\b/i, ' ');
+    var ask = null;
+    var rt = msg.reply_to_message;
+    if (rt && rt.from && rt.from.is_bot && rt.message_id) {
+      var raw = store.cache.get('ask_' + chatId + '_' + rt.message_id);
+      if (raw) ask = JSON.parse(raw);
+    }
+    var bare = rest.replace(/\b(?:and|also|plus|too)\b/gi, ' ').replace(/[\s,;&+.!]+/g, '');
+    if (bare) {
+      // Plain names count only as the answer to "who else was in this?". Under the welcome a
+      // list of names gets a pointer to tagging; anything else is read as usual.
+      var names = ask ? splitNames(rest) : null;
+      if (!names) return false;
+      if (!ask.hold) {
+        if (!tagged.length && names.length < 2) return false;
+        if (grew) store.rebuildTabs();
+        var hint = 'Tag ' + (tagged.length ? listNames(names) + ' too' : 'them') + ' so I know exactly who they are: type @ and pick each name from the list.';
+        if (tagged.length) hint = rosterText(store, Ledger.reduceGroup(store.listEvents(chatId), chatId), chatId, token, http) + '\n' + hint;
+        rememberAsk(store, chatId, Telegram.sendMessage(token, chatId, hint, {}, http), '');
+        return true;
+      }
+      if (addNamed(store, state, chatId, names, actorId, true).length) grew = true;
+    } else if (!tagged.length) {
+      return false;
+    }
+    if (grew) store.rebuildTabs();
+    if (ask && ask.hold) {
+      store.cache.remove('ask_' + chatId + '_' + rt.message_id);
+      if (resumeHeld(store, ask.hold, http)) return true;
+    }
+    var fresh = Ledger.reduceGroup(store.listEvents(chatId), chatId);
+    rememberAsk(store, chatId, Telegram.sendMessage(token, chatId, rosterText(store, fresh, chatId, token, http), {}, http), '');
+    return true;
   }
 
   var WELCOME_INTRO = "Hi! I keep this group's money straight.";
@@ -4039,7 +4349,7 @@ var Bot = (function () {
     var unseen = unseenCount(store, state, chatId, token, http);
     var lines = [WELCOME_INTRO];
     if (names.length) lines.push((unseen ? 'In the splits so far: ' : "Everyone's in the splits: ") + listNames(names) + '.');
-    if (unseen) lines.push(unseenLine(unseen, seesAllMessages(store, state, token, http)));
+    if (unseen) lines.push(tagLine(unseen));
     lines.push('Add an expense like: ' + botTag(store.props) + ' dinner 2400 I paid');
     return { text: lines.join('\n'), extra: {} };
   }
@@ -4266,8 +4576,7 @@ var Bot = (function () {
     setApproved(store, gid, true);
     if (title) store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: 'bot', payload: { title: title } });
     addVisiblePeople(store, gid, adder, token, http);
-    var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(gid), gid), gid, token, http);
-    return Telegram.sendMessage(token, gid, wel.text, wel.extra, http);
+    return sendWelcome(store, Ledger.reduceGroup(store.listEvents(gid), gid), gid, token, http);
   }
 
   function handleApprovalTap(store, cq, token, http) {
@@ -4544,15 +4853,48 @@ var Bot = (function () {
     }
   }
 
-  // People in the chat the bot hasn't seen yet would be silently left out of "everyone"; say so.
+  // People in the chat who aren't in the splits would be silently left out of "everyone"; say so.
   function missingMembersNote(store, state, chatId, token, http) {
     var missing = unseenCount(store, state, chatId, token, http);
     if (!missing) return '';
     var fix = store.props.get('MAIN_APP_ON') === '1' ? 'tap Edit to add them' : 'tap Undo and send it again';
-    var who = missing === 1 ? '1 person here' : missing + ' people here';
-    return seesAllMessages(store, state, token, http)
-      ? 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Once they write anything here, ' + fix + '.'
-      : 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Make me an admin (every permission can stay off) so I see them when they write, then ' + fix + '.';
+    var who = missing === 1 ? '1 person here isn\'t' : missing + ' people here aren\'t';
+    return 'ℹ️ ' + who + ' in the splits yet, so this leaves them out. Tag them once (' + botTag(store.props) + ' add @their name), then ' + fix + '.';
+  }
+
+  // The message being read right now, when an "everyone" expense in it can wait for people to be
+  // tagged and then be read again. Callbacks and follow-up replies leave it empty.
+  var holdable = null;
+
+  // An "everyone" expense while some people here aren't in the splits: nothing is saved yet. The
+  // reply that tags them puts them in and saves it split among everyone.
+  function askToTag(store, state, joined, unseen, chatId, token, http) {
+    var tok = Math.random().toString(36).slice(2, 9);
+    store.cache.put('hold_' + tok, JSON.stringify(holdable), 21600);
+    var lines = [];
+    if (unseen) {
+      lines.push('⏸ Not saved yet: ' + (unseen === 1 ? '1 person here isn\'t' : unseen + ' people here aren\'t') + " in the splits, and Telegram doesn't show bots who's in a group.");
+      lines.push('Reply to this message and tag ' + (unseen === 1 ? 'them' : 'them all') + ' (type @ and pick each name). I\'ll split it among everyone, with nothing for them to do.');
+    } else {
+      lines.push("⏸ Not saved yet: you're the only one in the splits so far.");
+      lines.push('Reply to this message and tag the people to split it with (type @ and pick each name).');
+    }
+    var extra = {};
+    if (joined > 1) {
+      extra.reply_markup = { inline_keyboard: [[{ text: 'Split among just the ' + joined + ' of us', callback_data: 'evok:' + tok }]] };
+    }
+    rememberAsk(store, chatId, Telegram.sendMessage(token, chatId, lines.join('\n'), extra, http), tok);
+  }
+
+  // Reads a held message again, now that the people it was waiting for are in.
+  function resumeHeld(store, tok, http) {
+    var raw = tok && store.cache.get('hold_' + tok);
+    if (!raw) return false;
+    store.cache.remove('hold_' + tok);
+    var held = JSON.parse(raw);
+    held.everyone_ok = true;
+    handleUpdate({ message: held }, store, http);
+    return true;
   }
 
   function savePendingDraft(store, kind, payload) {
@@ -4724,13 +5066,15 @@ var Bot = (function () {
     if (outcome.kind === 'expense') {
       if (outcome.split_all) {
         var joined = Object.keys(outcome.shares || {}).length;
+        var unseenNow = unseenCount(store, state, chatId, token, http);
+        if (holdable && !holdable.everyone_ok && (unseenNow > 0 || joined <= 1)) {
+          askToTag(store, state, joined, unseenNow, chatId, token, http);
+          return true;
+        }
         if (joined <= 1) {
-          var seesAll = seesAllMessages(store, state, token, http);
           Telegram.sendMessage(token, chatId,
-            "I haven't seen anyone else in this group yet, so there's nobody to split with. " +
-            (seesAll ? 'Once the others write anything here, send it again.'
-              : 'Make me an admin (every permission can stay off) so I see the others when they write, then send it again.') +
-            ' Or name them, like: ' + botTag(store.props) + ' dinner 600 with Sam and Alex', {}, http);
+            "You're the only one in the splits so far, so there's nobody to split with. Tag the others once (" +
+            botTag(store.props) + ' add @their name, picking each from the @ list), then send it again.', {}, http);
           return true;
         }
         outcome.missing_note = missingMembersNote(store, state, chatId, token, http);
@@ -4792,8 +5136,7 @@ var Bot = (function () {
         }
         Telegram.sendMessage(token, chatId, msg, appRows.length ? { reply_markup: { inline_keyboard: appRows } } : {}, http);
       } else {
-        var wel = welcomeMessage(store.props, state);
-        Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
+        sendWelcome(store, state, chatId, token, http);
       }
       return true;
     }
@@ -4810,6 +5153,7 @@ var Bot = (function () {
         'Money back: ' + tag + ' Amit paid me 500',
         'Check: /balances  |  /me  |  ' + tag + ' total spent',
         'Fix: /undo  |  Settle: /settle  |  Simplify: ' + tag + ' simplify off',
+        'Put people in: ' + tag + ' add @Riya @Amit (type @ and pick them)',
         'Friend without Telegram: ' + tag + ' add Mom',
         'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
         'Your UPI for pay links: ' + tag + ' upi yourid@okbank'
@@ -4822,19 +5166,16 @@ var Bot = (function () {
       return true;
     }
 
-    // @splitbot add <Name>
-    var addMatch = cleanText.match(/^\/?add\s+([A-Za-z][A-Za-z0-9\s._-]{0,30})$/i);
-    if (addMatch && !/\d/.test(addMatch[1])) {
-      var newName = addMatch[1].trim();
-      var offlineId = 'off_' + newName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
-      store.appendEvent({
-        group_id: state.group_id,
-        type: 'member_join',
-        actor_id: actorId,
-        payload: { id: offlineId, name: newName, is_offline: true }
-      });
-      Telegram.sendMessage(token, chatId, '✅ Added ' + newName + ' (non-Telegram member). When settling, I\'ll create a ready-made WhatsApp message for them.', {}, http);
+    // @splitbot add Mom, Dad (and any @tags, which were added already)
+    var addMatch = cleanText.match(/^\/?add\s+(.+)$/i);
+    var addNames = addMatch && splitNames(addMatch[1].replace(/@[A-Za-z0-9_]+/g, ' '));
+    if (addNames) {
+      var newOnes = addNamed(store, state, state.group_id, addNames, actorId, false);
       store.rebuildTabs();
+      var after = Ledger.reduceGroup(store.listEvents(state.group_id), state.group_id);
+      var addReply = rosterText(store, after, chatId, token, http);
+      if (newOnes.length) addReply += '\n' + listNames(newOnes) + (newOnes.length === 1 ? ' is' : ' are') + " in as named. If they're in this chat, I'll match them up when they write; if not on Telegram, I'll make WhatsApp messages for them when settling.";
+      rememberAsk(store, chatId, Telegram.sendMessage(token, chatId, addReply, {}, http), '');
       return true;
     }
 
@@ -5165,7 +5506,7 @@ var Bot = (function () {
     var cur = state.settings.base_currency || 'INR';
 
     // Anyone tapping a button in a group is in that group.
-    if (msg.chat && msg.chat.type !== 'private' && ensureInGroup(store, state, groupId, from)) {
+    if (msg.chat && msg.chat.type !== 'private' && ensureInGroup(store, state, groupId, from, { token: token, http: http })) {
       state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
       store.rebuildTabs();
     }
@@ -5178,6 +5519,61 @@ var Bot = (function () {
     // The "I'm in" button on welcomes sent before 4.3.0.
     if (data === 'join') {
       Telegram.answerCallback(token, cq.id, "You're in the splits ✓", false, http);
+      return;
+    }
+
+    // "Split among just the N of us": the others here aren't part of the splits; stop asking.
+    if (data.indexOf('evok:') === 0) {
+      var etok = data.slice(5);
+      if (!store.cache.get('hold_' + etok)) {
+        Telegram.answerCallback(token, cq.id, 'That one is already saved, or too old: send it again.', true, http);
+        return;
+      }
+      var outside = unseenCount(store, state, groupId, token, http);
+      if (outside) {
+        store.appendEvent({ group_id: groupId, type: 'group_settings', actor_id: actorId, payload: { outside_count: (Number(state.settings.outside_count) || 0) + outside } });
+      }
+      Telegram.answerCallback(token, cq.id, 'Saving it ✓', false, http);
+      if (msg.message_id) Telegram.apiCall(token, 'editMessageReplyMarkup', { chat_id: groupId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } }, http);
+      resumeHeld(store, etok, http);
+      return;
+    }
+
+    // "Not the same person": the name match was wrong; they're two people again.
+    if (data.indexOf('unlink:') === 0) {
+      var linkId = data.slice(7);
+      var all = store.listEvents(groupId);
+      var linkEv = all.filter(function (e) { return String(e.event_id) === linkId && e.type === 'member_link'; })[0];
+      var alreadyUndone = all.some(function (e) { return e.type === 'undo' && String(e.ref_event_id) === linkId; });
+      if (!linkEv || alreadyUndone) {
+        Telegram.answerCallback(token, cq.id, 'Already done ✓', false, http);
+        return;
+      }
+      var lp = linkEv.payload || {};
+      store.appendEvent({ group_id: groupId, type: 'undo', actor_id: actorId, ref_event_id: linkId, payload: {} });
+      store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: String(lp.to), payload: { id: String(lp.to), name: lp.name, username: lp.username || '' } });
+      store.rebuildTabs();
+      var apart = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      var phName = apart.members[String(lp.from)] ? apart.members[String(lp.from)].name : 'the other one';
+      Telegram.answerCallback(token, cq.id, 'OK, two different people ✓', false, http);
+      if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, '↩️ ' + lp.name + ' and "' + phName + '" are two different people in the splits.', {}, http);
+      return;
+    }
+
+    // "Yes, <name>": this person is that placeholder.
+    if (data.indexOf('lnk:') === 0) {
+      var lk = data.split(':');
+      var phId = refToId(state, lk[1]);
+      var ph = state.members[phId];
+      var person = state.members[String(lk[2])];
+      if (!ph || !ph.is_offline || !person) {
+        Telegram.answerCallback(token, cq.id, 'Already sorted ✓', false, http);
+        return;
+      }
+      store.appendEvent({ group_id: groupId, type: 'member_link', actor_id: actorId, payload: { from: phId, to: person.id, name: person.name, username: person.username || '' } });
+      store.rebuildTabs();
+      Telegram.answerCallback(token, cq.id, 'Done ✓', false, http);
+      if (msg.message_id) Telegram.editMessageText(token, groupId, msg.message_id, '🔗 ' + person.name + ' is the "' + ph.name + '" in the splits.', {}, http);
       return;
     }
 
@@ -5572,7 +5968,7 @@ var Bot = (function () {
 
   // Someone added to the group is in the splits at once; someone who left is kept for their
   // balance but no longer in "everyone".
-  function noteJoinsAndLeaves(store, msg) {
+  function noteJoinsAndLeaves(store, msg, token, http) {
     var gid = String(msg.chat.id);
     if (lockOn(store.props) && !isApproved(store, gid)) return;
     var st = Ledger.reduceGroup(store.listEvents(gid), gid);
@@ -5580,9 +5976,13 @@ var Bot = (function () {
     var arrived = msg.new_chat_members || [];
     if (arrived.length && !msg.sender_chat) arrived = arrived.concat([msg.from]);
     arrived.forEach(function (u) {
-      if (ensureInGroup(store, st, gid, u)) changed = true;
+      if (ensureInGroup(store, st, gid, u, { token: token, http: http })) changed = true;
     });
     var gone = msg.left_chat_member;
+    // Someone tagged who never wrote leaves: they are that placeholder, now gone.
+    if (gone && !gone.is_bot && !st.members[String(gone.id)] && Ledger.linkCandidates(st, gone).ids.length === 1) {
+      ensureInGroup(store, st, gid, gone, null);
+    }
     if (gone && !gone.is_bot && st.members[String(gone.id)] && !st.members[String(gone.id)].left) {
       store.appendEvent({ group_id: gid, type: 'member_update', actor_id: String(gone.id), payload: { id: String(gone.id), left: true } });
       store.cache.remove('in_' + gid + '_' + gone.id);
@@ -5592,7 +5992,7 @@ var Bot = (function () {
   }
 
   // A message not meant for the bot: add its sender, at most one Sheet read per person per 6 hours.
-  function noteSender(store, msg) {
+  function noteSender(store, msg, token, http) {
     var from = msg.from;
     if (!from || from.is_bot || msg.sender_chat) return;
     var gid = String(msg.chat.id);
@@ -5600,7 +6000,7 @@ var Bot = (function () {
     if (store.cache.get(key)) return;
     if (lockOn(store.props) && !isApproved(store, gid)) return;
     var st = Ledger.reduceGroup(store.listEvents(gid), gid);
-    if (ensureInGroup(store, st, gid, from)) store.rebuildTabs();
+    if (ensureInGroup(store, st, gid, from, { token: token, http: http })) store.rebuildTabs();
     store.cache.put(key, '1', 21600);
   }
 
@@ -5623,6 +6023,7 @@ var Bot = (function () {
   }
 
   function handleUpdate(update, store, http) {
+    holdable = null;
     var token = store.props.get('BOT_TOKEN');
     var botUser = store.props.get('BOT_USERNAME');
     if (!update || typeof update !== 'object') return { ok: false };
@@ -5675,8 +6076,7 @@ var Bot = (function () {
       }
       // Greet only when newly added, not when promoted to admin.
       if (wasOut) {
-        var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
-        Telegram.sendMessage(token, chat.id, wel.text, wel.extra, http);
+        sendWelcome(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
       }
       return { ok: true };
     }
@@ -5713,14 +6113,14 @@ var Bot = (function () {
 
     if (msg.chat.type !== 'private') {
       if (msg.new_chat_members || msg.left_chat_member) {
-        noteJoinsAndLeaves(store, msg);
+        noteJoinsAndLeaves(store, msg, token, http);
         return { ok: true, ignored: true };
       }
       // Group chatter reaches the bot only when it is an admin or Group Privacy is off. It is
       // never read or saved: it only tells the bot who is in the group. (Voice notes may be
       // for the bot when "voice all" is on, so they take the full path.)
       if (!(msg.voice || msg.audio) && !shouldBotHandleGroupMsg(msg, botUser, { settings: {} })) {
-        noteSender(store, msg);
+        noteSender(store, msg, token, http);
         return { ok: true, ignored: true };
       }
     }
@@ -5749,7 +6149,7 @@ var Bot = (function () {
     }
 
     if (!shouldBotHandleGroupMsg(msg, botUser, state)) {
-      if (msg.chat.type !== 'private' && !msg.sender_chat && ensureInGroup(store, state, groupId, msg.from)) store.rebuildTabs();
+      if (msg.chat.type !== 'private' && !msg.sender_chat && ensureInGroup(store, state, groupId, msg.from, { token: token, http: http })) store.rebuildTabs();
       return { ok: true, ignored: true };
     }
 
@@ -5760,13 +6160,22 @@ var Bot = (function () {
 
     // Whoever talks to the bot is in the group from then on; so are admins appointed since
     // the last look (and, in groups from before 4.3.0, the admins at all).
+    // Anyone tagged in a message to the bot is in too.
     if (msg.chat.type !== 'private' && !msg.sender_chat) {
-      var grew = ensureInGroup(store, state, groupId, msg.from);
-      if (!store.cache.get('adm_' + groupId) && addVisiblePeople(store, groupId, null, token, http)) grew = true;
+      var tg = { token: token, http: http };
+      var grew = ensureInGroup(store, state, groupId, msg.from, tg);
+      if (!store.cache.get('adm_' + groupId) && addVisiblePeople(store, groupId, null, token, http)) {
+        grew = true;
+        state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      }
+      var tagged = taggedPeople(msg, botUser);
+      if (tagged.length && addTagged(store, state, groupId, tagged, actorId, tg)) grew = true;
       if (grew) state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      if (msg.text && handleTagReply(store, state, msg, tagged, botUser, chatId, actorId, token, http, grew)) return { ok: true };
     }
 
     if (msg.voice || msg.audio || msg.photo || msg.document) {
+      holdable = msg.chat.type !== 'private' ? msg : null;
       handleMediaOrAi(store, state, msg, actorId, chatId, token, http);
       return { ok: true };
     }
@@ -5777,8 +6186,7 @@ var Bot = (function () {
       if (msg.chat.type === 'private') {
         Telegram.sendMessage(token, chatId, 'Send /help to see what I can do.', {}, http);
       } else {
-        var wel = welcomeMessage(store, state, chatId, token, http);
-        Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
+        sendWelcome(store, state, chatId, token, http);
       }
       return { ok: true };
     }
@@ -5791,6 +6199,7 @@ var Bot = (function () {
       return { ok: true };
     }
 
+    holdable = msg.chat.type !== 'private' ? msg : null;
     var parsed = Parser.parseMessage(text, state, actorId, botUser);
     var unsure = Boolean(parsed && parsed.status === 'unsure');
     var unsureSplit = unsure && parsed.message === 'split';
@@ -6003,6 +6412,7 @@ var Bot = (function () {
   return {
     handleUpdate: handleUpdate,
     handleWebhook: handleWebhook,
+    ensureInGroup: ensureInGroup,
     runDailyTasks: runDailyTasks,
     sendGroupReminders: sendGroupReminders
   };
@@ -6054,23 +6464,17 @@ var Api = (function () {
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
-    joinOnOpen(store, groupId, verified.user);
+    joinOnOpen(store, groupId, verified.user, { token: botToken, http: http });
     if (store.cache) store.cache.put(memberKey, '1', 21600);
     return { ok: true, groupId: groupId, user: verified.user };
   }
 
-  // Opening the app from the group puts the person in its splits, like writing there does.
-  function joinOnOpen(store, groupId, user) {
-    var uid = String(user.id);
-    if (!/^\d+$/.test(uid)) return;
+  // Opening the app from the group puts the person in its splits, like writing there does
+  // (as the placeholder they were tagged or named as, if there is one).
+  function joinOnOpen(store, groupId, user, tg) {
+    if (!/^\d+$/.test(String(user.id))) return;
     var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
-    var m = st.members[uid];
-    if (m && !m.left) return;
-    var name = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || user.username || 'User ' + uid;
-    store.appendEvent(m
-      ? { group_id: groupId, type: 'member_update', actor_id: uid, payload: { id: uid, left: false } }
-      : { group_id: groupId, type: 'member_join', actor_id: uid, payload: { id: uid, name: name, username: user.username || '' } });
-    if (store.rebuildTabs) store.rebuildTabs();
+    if (Bot.ensureInGroup(store, st, groupId, user, tg) && store.rebuildTabs) store.rebuildTabs();
   }
 
   function buildGroupPayload(store, groupId, actorId) {
@@ -6355,7 +6759,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.3.0-e74b5e7';
+var LIB_VERSION = '4.4.0-a4fdcc5';
 
 function getVersion() {
   return LIB_VERSION;

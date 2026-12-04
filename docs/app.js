@@ -2307,7 +2307,7 @@
     setIfIdle($('title-input'), s.title || '');
     const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
-      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? ' · not on Telegram' : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
+      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? (m.in_chat ? ' · tagged, not seen yet' : ' · not on Telegram') : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
       <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`).join('');
     const ml = $('member-list');
     const mhtml = members || '<p class="list-row row-sub-only">Nobody yet. People join when they message the group.</p>';
