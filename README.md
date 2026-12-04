@@ -25,11 +25,11 @@ SplitBot: Only 3 payments settle everything:
 
 You need a computer, Telegram and a Google account. No card, no coding.
 
-1. **Create a bot** in Telegram with [@BotFather](https://t.me/BotFather) (`/newbot`) and keep the token it gives you.
+1. **Create a bot** in Telegram with [@BotFather](https://t.me/BotFather) (`/newbot`) and keep the token it gives you. Then send `/setprivacy`, pick your bot and tap **Disable**, so it can add everyone who writes in your group.
 2. **[Make your copy of the SplitBot Sheet](https://docs.google.com/spreadsheets/d/1l6sCoCTVUmgUhzqAqsNgrlGGJRaAJUpIRo2Kl8kh4XU/copy)**. The bot comes inside it.
 3. In your copy, open **Extensions → Apps Script → Deploy → New deployment → Web app**, with *Execute as: Me* and *Who has access: Anyone*. Google warns that the app isn't verified: click **Advanced → Go to SplitBot (unsafe)**. It's your own copy.
 4. **Reload the Sheet → Split → Connect bot & AI…**, paste the token, add your Telegram @username and a free [Groq key](https://console.groq.com/keys). Then click **Connect & Test Bot**.
-5. **Add the bot to your group.** Everyone taps **I'm in ✋**, and you're done.
+5. **Add the bot to your group.** It adds the admins at once and everyone else the moment they write, so nobody has to tap anything.
 
 Rather not copy a Sheet? Create one at [sheets.new](https://sheets.new), open **Extensions → Apps Script**, paste [`dist/SplitBot.gs`](dist/SplitBot.gs) over everything in `Code.gs`, save, and carry on from step 3.
 

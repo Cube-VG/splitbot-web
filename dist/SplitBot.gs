@@ -306,7 +306,9 @@ var Ledger = (function () {
       is_offline: false,
       upi_id: '',
       active_days: null,
-      rules: []
+      rules: [],
+      // Left the Telegram chat: kept for their balance, no longer in "everyone" splits.
+      left: false
     };
   }
 
@@ -435,6 +437,7 @@ var Ledger = (function () {
           if (p.username !== undefined) m.username = p.username || '';
           if (p.private_chat_id) m.private_chat_id = String(p.private_chat_id);
           if (typeof p.is_offline === 'boolean') m.is_offline = p.is_offline;
+          m.left = p.left === true;
           if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
           if (p.active_days !== undefined) m.active_days = p.active_days;
           if (Array.isArray(p.rules)) m.rules = p.rules.slice();
@@ -450,6 +453,7 @@ var Ledger = (function () {
           if (p.name) target.name = p.name;
           if (p.username !== undefined) target.username = p.username || '';
           if (typeof p.is_offline === 'boolean') target.is_offline = p.is_offline;
+          if (typeof p.left === 'boolean') target.left = p.left;
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
           if (p.active_days !== undefined) target.active_days = p.active_days;
@@ -805,6 +809,7 @@ var Ledger = (function () {
     var out = [];
     for (var i = 0; i < state.memberOrder.length; i++) {
       var m = state.members[state.memberOrder[i]];
+      if (m.left) continue;
       var ad = m.active_days;
       var range = Array.isArray(ad) ? ad : (ad && typeof ad === 'object' ? [ad.from, ad.to] : null);
       if (!range || !range.length) {
@@ -3909,17 +3914,141 @@ var Bot = (function () {
     return u ? '@' + u.replace(/^@/, '') : '@bot';
   }
 
-  var WELCOME_INTRO = "Hi! I keep this group's money straight. Tap \"I'm in ✋\" so I can include you in splits.";
+  // Telegram never shows a bot a group's member list. So people are added the moment the bot
+  // can see them: the admins when it arrives, then whoever joins, writes, taps a button or
+  // opens the app. Returns true when it saved something.
+  function ensureInGroup(store, state, groupId, user) {
+    if (!user || user.is_bot || !hasTgId(user.id)) return false;
+    var id = String(user.id);
+    var m = state.members[id];
+    if (m && !m.left) return false;
+    if (m) {
+      store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: id, payload: { id: id, left: false } });
+      m.left = false;
+      return true;
+    }
+    store.appendEvent({
+      group_id: groupId,
+      type: 'member_join',
+      actor_id: id,
+      payload: { id: id, name: displayNameFromTg(user), username: user.username || '' }
+    });
+    state.members[id] = { id: id, name: displayNameFromTg(user), username: user.username || '', left: false, is_offline: false, rules: [] };
+    state.memberOrder.push(id);
+    return true;
+  }
 
-  function welcomeMessage(props, state) {
-    var names = state.memberOrder.map(function (id) { return state.members[id].name; });
+  function hasTgId(v) {
+    return v !== undefined && v !== null && /^-?\d+$/.test(String(v));
+  }
+
+  // The adder and every admin, the moment the bot arrives: all Telegram lets a bot see.
+  // Nothing is added when Telegram says the bot isn't in the group (any more).
+  function addVisiblePeople(store, groupId, adder, token, http) {
+    var admins = fetchAdmins(store, groupId, token, http);
+    if (!admins) return false;
+    store.cache.put('adm_' + groupId, '1', 21600);
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    var added = false;
+    [adder].concat(admins).forEach(function (u) {
+      if (ensureInGroup(store, st, groupId, u)) added = true;
+    });
+    if (added) store.rebuildTabs();
+    return added;
+  }
+
+  // Admins' accounts, or null if Telegram won't say. Also remembers how many other bots
+  // are admins, for unseenCount.
+  function fetchAdmins(store, groupId, token, http) {
+    var res = Telegram.apiCall(token, 'getChatAdministrators', { chat_id: groupId }, http);
+    if (!res || !res.ok || !Array.isArray(res.result)) return null;
+    var myId = String(token || '').split(':')[0];
+    var users = res.result.map(function (cm) { return cm && cm.user; }).filter(Boolean);
+    var otherBots = users.filter(function (u) { return u.is_bot && String(u.id) !== myId; }).length;
+    store.cache.put('bots_' + groupId, String(otherBots), 21600);
+    return users.filter(function (u) { return !u.is_bot; });
+  }
+
+  // Whether every message in this group reaches the bot: it does when the bot is an admin
+  // there, or when Group Privacy is off in @BotFather.
+  function seesAllMessages(store, state, token, http) {
+    return botIsAdmin(store, state, token, http) || privacyOff(store, token, http);
+  }
+
+  // Known from "bot added / promoted" updates; groups from before 4.3.0 ask Telegram once.
+  function botIsAdmin(store, state, token, http) {
+    if (typeof state.settings.bot_admin === 'boolean') return state.settings.bot_admin;
+    var res = Telegram.getChatMember(token, state.group_id, String(token || '').split(':')[0], http);
+    var status = res && res.ok && res.result && res.result.status;
+    if (!status) return false;
+    state.settings.bot_admin = status === 'administrator';
+    store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: 'bot', payload: { bot_admin: state.settings.bot_admin } });
+    return state.settings.bot_admin;
+  }
+
+  function privacyOff(store, token, http) {
+    var cached = store.cache.get('reads_all');
+    if (cached) return cached === '1';
+    var me = Telegram.apiCall(token, 'getMe', {}, http);
+    var on = Boolean(me && me.ok && me.result && me.result.can_read_all_group_messages);
+    store.cache.put('reads_all', on ? '1' : '0', 1800);
+    return on;
+  }
+
+  // People in the chat the bot hasn't seen yet. The count Telegram gives includes bots.
+  function unseenCount(store, state, chatId, token, http) {
+    var res = Telegram.apiCall(token, 'getChatMemberCount', { chat_id: chatId }, http);
+    if (!res || !res.ok || typeof res.result !== 'number') return 0;
+    var known = state.memberOrder.filter(function (id) {
+      var m = state.members[id];
+      return !m.is_offline && !m.left && hasTgId(id);
+    }).length;
+    if (!store.cache.get('bots_' + chatId)) fetchAdmins(store, chatId, token, http);
+    var otherBots = Number(store.cache.get('bots_' + chatId)) || 0;
+    return Math.max(0, res.result - 1 - otherBots - known);
+  }
+
+  function unseenLine(n, seesAll) {
+    var who = n === 1 ? 'the 1 other person here' : 'the other ' + n + ' people here';
+    return seesAll
+      ? "Telegram doesn't show bots the member list, so I'll add " + who + ' the moment they write anything.'
+      : "Telegram doesn't show bots the member list. Make me an admin (every permission can stay off) and I'll add " + who + ' the moment they write anything.';
+  }
+
+  function notSeenHint(store, state, chatId, token, http) {
+    return seesAllMessages(store, state, token, http)
+      ? "If they're in this chat, I add them the moment they write anything here."
+      : "If they're in this chat, make me an admin (every permission can stay off) and I'll add them the moment they write.";
+  }
+
+  // A deep link from a group opened by someone the bot hasn't seen there: ask Telegram.
+  function joinFromTelegram(store, groupId, user, token, http) {
+    if (lockOn(store.props) && !isApproved(store, groupId)) return false;
+    var res = Telegram.getChatMember(token, groupId, user.id, http);
+    var status = res && res.ok && res.result && res.result.status;
+    var inChat = status === 'creator' || status === 'administrator' || status === 'member' ||
+      (status === 'restricted' && res.result.is_member);
+    if (!inChat) return false;
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    if (ensureInGroup(store, st, groupId, user)) store.rebuildTabs();
+    return true;
+  }
+
+  function inGroupNames(state) {
+    return state.memberOrder.filter(function (id) { return !state.members[id].left; })
+      .map(function (id) { return state.members[id].name; });
+  }
+
+  var WELCOME_INTRO = "Hi! I keep this group's money straight.";
+
+  function welcomeMessage(store, state, chatId, token, http) {
+    var names = inGroupNames(state);
+    var unseen = unseenCount(store, state, chatId, token, http);
     var lines = [WELCOME_INTRO];
-    if (names.length) lines.push('Joined: ' + names.join(', '));
-    lines.push('Then add expenses like: ' + botTag(props) + ' dinner 2400 I paid');
-    return {
-      text: lines.join('\n'),
-      extra: { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }
-    };
+    if (names.length) lines.push((unseen ? 'In the splits so far: ' : "Everyone's in the splits: ") + listNames(names) + '.');
+    if (unseen) lines.push(unseenLine(unseen, seesAllMessages(store, state, token, http)));
+    lines.push('Add an expense like: ' + botTag(store.props) + ' dinner 2400 I paid');
+    return { text: lines.join('\n'), extra: {} };
   }
 
   // Button data is capped at 64 bytes by Telegram, so long ids (offline members
@@ -4103,7 +4232,7 @@ var Bot = (function () {
       return;
     }
     var reqs = groupRequests(store.props);
-    var req = { title: chat.title || '', by: from ? displayNameFromTg(from) : 'someone', by_username: (from && from.username) || '', at: Date.now() };
+    var req = { title: chat.title || '', by: from ? displayNameFromTg(from) : 'someone', by_username: (from && from.username) || '', by_id: from && !from.is_bot ? from.id : '', at: Date.now() };
     req.asked = sendRequestToOwner(store, gid, req, token, http);
     reqs[gid] = req;
     saveGroupRequests(store.props, reqs);
@@ -4140,10 +4269,11 @@ var Bot = (function () {
     return title ? '"' + title + '"' : 'that group';
   }
 
-  function allowGroup(store, gid, title, token, http) {
+  function allowGroup(store, gid, title, token, http, adder) {
     setApproved(store, gid, true);
     if (title) store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: 'bot', payload: { title: title } });
-    var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(gid), gid));
+    addVisiblePeople(store, gid, adder, token, http);
+    var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(gid), gid), gid, token, http);
     return Telegram.sendMessage(token, gid, wel.text, wel.extra, http);
   }
 
@@ -4165,7 +4295,8 @@ var Bot = (function () {
       return;
     }
     if (allow) {
-      var sent = allowGroup(store, gid, title, token, http);
+      var adder = req.by_id ? { id: req.by_id, first_name: req.by, username: req.by_username } : null;
+      var sent = allowGroup(store, gid, title, token, http, adder);
       note = sent && sent.ok
         ? '✅ Allowed ' + quoted(title) + '. I said hi there, so they can start adding expenses.'
         : '✅ Allowed ' + quoted(title) + ", but I'm no longer in that group. If they add me again, I'll work there straight away.";
@@ -4187,6 +4318,7 @@ var Bot = (function () {
     if (isApproved(store, gid)) return;
     setApproved(store, gid, true);
     closeRequest(store, gid, '✅ Allowed ' + quoted(chat.title) + ' (you used me there).', token, http);
+    addVisiblePeople(store, gid, null, token, http);
   }
 
   // Decides whether a message may go on to be saved or read by AI. Replies itself when not.
@@ -4306,10 +4438,7 @@ var Bot = (function () {
       }).join(', ') + ')';
     }
     var keyboard = expenseButtons(store.props, state.group_id, ev.event_id);
-    if (parsed.missing_note) {
-      ruleNote += '\n' + parsed.missing_note;
-      keyboard.push([{ text: "I'm in ✋", callback_data: 'join' }]);
-    }
+    if (parsed.missing_note) ruleNote += '\n' + parsed.missing_note;
     Telegram.sendMessage(token, chatId, '✅ ' + summary + ruleNote, {
       reply_markup: { inline_keyboard: keyboard }
     }, http);
@@ -4422,14 +4551,15 @@ var Bot = (function () {
     }
   }
 
-  // People in the chat who never tapped "I'm in" are silently left out of "all" splits; say so.
-  function missingMembersNote(state, chatId, token, http) {
-    var res = Telegram.apiCall(token, 'getChatMemberCount', { chat_id: chatId }, http);
-    if (!res || !res.ok || typeof res.result !== 'number') return '';
-    var onTelegram = state.memberOrder.filter(function (id) { return !state.members[id].is_offline; }).length;
-    var missing = res.result - 1 - onTelegram;
-    if (missing <= 0) return '';
-    return 'ℹ️ ' + missing + (missing === 1 ? ' person here hasn\'t' : ' people here haven\'t') + " tapped I'm in yet, so they're not in this split.";
+  // People in the chat the bot hasn't seen yet would be silently left out of "everyone"; say so.
+  function missingMembersNote(store, state, chatId, token, http) {
+    var missing = unseenCount(store, state, chatId, token, http);
+    if (!missing) return '';
+    var fix = store.props.get('MAIN_APP_ON') === '1' ? 'tap Edit to add them' : 'tap Undo and send it again';
+    var who = missing === 1 ? '1 person here' : missing + ' people here';
+    return seesAllMessages(store, state, token, http)
+      ? 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Once they write anything here, ' + fix + '.'
+      : 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Make me an admin (every permission can stay off) so I see them when they write, then ' + fix + '.';
   }
 
   function savePendingDraft(store, kind, payload) {
@@ -4602,12 +4732,15 @@ var Bot = (function () {
       if (outcome.split_all) {
         var joined = Object.keys(outcome.shares || {}).length;
         if (joined <= 1) {
+          var seesAll = seesAllMessages(store, state, token, http);
           Telegram.sendMessage(token, chatId,
-            "Only you have joined so far, so there's nobody to split with yet. Everyone taps I'm in ✋ below, then send it again.",
-            { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }, http);
+            "I haven't seen anyone else in this group yet, so there's nobody to split with. " +
+            (seesAll ? 'Once the others write anything here, send it again.'
+              : 'Make me an admin (every permission can stay off) so I see the others when they write, then send it again.') +
+            ' Or name them, like: ' + botTag(store.props) + ' dinner 600 with Sam and Alex', {}, http);
           return true;
         }
-        outcome.missing_note = missingMembersNote(state, chatId, token, http);
+        outcome.missing_note = missingMembersNote(store, state, chatId, token, http);
       }
       var limit = state.settings.confirm_over_paise || 500000;
       // A price the AI looked up or guessed is never saved without a tap.
@@ -4645,8 +4778,11 @@ var Bot = (function () {
         var myGroups = groupsOfMember(store, actorId);
         if (target) {
           myGroups = myGroups.filter(function (g) { return g.id === target.groupId; });
+          if (!myGroups.length && joinFromTelegram(store, target.groupId, rawMsg.from, token, http)) {
+            myGroups = groupsOfMember(store, actorId).filter(function (g) { return g.id === target.groupId; });
+          }
           if (!myGroups.length) {
-            Telegram.sendMessage(token, chatId, 'You haven\'t joined that group yet. Tap "I\'m in ✋" in the group first, then try again.', {}, http);
+            Telegram.sendMessage(token, chatId, "I can't find you in that group. Open it from a button inside the group, or mention me there once, then try again.", {}, http);
             return true;
           }
         }
@@ -4657,7 +4793,7 @@ var Bot = (function () {
         var my = cg[String(actorId)];
         var msg = target ? 'Tap below to open ' + myGroups[0].title + '.'
           : my ? 'Hi ' + displayNameFromTg(rawMsg.from) + '! Across all your groups, your net balance is ' + Money.formatPaise(my.net_paise, cur) + '.'
-            : 'Hi ' + displayNameFromTg(rawMsg.from) + '! Tap "I\'m in" inside a group to start splitting, and I can send you private reminders here.';
+            : 'Hi ' + displayNameFromTg(rawMsg.from) + '! Add me to a Telegram group to start splitting, and I can send you private reminders here.';
         if (!target && lockOn(store.props) && isOwner(store.props, rawMsg.from)) {
           msg = "🔐 You're my owner. When someone adds me to a new group, I'll ask you here before it can use me or your AI keys.\n\n" + msg;
         }
@@ -4824,7 +4960,7 @@ var Bot = (function () {
       } else if (kittyAdd[3]) {
         var kr = Parser.resolveName(kittyAdd[3], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
         if (kr.status !== 'exact') {
-          Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. Ask them to tap "I\'m in ✋", or write ' + botTag(store.props) + ' add ' + kittyAdd[3] + ' for a friend without Telegram.', {}, http);
+          Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' For a friend without Telegram, write ' + botTag(store.props) + ' add ' + kittyAdd[3] + '.', {}, http);
           return true;
         }
         kMemIds = [String(kr.member.id)];
@@ -5035,31 +5171,20 @@ var Bot = (function () {
     var state = Ledger.reduceGroup(events, groupId);
     var cur = state.settings.base_currency || 'INR';
 
+    // Anyone tapping a button in a group is in that group.
+    if (msg.chat && msg.chat.type !== 'private' && ensureInGroup(store, state, groupId, from)) {
+      state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      store.rebuildTabs();
+    }
+
     if (data === 'noop') {
       Telegram.answerCallback(token, cq.id, 'Already done ✓', false, http);
       return;
     }
 
+    // The "I'm in" button on welcomes sent before 4.3.0.
     if (data === 'join') {
-      var already = Boolean(state.members[actorId]) && !state.members[actorId].is_offline;
-      if (!already) {
-        store.appendEvent({
-          group_id: groupId,
-          type: 'member_join',
-          actor_id: actorId,
-          payload: {
-            id: actorId,
-            name: displayNameFromTg(from),
-            username: from.username || ''
-          }
-        });
-      }
-      Telegram.answerCallback(token, cq.id, already ? "You're already in ✓" : "You're in!", false, http);
-      if (!already && msg.message_id && String(msg.text || '').indexOf(WELCOME_INTRO) === 0) {
-        var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(groupId), groupId));
-        Telegram.editMessageText(token, groupId, msg.message_id, wel.text, wel.extra, http);
-      }
-      if (!already) store.rebuildTabs();
+      Telegram.answerCallback(token, cq.id, "You're in the splits ✓", false, http);
       return;
     }
 
@@ -5452,6 +5577,40 @@ var Bot = (function () {
     }
   }
 
+  // Someone added to the group is in the splits at once; someone who left is kept for their
+  // balance but no longer in "everyone".
+  function noteJoinsAndLeaves(store, msg) {
+    var gid = String(msg.chat.id);
+    if (lockOn(store.props) && !isApproved(store, gid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(gid), gid);
+    var changed = false;
+    var arrived = msg.new_chat_members || [];
+    if (arrived.length && !msg.sender_chat) arrived = arrived.concat([msg.from]);
+    arrived.forEach(function (u) {
+      if (ensureInGroup(store, st, gid, u)) changed = true;
+    });
+    var gone = msg.left_chat_member;
+    if (gone && !gone.is_bot && st.members[String(gone.id)] && !st.members[String(gone.id)].left) {
+      store.appendEvent({ group_id: gid, type: 'member_update', actor_id: String(gone.id), payload: { id: String(gone.id), left: true } });
+      store.cache.remove('in_' + gid + '_' + gone.id);
+      changed = true;
+    }
+    if (changed) store.rebuildTabs();
+  }
+
+  // A message not meant for the bot: add its sender, at most one Sheet read per person per 6 hours.
+  function noteSender(store, msg) {
+    var from = msg.from;
+    if (!from || from.is_bot || msg.sender_chat) return;
+    var gid = String(msg.chat.id);
+    var key = 'in_' + gid + '_' + from.id;
+    if (store.cache.get(key)) return;
+    if (lockOn(store.props) && !isApproved(store, gid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(gid), gid);
+    if (ensureInGroup(store, st, gid, from)) store.rebuildTabs();
+    store.cache.put(key, '1', 21600);
+  }
+
   function shouldBotHandleGroupMsg(msg, botUser, state) {
     if (msg.chat.type === 'private') return true;
     var text = msg.text || msg.caption || '';
@@ -5494,20 +5653,36 @@ var Bot = (function () {
         closeRequest(store, String(chat.id), quoted(chat.title) + ' removed me before you decided, so there is nothing to approve.', token, http);
         return { ok: true };
       }
-      // Greet only when newly added, not when promoted to admin, and not in private chats.
-      if ((newSt === 'member' || newSt === 'administrator') && wasOut && chat.type !== 'private') {
-        if (locked && !isApproved(store, chat.id)) {
-          if (!isOwner(store.props, update.my_chat_member.from)) {
-            askOwner(store, chat, update.my_chat_member.from, token, http);
-            return { ok: true };
-          }
-          ownerAllows(store, chat, token, http);
+      var nowIn = newSt === 'member' || newSt === 'administrator';
+      if (!nowIn || chat.type === 'private') return { ok: true };
+      var cgid = String(chat.id);
+      var adder = update.my_chat_member.from;
+      if (wasOut && locked && !isApproved(store, cgid)) {
+        if (!isOwner(store.props, adder)) {
+          askOwner(store, chat, adder, token, http);
+          return { ok: true };
         }
-        var gst = Ledger.reduceGroup(store.listEvents(String(chat.id)), String(chat.id));
-        if (chat.title && gst.settings.title !== chat.title) {
-          store.appendEvent({ group_id: String(chat.id), type: 'group_settings', actor_id: 'bot', payload: { title: chat.title } });
-        }
-        var wel = welcomeMessage(store.props, gst);
+        ownerAllows(store, chat, token, http);
+      }
+      if (locked && !isApproved(store, cgid)) return { ok: true };
+      var gst = Ledger.reduceGroup(store.listEvents(cgid), cgid);
+      var isAdmin = newSt === 'administrator';
+      if (Boolean(gst.settings.bot_admin) !== isAdmin) {
+        store.appendEvent({ group_id: cgid, type: 'group_settings', actor_id: 'bot', payload: { bot_admin: isAdmin } });
+      }
+      if (chat.title && gst.settings.title !== chat.title) {
+        store.appendEvent({ group_id: cgid, type: 'group_settings', actor_id: 'bot', payload: { title: chat.title } });
+      }
+      // Everyone the bot can see is in at once: the adder and the admins. Being made an
+      // admin later also shows the bot the admins added since.
+      addVisiblePeople(store, cgid, wasOut ? adder : null, token, http);
+      // The welcome asked for this when Group Privacy is on; say it worked.
+      if (!wasOut && isAdmin && oldSt === 'member' && !privacyOff(store, token, http)) {
+        Telegram.sendMessage(token, chat.id, "👍 Thanks! Now I'll add people to the splits the moment they write here.", {}, http);
+      }
+      // Greet only when newly added, not when promoted to admin.
+      if (wasOut) {
+        var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
         Telegram.sendMessage(token, chat.id, wel.text, wel.extra, http);
       }
       return { ok: true };
@@ -5543,6 +5718,20 @@ var Bot = (function () {
       return { ok: true };
     }
 
+    if (msg.chat.type !== 'private') {
+      if (msg.new_chat_members || msg.left_chat_member) {
+        noteJoinsAndLeaves(store, msg);
+        return { ok: true, ignored: true };
+      }
+      // Group chatter reaches the bot only when it is an admin or Group Privacy is off. It is
+      // never read or saved: it only tells the bot who is in the group. (Voice notes may be
+      // for the bot when "voice all" is on, so they take the full path.)
+      if (!(msg.voice || msg.audio) && !shouldBotHandleGroupMsg(msg, botUser, { settings: {} })) {
+        noteSender(store, msg);
+        return { ok: true, ignored: true };
+      }
+    }
+
     if (lockOn(store.props) && !chatAllowed(store, msg, botUser, token, http)) return { ok: true, locked: true };
 
     var chatId = String(msg.chat.id);
@@ -5566,27 +5755,22 @@ var Bot = (function () {
       });
     }
 
-    if (!shouldBotHandleGroupMsg(msg, botUser, state)) return { ok: true, ignored: true };
+    if (!shouldBotHandleGroupMsg(msg, botUser, state)) {
+      if (msg.chat.type !== 'private' && !msg.sender_chat && ensureInGroup(store, state, groupId, msg.from)) store.rebuildTabs();
+      return { ok: true, ignored: true };
+    }
 
     if (msg.sender_chat && String(msg.sender_chat.id) === chatId) {
       Telegram.sendMessage(token, chatId, "You're posting as the group (anonymous admin), so I can't tell who paid. Turn off \"Remain anonymous\" in your admin settings and send it again.", {}, http);
       return { ok: true };
     }
 
-    // Auto-register active sender if they haven't tapped "I'm in" yet.
-    if (!state.members[actorId]) {
-      store.appendEvent({
-        group_id: groupId,
-        type: 'member_join',
-        actor_id: actorId,
-        payload: {
-          id: actorId,
-          name: displayNameFromTg(msg.from),
-          username: msg.from.username || '',
-          private_chat_id: msg.chat.type === 'private' ? chatId : ''
-        }
-      });
-      state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    // Whoever talks to the bot is in the group from then on; so are admins appointed since
+    // the last look (and, in groups from before 4.3.0, the admins at all).
+    if (msg.chat.type !== 'private' && !msg.sender_chat) {
+      var grew = ensureInGroup(store, state, groupId, msg.from);
+      if (!store.cache.get('adm_' + groupId) && addVisiblePeople(store, groupId, null, token, http)) grew = true;
+      if (grew) state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
     }
 
     if (msg.voice || msg.audio || msg.photo || msg.document) {
@@ -5600,7 +5784,7 @@ var Bot = (function () {
       if (msg.chat.type === 'private') {
         Telegram.sendMessage(token, chatId, 'Send /help to see what I can do.', {}, http);
       } else {
-        var wel = welcomeMessage(store.props, state);
+        var wel = welcomeMessage(store, state, chatId, token, http);
         Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
       }
       return { ok: true };
@@ -5642,7 +5826,7 @@ var Bot = (function () {
       aiRes = aiUnderstand(store, cfg, state, actorId, { mode: 'text', text: clean, chatId: chatId, msgId: msg.message_id }, http);
       if (aiRes && aiRes.status === 'ok' && (aiRes.unknown_names || []).length) {
         Telegram.sendMessage(token, chatId, 'I don\'t see ' + aiRes.unknown_names.map(function (n) { return '"' + n + '"'; }).join(', ') +
-          ' in this group yet. Ask them to tap "I\'m in ✋", or add them with: ' + botTag(store.props) + ' add ' + aiRes.unknown_names[0] + '. Then send it again.', {}, http);
+          ' in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' Or add them with: ' + botTag(store.props) + ' add ' + aiRes.unknown_names[0] + '. Then send it again.', {}, http);
         return { ok: true };
       }
       if (aiRes && aiRes.status === 'ok') {
@@ -5877,8 +6061,23 @@ var Api = (function () {
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
+    joinOnOpen(store, groupId, verified.user);
     if (store.cache) store.cache.put(memberKey, '1', 21600);
     return { ok: true, groupId: groupId, user: verified.user };
+  }
+
+  // Opening the app from the group puts the person in its splits, like writing there does.
+  function joinOnOpen(store, groupId, user) {
+    var uid = String(user.id);
+    if (!/^\d+$/.test(uid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    var m = st.members[uid];
+    if (m && !m.left) return;
+    var name = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || user.username || 'User ' + uid;
+    store.appendEvent(m
+      ? { group_id: groupId, type: 'member_update', actor_id: uid, payload: { id: uid, left: false } }
+      : { group_id: groupId, type: 'member_join', actor_id: uid, payload: { id: uid, name: name, username: user.username || '' } });
+    if (store.rebuildTabs) store.rebuildTabs();
   }
 
   function buildGroupPayload(store, groupId, actorId) {
@@ -5975,7 +6174,7 @@ var Api = (function () {
       }
       if (!keys.length || sum !== basePaise) return { error: 'Shares must add up to the amount' };
     } else {
-      var ids = Array.isArray(data.split_ids) ? data.split_ids.map(String) : state.memberOrder.slice();
+      var ids = Array.isArray(data.split_ids) ? data.split_ids.map(String) : Ledger.activeMembersForDay(state).map(function (m) { return String(m.id); });
       if (!ids.length) return { error: 'Pick at least one person to split with' };
       for (var j = 0; j < ids.length; j++) {
         if (!isMember(state, ids[j])) return { error: 'Unknown member in split' };
@@ -6163,7 +6362,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.2.0-5d5d614';
+var LIB_VERSION = '4.3.0-e74b5e7';
 
 function getVersion() {
   return LIB_VERSION;
@@ -6267,6 +6466,8 @@ function handleTelegramPost(raw, params) {
     store = Storage.createGasStore();
     try { update = JSON.parse(raw || '{}'); } catch (err) { update = null; }
     var res = Bot.handleWebhook(update || {}, params, store, watchTelegram(Storage.createGasHttp(), failures));
+    // Group chatter not meant for the bot is never written down, not even in this log.
+    if (res.body && res.body.ignored && !failures.length) return;
     var outcome = res.status === 403 ? 'refused: webhook secret does not match, click Split → Connect bot again'
       : res.body.duplicate ? 'already handled'
         : res.body.ignored ? 'not addressed to the bot'
@@ -6475,6 +6676,7 @@ function connectBotConfig(cfg, spreadsheet) {
     main_app_url: mainAppSetupUrl(store.props),
     owner_username: store.props.get('OWNER_USERNAME') || '',
     owner_linked: Boolean(store.props.get('OWNER_ID')),
+    reads_all: Boolean(me.result.can_read_all_group_messages),
     version: LIB_VERSION
   };
 }
@@ -6704,6 +6906,8 @@ function getBotStatus(spreadsheet) {
 
   var meNow = Telegram.apiCall(p.BOT_TOKEN, 'getMe', {}, http);
   if (meNow && meNow.ok && meNow.result) store.props.set('MAIN_APP_ON', meNow.result.has_main_web_app ? '1' : '0');
+  status.reads_all = Boolean(meNow && meNow.ok && meNow.result && meNow.result.can_read_all_group_messages);
+  if (meNow && meNow.ok) store.cache.put('reads_all', status.reads_all ? '1' : '0', 1800);
   status.main_app_on = store.props.get('MAIN_APP_ON') === '1';
   status.main_app_url = mainAppSetupUrl(store.props);
 
@@ -6772,6 +6976,12 @@ function formatBotStatus(st) {
       st.bot_username + ' → Bot Settings → Configure Mini App → Enable Mini App, and send this link:');
     lines.push(st.main_app_url);
   }
+  if (st.bot_username && st.reads_all) {
+    lines.push('Group members: ✅ everyone who writes in a group is added to its splits');
+  } else if (st.bot_username) {
+    lines.push('Group members: I add the admins, people who join, and anyone who talks to me. To add everyone who writes: @BotFather → /setprivacy → @' +
+      st.bot_username + ' → Disable, then remove me from each group and add me back (or make me an admin there).');
+  }
   if (st.owner_username && st.owner_reachable) {
     lines.push('New groups: 🔐 @' + st.owner_username + ' approves each one in a private chat with the bot');
   } else if (!st.owner_username && st.bot_username) {
@@ -6793,7 +7003,7 @@ function formatBotStatus(st) {
 }
 
 // === Sheet Entrypoints (all-in-one, no SplitBotLib library required) ===
-var CONNECT_DIALOG_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Connect SplitBot</title>\n  <style>\n    [hidden] { display: none !important; }\n    :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }\n    * { box-sizing: border-box; }\n    body { margin: 0; padding: 1.25rem; color: #16181d; background: #f7f8fa; line-height: 1.45; }\n    h1 { font-size: 1.2rem; margin: 0 0 0.25rem; }\n    .sub { color: #525866; font-size: 0.9rem; margin: 0 0 1rem; }\n    .field { display: flex; flex-direction: column; gap: 0.25rem; margin-block-end: 1rem; }\n    label { font-weight: 600; font-size: 0.9rem; }\n    .hint { color: #525866; font-size: 0.8rem; }\n    input {\n      font: inherit; font-size: max(1rem, 1em); padding: 0.65rem 0.75rem;\n      min-height: 44px; border: 1.5px solid #c9ced6; border-radius: 8px; background: #fff;\n    }\n    input:focus-visible, button:focus-visible, summary:focus-visible {\n      outline: 3px solid #0b57d0; outline-offset: 2px;\n    }\n    :is(input:user-invalid, input.user-invalid-fallback) { border-color: #c62828; background: #fff5f5; }\n    :is(input:user-valid) { border-color: #1b5e20; }\n    .error-msg { display: none; color: #c62828; font-size: 0.82rem; }\n    :is(input:user-invalid, input.user-invalid-fallback) + .error-msg { display: block; }\n    details { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 0.75rem; margin-block-end: 1rem; }\n    summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; }\n    .actions { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }\n    button {\n      font: inherit; font-weight: 600; cursor: pointer; min-height: 44px; min-width: 44px;\n      padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid #c9ced6; background: #fff;\n    }\n    button.primary { background: #0b57d0; color: #fff; border-color: #0b57d0; flex: 1; }\n    button:disabled { opacity: 0.65; cursor: wait; }\n    .status { margin-top: 1rem; padding: 0.75rem; border-radius: 8px; font-size: 0.88rem; display: none; }\n    .status.ok { display: block; background: #e8f5e9; border: 1px solid #a5d6a7; color: #1b5e20; }\n    .status.err { display: block; background: #ffebee; border: 1px solid #ef9a9a; color: #b71c1c; }\n    .copy-row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }\n    .copy-row code { flex: 1; overflow-wrap: anywhere; background: #fff; padding: 0.4rem 0.6rem; border-radius: 6px; border: 1px solid #c9ced6; font-size: 0.78rem; }\n    .tip { font-size: 0.8rem; font-weight: 600; color: #1b5e20; opacity: 0; transition: opacity 0.15s; }\n    .copy-button[data-copied] + .tip { opacity: 1; }\n  </style>\n</head>\n<body>\n  <main>\n    <h1>Connect SplitBot to Telegram</h1>\n    <p class=\"sub\">Everything stays in your own Google Sheet. Paste your @BotFather token to start.</p>\n\n    <form id=\"connect-form\" novalidate>\n      <div class=\"field\">\n        <label for=\"bot_token\">Telegram Bot Token <span aria-hidden=\"true\">*</span></label>\n        <span id=\"token-hint\" class=\"hint\">From <a href=\"https://t.me/BotFather\" target=\"_blank\" rel=\"noopener\">@BotFather</a> (/newbot). Looks like 123456:ABC-DEF…</span>\n        <input id=\"bot_token\" name=\"bot_token\" type=\"password\" required\n          pattern=\"\\d{5,}:[A-Za-z0-9_\\-]{20,}\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"token-hint\" data-error=\"token-err\"\n          placeholder=\"123456789:AAH...\">\n        <div id=\"token-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Paste a valid Telegram token from @BotFather.</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"webapp_url\">Deployed Web App URL (<code>/exec</code>) <span aria-hidden=\"true\">*</span></label>\n        <span id=\"web-hint\" class=\"hint\">In Apps Script: Deploy → New deployment → Web app (Execute as: Me, Who has access: Anyone). Filled in for you when SplitBot can find it.</span>\n        <input id=\"webapp_url\" name=\"webapp_url\" type=\"url\" required\n          pattern=\"https://script\\.google\\.com/.+/exec.*\"\n          aria-describedby=\"web-hint\" data-error=\"web-err\"\n          placeholder=\"https://script.google.com/macros/s/.../exec\">\n        <div id=\"web-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Paste the deployed <code>https://script.google.com/macros/s/.../exec</code> URL (not <code>/dev</code>).</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"organiser_upi\">Your UPI ID (optional)</label>\n        <span id=\"upi-hint\" class=\"hint\">Used on Pay buttons when friends owe you.</span>\n        <input id=\"organiser_upi\" name=\"organiser_upi\" type=\"text\"\n          autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"upi-hint\" placeholder=\"riya@okicici\">\n      </div>\n\n      <div class=\"field\">\n        <label for=\"owner_username\">Your Telegram username (recommended)</label>\n        <span id=\"owner-hint\" class=\"hint\">When someone else adds your bot to a group, it asks you first, with Allow / Decline. Groups already using it keep working.</span>\n        <input id=\"owner_username\" name=\"owner_username\" type=\"text\"\n          autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          pattern=\"@?[A-Za-z0-9_]{5,32}\" data-error=\"owner-err\"\n          aria-describedby=\"owner-hint\" placeholder=\"@yourname\">\n        <div id=\"owner-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Your @username from your Telegram profile: 5-32 letters, numbers or _.</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"groq_key\">Groq API Key (free, fastest — recommended)</label>\n        <span id=\"groq-hint\" class=\"hint\">Free key from <a href=\"https://console.groq.com/keys\" target=\"_blank\" rel=\"noopener\">console.groq.com/keys</a>, no card. Starts with gsk_. Answers loose text and voice notes first.</span>\n        <input id=\"groq_key\" name=\"groq_key\" type=\"password\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"groq-hint\" placeholder=\"gsk_...\">\n      </div>\n\n      <div class=\"field\">\n        <label for=\"gemini_key\">Google Gemini API Key (free, for bill photos and backup)</label>\n        <span id=\"gemini-hint\" class=\"hint\">Free key from <a href=\"https://aistudio.google.com/apikey\" target=\"_blank\" rel=\"noopener\">aistudio.google.com/apikey</a> (no card needed; skip \"Set up billing\"). Reads bill photos and UPI screenshots, and answers when Groq can't.</span>\n        <input id=\"gemini_key\" name=\"gemini_key\" type=\"password\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"gemini-hint\" placeholder=\"AIza...\">\n      </div>\n\n      <details>\n        <summary>Advanced options</summary>\n        <div class=\"field\" style=\"margin-top: 0.75rem;\">\n          <label for=\"miniapp_url\">Mini App URL (GitHub Pages)</label>\n          <input id=\"miniapp_url\" name=\"miniapp_url\" type=\"url\" placeholder=\"https://cube-vg.github.io/splitbot-web/app.html\">\n        </div>\n        <div class=\"field\">\n          <label for=\"pay_page_url\">Pay Page URL (GitHub Pages)</label>\n          <input id=\"pay_page_url\" name=\"pay_page_url\" type=\"url\" placeholder=\"https://cube-vg.github.io/splitbot-web/pay.html\">\n        </div>\n        <div class=\"field\">\n          <label for=\"claude_key\">Claude API Key (text &amp; photos only)</label>\n          <input id=\"claude_key\" name=\"claude_key\" type=\"password\" autocomplete=\"off\" placeholder=\"sk-ant-...\">\n        </div>\n      </details>\n\n      <div class=\"actions\">\n        <button id=\"save-btn\" type=\"submit\" class=\"primary\">Connect &amp; Test Bot</button>\n      </div>\n    </form>\n\n    <div id=\"status-box\" class=\"status\" role=\"status\" aria-live=\"polite\"></div>\n    <div id=\"webhook-wrap\" class=\"copy-row\" hidden>\n      <code id=\"webhook-code\"></code>\n      <button type=\"button\" class=\"copy-button\" command=\"--copy\" commandfor=\"webhook-code\" aria-label=\"Copy webhook URL\">Copy</button>\n      <span class=\"tip\" role=\"status\"></span>\n    </div>\n    <div id=\"mainapp-wrap\" hidden>\n      <p class=\"hint\" id=\"mainapp-text\"></p>\n      <div class=\"copy-row\">\n        <code id=\"mainapp-code\"></code>\n        <button type=\"button\" class=\"copy-button\" command=\"--copy\" commandfor=\"mainapp-code\" aria-label=\"Copy Mini App link\">Copy</button>\n        <span class=\"tip\" role=\"status\"></span>\n      </div>\n    </div>\n  </main>\n\n  <script>\n    const form = document.getElementById('connect-form');\n    const saveBtn = document.getElementById('save-btn');\n    const statusBox = document.getElementById('status-box');\n    const webhookWrap = document.getElementById('webhook-wrap');\n    const webhookCode = document.getElementById('webhook-code');\n\n    function showStatus(ok, msg, webhookUrl) {\n      statusBox.className = 'status ' + (ok ? 'ok' : 'err');\n      statusBox.textContent = msg;\n      if (webhookUrl) {\n        webhookCode.textContent = webhookUrl;\n        webhookWrap.hidden = false;\n      }\n    }\n\n    async function copyTarget(button, target) {\n      const text = target.innerText.trim();\n      const tip = button.nextElementSibling;\n      try {\n        await navigator.clipboard.writeText(text);\n        button.setAttribute('data-copied', '');\n        tip.textContent = 'Copied';\n        setTimeout(() => { button.removeAttribute('data-copied'); tip.textContent = ''; }, 2000);\n      } catch {\n        tip.textContent = 'Copy failed';\n      }\n    }\n\n    if ('CommandEvent' in window) {\n      document.addEventListener('command', (e) => {\n        if (e.command === '--copy') copyTarget(e.source, e.target);\n      }, true);\n    } else {\n      document.addEventListener('click', (e) => {\n        const btn = e.target.closest('button[command=\"--copy\"]');\n        if (!btn) return;\n        const target = document.getElementById(btn.getAttribute('commandfor'));\n        if (target) copyTarget(btn, target);\n      });\n    }\n\n    form.addEventListener('submit', (e) => {\n      e.preventDefault();\n      const tokenEl = document.getElementById('bot_token');\n      const webEl = document.getElementById('webapp_url');\n      const ownerEl = document.getElementById('owner_username');\n      if (!ownerEl.checkValidity()) {\n        ownerEl.classList.add('user-invalid-fallback');\n        ownerEl.focus();\n        return;\n      }\n      if (!tokenEl.checkValidity()) {\n        tokenEl.classList.add('user-invalid-fallback');\n        tokenEl.focus();\n        return;\n      }\n      if (!webEl.checkValidity()) {\n        webEl.classList.add('user-invalid-fallback');\n        webEl.focus();\n        return;\n      }\n      saveBtn.disabled = true;\n      saveBtn.setAttribute('aria-busy', 'true');\n      const idleLabel = saveBtn.textContent;\n      saveBtn.textContent = 'Connecting… (checks Telegram, your Web App and AI keys)';\n      statusBox.className = 'status';\n      statusBox.textContent = '';\n      const done = () => { saveBtn.disabled = false; saveBtn.removeAttribute('aria-busy'); saveBtn.textContent = idleLabel; };\n      const data = Object.fromEntries(new FormData(form).entries());\n      if (typeof google !== 'undefined' && google.script && google.script.run) {\n        google.script.run\n          .withSuccessHandler((res) => {\n            done();\n            if (!res || !res.ok) return showStatus(false, (res && res.error) || 'Connection failed.');\n            if (!res.webhook_set) {\n              return showStatus(false, 'Bot token valid for @' + res.bot_username + ', but webhook is NOT active: ' + (res.webhook_error || 'Check your /exec Web App URL.'), res.webhook_url || '');\n            }\n            const mainWrap = document.getElementById('mainapp-wrap');\n            mainWrap.hidden = !(res.main_app_url && !res.main_app_on);\n            if (!mainWrap.hidden) {\n              document.getElementById('mainapp-text').textContent = 'Last step, so 📊 Open works right inside your group: in Telegram open @BotFather → /mybots → @' + res.bot_username + ' → Bot Settings → Configure Mini App → Enable Mini App, and send it this link:';\n              document.getElementById('mainapp-code').textContent = res.main_app_url;\n            }\n            const aiParts = [];\n            if (res.ai_ready && res.ai_ready.length) aiParts.push('AI working: ' + res.ai_ready.join(', ') + '.');\n            (res.ai_notes || []).forEach((n) => aiParts.push(n));\n            if (res.owner_username && !res.owner_linked) {\n              aiParts.push('So new groups can ask you first: open @' + res.bot_username + ' in Telegram as @' + res.owner_username + ' and tap Start.');\n            }\n            const aiNote = aiParts.length ? ' ' + aiParts.join(' ') : '';\n            if (res.warnings && res.warnings.length) {\n              return showStatus(false, 'Connected @' + res.bot_username + ', but: ' + res.warnings.join(' ') + aiNote, res.webhook_url || '');\n            }\n            const msg = 'Connected @' + res.bot_username + '! Add @' + res.bot_username + ' to your group and write @' + res.bot_username + ' hi there.' + aiNote;\n            showStatus(true, msg, res.webhook_url || '');\n          })\n          .withFailureHandler((err) => {\n            done();\n            showStatus(false, err && err.message ? err.message : String(err));\n          })\n          .connectBotConfig(data);\n      } else {\n        done();\n        showStatus(true, 'Preview mode: configuration validated.', 'https://script.google.com/macros/s/DEMO/exec?k=secret');\n      }\n    });\n\n    if (typeof google !== 'undefined' && google.script && google.script.run) {\n      google.script.run.withSuccessHandler((cfg) => {\n        if (!cfg) return;\n        if (cfg.bot_token_set) {\n          const tEl = document.getElementById('bot_token');\n          tEl.required = false;\n          tEl.placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.groq_key_set) {\n          document.getElementById('groq_key').placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.gemini_key_set) {\n          document.getElementById('gemini_key').placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.organiser_upi) document.getElementById('organiser_upi').value = cfg.organiser_upi;\n        if (cfg.owner_username) document.getElementById('owner_username').value = '@' + cfg.owner_username;\n        if (cfg.webapp_url) document.getElementById('webapp_url').value = cfg.webapp_url;\n        if (cfg.miniapp_url) document.getElementById('miniapp_url').value = cfg.miniapp_url;\n        if (cfg.pay_page_url) document.getElementById('pay_page_url').value = cfg.pay_page_url;\n        if (cfg.last_webhook_error) {\n          showStatus(false, 'Last webhook error: ' + cfg.last_webhook_error);\n        }\n      }).getConnectConfig();\n    }\n  </script>\n</body>\n</html>";
+var CONNECT_DIALOG_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Connect SplitBot</title>\n  <style>\n    [hidden] { display: none !important; }\n    :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }\n    * { box-sizing: border-box; }\n    body { margin: 0; padding: 1.25rem; color: #16181d; background: #f7f8fa; line-height: 1.45; }\n    h1 { font-size: 1.2rem; margin: 0 0 0.25rem; }\n    .sub { color: #525866; font-size: 0.9rem; margin: 0 0 1rem; }\n    .field { display: flex; flex-direction: column; gap: 0.25rem; margin-block-end: 1rem; }\n    label { font-weight: 600; font-size: 0.9rem; }\n    .hint { color: #525866; font-size: 0.8rem; }\n    input {\n      font: inherit; font-size: max(1rem, 1em); padding: 0.65rem 0.75rem;\n      min-height: 44px; border: 1.5px solid #c9ced6; border-radius: 8px; background: #fff;\n    }\n    input:focus-visible, button:focus-visible, summary:focus-visible {\n      outline: 3px solid #0b57d0; outline-offset: 2px;\n    }\n    :is(input:user-invalid, input.user-invalid-fallback) { border-color: #c62828; background: #fff5f5; }\n    :is(input:user-valid) { border-color: #1b5e20; }\n    .error-msg { display: none; color: #c62828; font-size: 0.82rem; }\n    :is(input:user-invalid, input.user-invalid-fallback) + .error-msg { display: block; }\n    details { background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 0.75rem; margin-block-end: 1rem; }\n    summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; }\n    .actions { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }\n    button {\n      font: inherit; font-weight: 600; cursor: pointer; min-height: 44px; min-width: 44px;\n      padding: 0.6rem 1rem; border-radius: 8px; border: 1px solid #c9ced6; background: #fff;\n    }\n    button.primary { background: #0b57d0; color: #fff; border-color: #0b57d0; flex: 1; }\n    button:disabled { opacity: 0.65; cursor: wait; }\n    .status { margin-top: 1rem; padding: 0.75rem; border-radius: 8px; font-size: 0.88rem; display: none; }\n    .status.ok { display: block; background: #e8f5e9; border: 1px solid #a5d6a7; color: #1b5e20; }\n    .status.err { display: block; background: #ffebee; border: 1px solid #ef9a9a; color: #b71c1c; }\n    .copy-row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }\n    .copy-row code { flex: 1; overflow-wrap: anywhere; background: #fff; padding: 0.4rem 0.6rem; border-radius: 6px; border: 1px solid #c9ced6; font-size: 0.78rem; }\n    .tip { font-size: 0.8rem; font-weight: 600; color: #1b5e20; opacity: 0; transition: opacity 0.15s; }\n    .copy-button[data-copied] + .tip { opacity: 1; }\n  </style>\n</head>\n<body>\n  <main>\n    <h1>Connect SplitBot to Telegram</h1>\n    <p class=\"sub\">Everything stays in your own Google Sheet. Paste your @BotFather token to start.</p>\n\n    <form id=\"connect-form\" novalidate>\n      <div class=\"field\">\n        <label for=\"bot_token\">Telegram Bot Token <span aria-hidden=\"true\">*</span></label>\n        <span id=\"token-hint\" class=\"hint\">From <a href=\"https://t.me/BotFather\" target=\"_blank\" rel=\"noopener\">@BotFather</a> (/newbot). Looks like 123456:ABC-DEF…</span>\n        <input id=\"bot_token\" name=\"bot_token\" type=\"password\" required\n          pattern=\"\\d{5,}:[A-Za-z0-9_\\-]{20,}\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"token-hint\" data-error=\"token-err\"\n          placeholder=\"123456789:AAH...\">\n        <div id=\"token-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Paste a valid Telegram token from @BotFather.</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"webapp_url\">Deployed Web App URL (<code>/exec</code>) <span aria-hidden=\"true\">*</span></label>\n        <span id=\"web-hint\" class=\"hint\">In Apps Script: Deploy → New deployment → Web app (Execute as: Me, Who has access: Anyone). Filled in for you when SplitBot can find it.</span>\n        <input id=\"webapp_url\" name=\"webapp_url\" type=\"url\" required\n          pattern=\"https://script\\.google\\.com/.+/exec.*\"\n          aria-describedby=\"web-hint\" data-error=\"web-err\"\n          placeholder=\"https://script.google.com/macros/s/.../exec\">\n        <div id=\"web-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Paste the deployed <code>https://script.google.com/macros/s/.../exec</code> URL (not <code>/dev</code>).</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"organiser_upi\">Your UPI ID (optional)</label>\n        <span id=\"upi-hint\" class=\"hint\">Used on Pay buttons when friends owe you.</span>\n        <input id=\"organiser_upi\" name=\"organiser_upi\" type=\"text\"\n          autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"upi-hint\" placeholder=\"riya@okicici\">\n      </div>\n\n      <div class=\"field\">\n        <label for=\"owner_username\">Your Telegram username (recommended)</label>\n        <span id=\"owner-hint\" class=\"hint\">When someone else adds your bot to a group, it asks you first, with Allow / Decline. Groups already using it keep working.</span>\n        <input id=\"owner_username\" name=\"owner_username\" type=\"text\"\n          autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          pattern=\"@?[A-Za-z0-9_]{5,32}\" data-error=\"owner-err\"\n          aria-describedby=\"owner-hint\" placeholder=\"@yourname\">\n        <div id=\"owner-err\" class=\"error-msg\"><span role=\"img\" aria-label=\"Error\">❌</span> Your @username from your Telegram profile: 5-32 letters, numbers or _.</div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"groq_key\">Groq API Key (free, fastest — recommended)</label>\n        <span id=\"groq-hint\" class=\"hint\">Free key from <a href=\"https://console.groq.com/keys\" target=\"_blank\" rel=\"noopener\">console.groq.com/keys</a>, no card. Starts with gsk_. Answers loose text and voice notes first.</span>\n        <input id=\"groq_key\" name=\"groq_key\" type=\"password\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"groq-hint\" placeholder=\"gsk_...\">\n      </div>\n\n      <div class=\"field\">\n        <label for=\"gemini_key\">Google Gemini API Key (free, for bill photos and backup)</label>\n        <span id=\"gemini-hint\" class=\"hint\">Free key from <a href=\"https://aistudio.google.com/apikey\" target=\"_blank\" rel=\"noopener\">aistudio.google.com/apikey</a> (no card needed; skip \"Set up billing\"). Reads bill photos and UPI screenshots, and answers when Groq can't.</span>\n        <input id=\"gemini_key\" name=\"gemini_key\" type=\"password\"\n          autocomplete=\"off\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"\n          aria-describedby=\"gemini-hint\" placeholder=\"AIza...\">\n      </div>\n\n      <details>\n        <summary>Advanced options</summary>\n        <div class=\"field\" style=\"margin-top: 0.75rem;\">\n          <label for=\"miniapp_url\">Mini App URL (GitHub Pages)</label>\n          <input id=\"miniapp_url\" name=\"miniapp_url\" type=\"url\" placeholder=\"https://cube-vg.github.io/splitbot-web/app.html\">\n        </div>\n        <div class=\"field\">\n          <label for=\"pay_page_url\">Pay Page URL (GitHub Pages)</label>\n          <input id=\"pay_page_url\" name=\"pay_page_url\" type=\"url\" placeholder=\"https://cube-vg.github.io/splitbot-web/pay.html\">\n        </div>\n        <div class=\"field\">\n          <label for=\"claude_key\">Claude API Key (text &amp; photos only)</label>\n          <input id=\"claude_key\" name=\"claude_key\" type=\"password\" autocomplete=\"off\" placeholder=\"sk-ant-...\">\n        </div>\n      </details>\n\n      <div class=\"actions\">\n        <button id=\"save-btn\" type=\"submit\" class=\"primary\">Connect &amp; Test Bot</button>\n      </div>\n    </form>\n\n    <div id=\"status-box\" class=\"status\" role=\"status\" aria-live=\"polite\"></div>\n    <div id=\"webhook-wrap\" class=\"copy-row\" hidden>\n      <code id=\"webhook-code\"></code>\n      <button type=\"button\" class=\"copy-button\" command=\"--copy\" commandfor=\"webhook-code\" aria-label=\"Copy webhook URL\">Copy</button>\n      <span class=\"tip\" role=\"status\"></span>\n    </div>\n    <div id=\"mainapp-wrap\" hidden>\n      <p class=\"hint\" id=\"mainapp-text\"></p>\n      <div class=\"copy-row\">\n        <code id=\"mainapp-code\"></code>\n        <button type=\"button\" class=\"copy-button\" command=\"--copy\" commandfor=\"mainapp-code\" aria-label=\"Copy Mini App link\">Copy</button>\n        <span class=\"tip\" role=\"status\"></span>\n      </div>\n    </div>\n  </main>\n\n  <script>\n    const form = document.getElementById('connect-form');\n    const saveBtn = document.getElementById('save-btn');\n    const statusBox = document.getElementById('status-box');\n    const webhookWrap = document.getElementById('webhook-wrap');\n    const webhookCode = document.getElementById('webhook-code');\n\n    function showStatus(ok, msg, webhookUrl) {\n      statusBox.className = 'status ' + (ok ? 'ok' : 'err');\n      statusBox.textContent = msg;\n      if (webhookUrl) {\n        webhookCode.textContent = webhookUrl;\n        webhookWrap.hidden = false;\n      }\n    }\n\n    async function copyTarget(button, target) {\n      const text = target.innerText.trim();\n      const tip = button.nextElementSibling;\n      try {\n        await navigator.clipboard.writeText(text);\n        button.setAttribute('data-copied', '');\n        tip.textContent = 'Copied';\n        setTimeout(() => { button.removeAttribute('data-copied'); tip.textContent = ''; }, 2000);\n      } catch {\n        tip.textContent = 'Copy failed';\n      }\n    }\n\n    if ('CommandEvent' in window) {\n      document.addEventListener('command', (e) => {\n        if (e.command === '--copy') copyTarget(e.source, e.target);\n      }, true);\n    } else {\n      document.addEventListener('click', (e) => {\n        const btn = e.target.closest('button[command=\"--copy\"]');\n        if (!btn) return;\n        const target = document.getElementById(btn.getAttribute('commandfor'));\n        if (target) copyTarget(btn, target);\n      });\n    }\n\n    form.addEventListener('submit', (e) => {\n      e.preventDefault();\n      const tokenEl = document.getElementById('bot_token');\n      const webEl = document.getElementById('webapp_url');\n      const ownerEl = document.getElementById('owner_username');\n      if (!ownerEl.checkValidity()) {\n        ownerEl.classList.add('user-invalid-fallback');\n        ownerEl.focus();\n        return;\n      }\n      if (!tokenEl.checkValidity()) {\n        tokenEl.classList.add('user-invalid-fallback');\n        tokenEl.focus();\n        return;\n      }\n      if (!webEl.checkValidity()) {\n        webEl.classList.add('user-invalid-fallback');\n        webEl.focus();\n        return;\n      }\n      saveBtn.disabled = true;\n      saveBtn.setAttribute('aria-busy', 'true');\n      const idleLabel = saveBtn.textContent;\n      saveBtn.textContent = 'Connecting… (checks Telegram, your Web App and AI keys)';\n      statusBox.className = 'status';\n      statusBox.textContent = '';\n      const done = () => { saveBtn.disabled = false; saveBtn.removeAttribute('aria-busy'); saveBtn.textContent = idleLabel; };\n      const data = Object.fromEntries(new FormData(form).entries());\n      if (typeof google !== 'undefined' && google.script && google.script.run) {\n        google.script.run\n          .withSuccessHandler((res) => {\n            done();\n            if (!res || !res.ok) return showStatus(false, (res && res.error) || 'Connection failed.');\n            if (!res.webhook_set) {\n              return showStatus(false, 'Bot token valid for @' + res.bot_username + ', but webhook is NOT active: ' + (res.webhook_error || 'Check your /exec Web App URL.'), res.webhook_url || '');\n            }\n            const mainWrap = document.getElementById('mainapp-wrap');\n            mainWrap.hidden = !(res.main_app_url && !res.main_app_on);\n            if (!mainWrap.hidden) {\n              document.getElementById('mainapp-text').textContent = 'Last step, so 📊 Open works right inside your group: in Telegram open @BotFather → /mybots → @' + res.bot_username + ' → Bot Settings → Configure Mini App → Enable Mini App, and send it this link:';\n              document.getElementById('mainapp-code').textContent = res.main_app_url;\n            }\n            const aiParts = [];\n            if (res.ai_ready && res.ai_ready.length) aiParts.push('AI working: ' + res.ai_ready.join(', ') + '.');\n            (res.ai_notes || []).forEach((n) => aiParts.push(n));\n            if (res.owner_username && !res.owner_linked) {\n              aiParts.push('So new groups can ask you first: open @' + res.bot_username + ' in Telegram as @' + res.owner_username + ' and tap Start.');\n            }\n            if (res.reads_all === false) {\n              aiParts.push('So I can add everyone who writes in your group: in @BotFather send /setprivacy, pick @' + res.bot_username + ', and tap Disable. Do it before adding me to the group.');\n            }\n            const aiNote = aiParts.length ? ' ' + aiParts.join(' ') : '';\n            if (res.warnings && res.warnings.length) {\n              return showStatus(false, 'Connected @' + res.bot_username + ', but: ' + res.warnings.join(' ') + aiNote, res.webhook_url || '');\n            }\n            const msg = 'Connected @' + res.bot_username + '! Add @' + res.bot_username + ' to your group and write @' + res.bot_username + ' hi there.' + aiNote;\n            showStatus(true, msg, res.webhook_url || '');\n          })\n          .withFailureHandler((err) => {\n            done();\n            showStatus(false, err && err.message ? err.message : String(err));\n          })\n          .connectBotConfig(data);\n      } else {\n        done();\n        showStatus(true, 'Preview mode: configuration validated.', 'https://script.google.com/macros/s/DEMO/exec?k=secret');\n      }\n    });\n\n    if (typeof google !== 'undefined' && google.script && google.script.run) {\n      google.script.run.withSuccessHandler((cfg) => {\n        if (!cfg) return;\n        if (cfg.bot_token_set) {\n          const tEl = document.getElementById('bot_token');\n          tEl.required = false;\n          tEl.placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.groq_key_set) {\n          document.getElementById('groq_key').placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.gemini_key_set) {\n          document.getElementById('gemini_key').placeholder = 'Saved ✓ (leave blank to keep)';\n        }\n        if (cfg.organiser_upi) document.getElementById('organiser_upi').value = cfg.organiser_upi;\n        if (cfg.owner_username) document.getElementById('owner_username').value = '@' + cfg.owner_username;\n        if (cfg.webapp_url) document.getElementById('webapp_url').value = cfg.webapp_url;\n        if (cfg.miniapp_url) document.getElementById('miniapp_url').value = cfg.miniapp_url;\n        if (cfg.pay_page_url) document.getElementById('pay_page_url').value = cfg.pay_page_url;\n        if (cfg.last_webhook_error) {\n          showStatus(false, 'Last webhook error: ' + cfg.last_webhook_error);\n        }\n      }).getConnectConfig();\n    }\n  </script>\n</body>\n</html>";
 
 function onOpen() {
   SpreadsheetApp.getUi()

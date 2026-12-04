@@ -51,8 +51,23 @@ var Api = (function () {
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
+    joinOnOpen(store, groupId, verified.user);
     if (store.cache) store.cache.put(memberKey, '1', 21600);
     return { ok: true, groupId: groupId, user: verified.user };
+  }
+
+  // Opening the app from the group puts the person in its splits, like writing there does.
+  function joinOnOpen(store, groupId, user) {
+    var uid = String(user.id);
+    if (!/^\d+$/.test(uid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    var m = st.members[uid];
+    if (m && !m.left) return;
+    var name = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || user.username || 'User ' + uid;
+    store.appendEvent(m
+      ? { group_id: groupId, type: 'member_update', actor_id: uid, payload: { id: uid, left: false } }
+      : { group_id: groupId, type: 'member_join', actor_id: uid, payload: { id: uid, name: name, username: user.username || '' } });
+    if (store.rebuildTabs) store.rebuildTabs();
   }
 
   function buildGroupPayload(store, groupId, actorId) {
@@ -149,7 +164,7 @@ var Api = (function () {
       }
       if (!keys.length || sum !== basePaise) return { error: 'Shares must add up to the amount' };
     } else {
-      var ids = Array.isArray(data.split_ids) ? data.split_ids.map(String) : state.memberOrder.slice();
+      var ids = Array.isArray(data.split_ids) ? data.split_ids.map(String) : Ledger.activeMembersForDay(state).map(function (m) { return String(m.id); });
       if (!ids.length) return { error: 'Pick at least one person to split with' };
       for (var j = 0; j < ids.length; j++) {
         if (!isMember(state, ids[j])) return { error: 'Unknown member in split' };

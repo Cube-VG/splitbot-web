@@ -10,7 +10,7 @@ if (typeof Storage === 'undefined' && typeof require === 'function') {
   var AI = require('./07_AI.js');
 }
 
-var LIB_VERSION = '4.2.0';
+var LIB_VERSION = '4.3.0';
 
 function getVersion() {
   return LIB_VERSION;
@@ -114,6 +114,8 @@ function handleTelegramPost(raw, params) {
     store = Storage.createGasStore();
     try { update = JSON.parse(raw || '{}'); } catch (err) { update = null; }
     var res = Bot.handleWebhook(update || {}, params, store, watchTelegram(Storage.createGasHttp(), failures));
+    // Group chatter not meant for the bot is never written down, not even in this log.
+    if (res.body && res.body.ignored && !failures.length) return;
     var outcome = res.status === 403 ? 'refused: webhook secret does not match, click Split → Connect bot again'
       : res.body.duplicate ? 'already handled'
         : res.body.ignored ? 'not addressed to the bot'
@@ -322,6 +324,7 @@ function connectBotConfig(cfg, spreadsheet) {
     main_app_url: mainAppSetupUrl(store.props),
     owner_username: store.props.get('OWNER_USERNAME') || '',
     owner_linked: Boolean(store.props.get('OWNER_ID')),
+    reads_all: Boolean(me.result.can_read_all_group_messages),
     version: LIB_VERSION
   };
 }
@@ -551,6 +554,8 @@ function getBotStatus(spreadsheet) {
 
   var meNow = Telegram.apiCall(p.BOT_TOKEN, 'getMe', {}, http);
   if (meNow && meNow.ok && meNow.result) store.props.set('MAIN_APP_ON', meNow.result.has_main_web_app ? '1' : '0');
+  status.reads_all = Boolean(meNow && meNow.ok && meNow.result && meNow.result.can_read_all_group_messages);
+  if (meNow && meNow.ok) store.cache.put('reads_all', status.reads_all ? '1' : '0', 1800);
   status.main_app_on = store.props.get('MAIN_APP_ON') === '1';
   status.main_app_url = mainAppSetupUrl(store.props);
 
@@ -618,6 +623,12 @@ function formatBotStatus(st) {
     lines.push('Mini App: opens through a private chat. To open it right inside groups: @BotFather → /mybots → @' +
       st.bot_username + ' → Bot Settings → Configure Mini App → Enable Mini App, and send this link:');
     lines.push(st.main_app_url);
+  }
+  if (st.bot_username && st.reads_all) {
+    lines.push('Group members: ✅ everyone who writes in a group is added to its splits');
+  } else if (st.bot_username) {
+    lines.push('Group members: I add the admins, people who join, and anyone who talks to me. To add everyone who writes: @BotFather → /setprivacy → @' +
+      st.bot_username + ' → Disable, then remove me from each group and add me back (or make me an admin there).');
   }
   if (st.owner_username && st.owner_reachable) {
     lines.push('New groups: 🔐 @' + st.owner_username + ' approves each one in a private chat with the bot');

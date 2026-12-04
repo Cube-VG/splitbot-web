@@ -37,7 +37,9 @@ var Ledger = (function () {
       is_offline: false,
       upi_id: '',
       active_days: null,
-      rules: []
+      rules: [],
+      // Left the Telegram chat: kept for their balance, no longer in "everyone" splits.
+      left: false
     };
   }
 
@@ -166,6 +168,7 @@ var Ledger = (function () {
           if (p.username !== undefined) m.username = p.username || '';
           if (p.private_chat_id) m.private_chat_id = String(p.private_chat_id);
           if (typeof p.is_offline === 'boolean') m.is_offline = p.is_offline;
+          m.left = p.left === true;
           if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
           if (p.active_days !== undefined) m.active_days = p.active_days;
           if (Array.isArray(p.rules)) m.rules = p.rules.slice();
@@ -181,6 +184,7 @@ var Ledger = (function () {
           if (p.name) target.name = p.name;
           if (p.username !== undefined) target.username = p.username || '';
           if (typeof p.is_offline === 'boolean') target.is_offline = p.is_offline;
+          if (typeof p.left === 'boolean') target.left = p.left;
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
           if (p.active_days !== undefined) target.active_days = p.active_days;
@@ -536,6 +540,7 @@ var Ledger = (function () {
     var out = [];
     for (var i = 0; i < state.memberOrder.length; i++) {
       var m = state.members[state.memberOrder[i]];
+      if (m.left) continue;
       var ad = m.active_days;
       var range = Array.isArray(ad) ? ad : (ad && typeof ad === 'object' ? [ad.from, ad.to] : null);
       if (!range || !range.length) {

@@ -51,6 +51,9 @@ function createHarness() {
       if (url.endsWith('/getFile')) {
         return { ok: true, result: { file_path: 'voice/file_1.ogg' } };
       }
+      if (url.endsWith('/getChatAdministrators')) {
+        return { ok: true, result: [{ status: 'creator', user: { id: 101, first_name: 'Rahul' } }, { status: 'administrator', user: { id: 102, first_name: 'Riya' } }] };
+      }
       if (url.endsWith('/getChatMember')) {
         const uid = String(body.user_id);
         return { ok: true, result: { status: uid === '9999' ? 'left' : 'member' } };
@@ -73,30 +76,30 @@ test('End-to-end Goa trip through Telegram webhook, callbacks, daily trigger, an
   const badSec = Bot.handleWebhook('{}', { k: 'wrong' }, store, http);
   assert.equal(badSec.status, 403);
 
-  // 1. Bot added to group
-  Bot.handleWebhook({
-    update_id: upd++,
-    my_chat_member: { chat: { id: gid, title: 'Goa 🌴', type: 'supergroup' }, new_chat_member: { status: 'member' } }
-  }, { k: 'sec123' }, store, http);
-  assert.match(calls.at(-1).body.text, /Tap "I'm in/);
-
-  // Deduplicate repeated update_id (Apps Script 302 retry guard)
-  const dup = Bot.handleWebhook({ update_id: 1, message: { chat: { id: gid, type: 'supergroup' }, from: { id: 1, first_name: 'X' }, text: '@splitbot help' } }, { k: 'sec123' }, store, http);
-  assert.equal(dup.body.duplicate, true);
-
-  // 2. Members tap "I'm in"
   const users = [
     { id: 101, first_name: 'Rahul' },
     { id: 102, first_name: 'Riya' },
     { id: 103, first_name: 'Priya' },
     { id: 104, first_name: 'Amit' }
   ];
-  users.forEach((u) => {
-    Bot.handleWebhook({
-      update_id: upd++,
-      callback_query: { id: 'cq_' + u.id, from: u, data: 'join', message: { message_id: 1, chat: { id: gid, type: 'supergroup' } } }
-    }, { k: 'sec123' }, store, http);
-  });
+
+  // 1. Rahul adds the bot: he and Riya (the admins) are in at once, with nothing to tap
+  Bot.handleWebhook({
+    update_id: upd++,
+    my_chat_member: { chat: { id: gid, title: 'Goa 🌴', type: 'supergroup' }, from: users[0], new_chat_member: { status: 'member' } }
+  }, { k: 'sec123' }, store, http);
+  assert.match(calls.at(-1).body.text, /in the splits: Rahul and Riya/);
+  assert.equal(calls.at(-1).body.reply_markup, undefined);
+
+  // Deduplicate repeated update_id (Apps Script 302 retry guard)
+  const dup = Bot.handleWebhook({ update_id: 1, message: { chat: { id: gid, type: 'supergroup' }, from: { id: 1, first_name: 'X' }, text: '@splitbot help' } }, { k: 'sec123' }, store, http);
+  assert.equal(dup.body.duplicate, true);
+
+  // 2. Priya and Amit are added to the group: they're in at once too
+  Bot.handleWebhook({
+    update_id: upd++,
+    message: { message_id: 2, chat: { id: gid, type: 'supergroup' }, from: users[0], new_chat_members: [users[2], users[3]] }
+  }, { k: 'sec123' }, store, http);
 
   // Riya starts bot privately so reminders can reach her DM
   Bot.handleWebhook({

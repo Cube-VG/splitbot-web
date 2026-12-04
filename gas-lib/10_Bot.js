@@ -34,17 +34,141 @@ var Bot = (function () {
     return u ? '@' + u.replace(/^@/, '') : '@bot';
   }
 
-  var WELCOME_INTRO = "Hi! I keep this group's money straight. Tap \"I'm in ✋\" so I can include you in splits.";
+  // Telegram never shows a bot a group's member list. So people are added the moment the bot
+  // can see them: the admins when it arrives, then whoever joins, writes, taps a button or
+  // opens the app. Returns true when it saved something.
+  function ensureInGroup(store, state, groupId, user) {
+    if (!user || user.is_bot || !hasTgId(user.id)) return false;
+    var id = String(user.id);
+    var m = state.members[id];
+    if (m && !m.left) return false;
+    if (m) {
+      store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: id, payload: { id: id, left: false } });
+      m.left = false;
+      return true;
+    }
+    store.appendEvent({
+      group_id: groupId,
+      type: 'member_join',
+      actor_id: id,
+      payload: { id: id, name: displayNameFromTg(user), username: user.username || '' }
+    });
+    state.members[id] = { id: id, name: displayNameFromTg(user), username: user.username || '', left: false, is_offline: false, rules: [] };
+    state.memberOrder.push(id);
+    return true;
+  }
 
-  function welcomeMessage(props, state) {
-    var names = state.memberOrder.map(function (id) { return state.members[id].name; });
+  function hasTgId(v) {
+    return v !== undefined && v !== null && /^-?\d+$/.test(String(v));
+  }
+
+  // The adder and every admin, the moment the bot arrives: all Telegram lets a bot see.
+  // Nothing is added when Telegram says the bot isn't in the group (any more).
+  function addVisiblePeople(store, groupId, adder, token, http) {
+    var admins = fetchAdmins(store, groupId, token, http);
+    if (!admins) return false;
+    store.cache.put('adm_' + groupId, '1', 21600);
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    var added = false;
+    [adder].concat(admins).forEach(function (u) {
+      if (ensureInGroup(store, st, groupId, u)) added = true;
+    });
+    if (added) store.rebuildTabs();
+    return added;
+  }
+
+  // Admins' accounts, or null if Telegram won't say. Also remembers how many other bots
+  // are admins, for unseenCount.
+  function fetchAdmins(store, groupId, token, http) {
+    var res = Telegram.apiCall(token, 'getChatAdministrators', { chat_id: groupId }, http);
+    if (!res || !res.ok || !Array.isArray(res.result)) return null;
+    var myId = String(token || '').split(':')[0];
+    var users = res.result.map(function (cm) { return cm && cm.user; }).filter(Boolean);
+    var otherBots = users.filter(function (u) { return u.is_bot && String(u.id) !== myId; }).length;
+    store.cache.put('bots_' + groupId, String(otherBots), 21600);
+    return users.filter(function (u) { return !u.is_bot; });
+  }
+
+  // Whether every message in this group reaches the bot: it does when the bot is an admin
+  // there, or when Group Privacy is off in @BotFather.
+  function seesAllMessages(store, state, token, http) {
+    return botIsAdmin(store, state, token, http) || privacyOff(store, token, http);
+  }
+
+  // Known from "bot added / promoted" updates; groups from before 4.3.0 ask Telegram once.
+  function botIsAdmin(store, state, token, http) {
+    if (typeof state.settings.bot_admin === 'boolean') return state.settings.bot_admin;
+    var res = Telegram.getChatMember(token, state.group_id, String(token || '').split(':')[0], http);
+    var status = res && res.ok && res.result && res.result.status;
+    if (!status) return false;
+    state.settings.bot_admin = status === 'administrator';
+    store.appendEvent({ group_id: state.group_id, type: 'group_settings', actor_id: 'bot', payload: { bot_admin: state.settings.bot_admin } });
+    return state.settings.bot_admin;
+  }
+
+  function privacyOff(store, token, http) {
+    var cached = store.cache.get('reads_all');
+    if (cached) return cached === '1';
+    var me = Telegram.apiCall(token, 'getMe', {}, http);
+    var on = Boolean(me && me.ok && me.result && me.result.can_read_all_group_messages);
+    store.cache.put('reads_all', on ? '1' : '0', 1800);
+    return on;
+  }
+
+  // People in the chat the bot hasn't seen yet. The count Telegram gives includes bots.
+  function unseenCount(store, state, chatId, token, http) {
+    var res = Telegram.apiCall(token, 'getChatMemberCount', { chat_id: chatId }, http);
+    if (!res || !res.ok || typeof res.result !== 'number') return 0;
+    var known = state.memberOrder.filter(function (id) {
+      var m = state.members[id];
+      return !m.is_offline && !m.left && hasTgId(id);
+    }).length;
+    if (!store.cache.get('bots_' + chatId)) fetchAdmins(store, chatId, token, http);
+    var otherBots = Number(store.cache.get('bots_' + chatId)) || 0;
+    return Math.max(0, res.result - 1 - otherBots - known);
+  }
+
+  function unseenLine(n, seesAll) {
+    var who = n === 1 ? 'the 1 other person here' : 'the other ' + n + ' people here';
+    return seesAll
+      ? "Telegram doesn't show bots the member list, so I'll add " + who + ' the moment they write anything.'
+      : "Telegram doesn't show bots the member list. Make me an admin (every permission can stay off) and I'll add " + who + ' the moment they write anything.';
+  }
+
+  function notSeenHint(store, state, chatId, token, http) {
+    return seesAllMessages(store, state, token, http)
+      ? "If they're in this chat, I add them the moment they write anything here."
+      : "If they're in this chat, make me an admin (every permission can stay off) and I'll add them the moment they write.";
+  }
+
+  // A deep link from a group opened by someone the bot hasn't seen there: ask Telegram.
+  function joinFromTelegram(store, groupId, user, token, http) {
+    if (lockOn(store.props) && !isApproved(store, groupId)) return false;
+    var res = Telegram.getChatMember(token, groupId, user.id, http);
+    var status = res && res.ok && res.result && res.result.status;
+    var inChat = status === 'creator' || status === 'administrator' || status === 'member' ||
+      (status === 'restricted' && res.result.is_member);
+    if (!inChat) return false;
+    var st = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    if (ensureInGroup(store, st, groupId, user)) store.rebuildTabs();
+    return true;
+  }
+
+  function inGroupNames(state) {
+    return state.memberOrder.filter(function (id) { return !state.members[id].left; })
+      .map(function (id) { return state.members[id].name; });
+  }
+
+  var WELCOME_INTRO = "Hi! I keep this group's money straight.";
+
+  function welcomeMessage(store, state, chatId, token, http) {
+    var names = inGroupNames(state);
+    var unseen = unseenCount(store, state, chatId, token, http);
     var lines = [WELCOME_INTRO];
-    if (names.length) lines.push('Joined: ' + names.join(', '));
-    lines.push('Then add expenses like: ' + botTag(props) + ' dinner 2400 I paid');
-    return {
-      text: lines.join('\n'),
-      extra: { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }
-    };
+    if (names.length) lines.push((unseen ? 'In the splits so far: ' : "Everyone's in the splits: ") + listNames(names) + '.');
+    if (unseen) lines.push(unseenLine(unseen, seesAllMessages(store, state, token, http)));
+    lines.push('Add an expense like: ' + botTag(store.props) + ' dinner 2400 I paid');
+    return { text: lines.join('\n'), extra: {} };
   }
 
   // Button data is capped at 64 bytes by Telegram, so long ids (offline members
@@ -228,7 +352,7 @@ var Bot = (function () {
       return;
     }
     var reqs = groupRequests(store.props);
-    var req = { title: chat.title || '', by: from ? displayNameFromTg(from) : 'someone', by_username: (from && from.username) || '', at: Date.now() };
+    var req = { title: chat.title || '', by: from ? displayNameFromTg(from) : 'someone', by_username: (from && from.username) || '', by_id: from && !from.is_bot ? from.id : '', at: Date.now() };
     req.asked = sendRequestToOwner(store, gid, req, token, http);
     reqs[gid] = req;
     saveGroupRequests(store.props, reqs);
@@ -265,10 +389,11 @@ var Bot = (function () {
     return title ? '"' + title + '"' : 'that group';
   }
 
-  function allowGroup(store, gid, title, token, http) {
+  function allowGroup(store, gid, title, token, http, adder) {
     setApproved(store, gid, true);
     if (title) store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: 'bot', payload: { title: title } });
-    var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(gid), gid));
+    addVisiblePeople(store, gid, adder, token, http);
+    var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(gid), gid), gid, token, http);
     return Telegram.sendMessage(token, gid, wel.text, wel.extra, http);
   }
 
@@ -290,7 +415,8 @@ var Bot = (function () {
       return;
     }
     if (allow) {
-      var sent = allowGroup(store, gid, title, token, http);
+      var adder = req.by_id ? { id: req.by_id, first_name: req.by, username: req.by_username } : null;
+      var sent = allowGroup(store, gid, title, token, http, adder);
       note = sent && sent.ok
         ? '✅ Allowed ' + quoted(title) + '. I said hi there, so they can start adding expenses.'
         : '✅ Allowed ' + quoted(title) + ", but I'm no longer in that group. If they add me again, I'll work there straight away.";
@@ -312,6 +438,7 @@ var Bot = (function () {
     if (isApproved(store, gid)) return;
     setApproved(store, gid, true);
     closeRequest(store, gid, '✅ Allowed ' + quoted(chat.title) + ' (you used me there).', token, http);
+    addVisiblePeople(store, gid, null, token, http);
   }
 
   // Decides whether a message may go on to be saved or read by AI. Replies itself when not.
@@ -431,10 +558,7 @@ var Bot = (function () {
       }).join(', ') + ')';
     }
     var keyboard = expenseButtons(store.props, state.group_id, ev.event_id);
-    if (parsed.missing_note) {
-      ruleNote += '\n' + parsed.missing_note;
-      keyboard.push([{ text: "I'm in ✋", callback_data: 'join' }]);
-    }
+    if (parsed.missing_note) ruleNote += '\n' + parsed.missing_note;
     Telegram.sendMessage(token, chatId, '✅ ' + summary + ruleNote, {
       reply_markup: { inline_keyboard: keyboard }
     }, http);
@@ -547,14 +671,15 @@ var Bot = (function () {
     }
   }
 
-  // People in the chat who never tapped "I'm in" are silently left out of "all" splits; say so.
-  function missingMembersNote(state, chatId, token, http) {
-    var res = Telegram.apiCall(token, 'getChatMemberCount', { chat_id: chatId }, http);
-    if (!res || !res.ok || typeof res.result !== 'number') return '';
-    var onTelegram = state.memberOrder.filter(function (id) { return !state.members[id].is_offline; }).length;
-    var missing = res.result - 1 - onTelegram;
-    if (missing <= 0) return '';
-    return 'ℹ️ ' + missing + (missing === 1 ? ' person here hasn\'t' : ' people here haven\'t') + " tapped I'm in yet, so they're not in this split.";
+  // People in the chat the bot hasn't seen yet would be silently left out of "everyone"; say so.
+  function missingMembersNote(store, state, chatId, token, http) {
+    var missing = unseenCount(store, state, chatId, token, http);
+    if (!missing) return '';
+    var fix = store.props.get('MAIN_APP_ON') === '1' ? 'tap Edit to add them' : 'tap Undo and send it again';
+    var who = missing === 1 ? '1 person here' : missing + ' people here';
+    return seesAllMessages(store, state, token, http)
+      ? 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Once they write anything here, ' + fix + '.'
+      : 'ℹ️ I haven\'t seen ' + who + ' yet, so this split leaves them out. Make me an admin (every permission can stay off) so I see them when they write, then ' + fix + '.';
   }
 
   function savePendingDraft(store, kind, payload) {
@@ -727,12 +852,15 @@ var Bot = (function () {
       if (outcome.split_all) {
         var joined = Object.keys(outcome.shares || {}).length;
         if (joined <= 1) {
+          var seesAll = seesAllMessages(store, state, token, http);
           Telegram.sendMessage(token, chatId,
-            "Only you have joined so far, so there's nobody to split with yet. Everyone taps I'm in ✋ below, then send it again.",
-            { reply_markup: { inline_keyboard: [[{ text: "I'm in ✋", callback_data: 'join' }]] } }, http);
+            "I haven't seen anyone else in this group yet, so there's nobody to split with. " +
+            (seesAll ? 'Once the others write anything here, send it again.'
+              : 'Make me an admin (every permission can stay off) so I see the others when they write, then send it again.') +
+            ' Or name them, like: ' + botTag(store.props) + ' dinner 600 with Sam and Alex', {}, http);
           return true;
         }
-        outcome.missing_note = missingMembersNote(state, chatId, token, http);
+        outcome.missing_note = missingMembersNote(store, state, chatId, token, http);
       }
       var limit = state.settings.confirm_over_paise || 500000;
       // A price the AI looked up or guessed is never saved without a tap.
@@ -770,8 +898,11 @@ var Bot = (function () {
         var myGroups = groupsOfMember(store, actorId);
         if (target) {
           myGroups = myGroups.filter(function (g) { return g.id === target.groupId; });
+          if (!myGroups.length && joinFromTelegram(store, target.groupId, rawMsg.from, token, http)) {
+            myGroups = groupsOfMember(store, actorId).filter(function (g) { return g.id === target.groupId; });
+          }
           if (!myGroups.length) {
-            Telegram.sendMessage(token, chatId, 'You haven\'t joined that group yet. Tap "I\'m in ✋" in the group first, then try again.', {}, http);
+            Telegram.sendMessage(token, chatId, "I can't find you in that group. Open it from a button inside the group, or mention me there once, then try again.", {}, http);
             return true;
           }
         }
@@ -782,7 +913,7 @@ var Bot = (function () {
         var my = cg[String(actorId)];
         var msg = target ? 'Tap below to open ' + myGroups[0].title + '.'
           : my ? 'Hi ' + displayNameFromTg(rawMsg.from) + '! Across all your groups, your net balance is ' + Money.formatPaise(my.net_paise, cur) + '.'
-            : 'Hi ' + displayNameFromTg(rawMsg.from) + '! Tap "I\'m in" inside a group to start splitting, and I can send you private reminders here.';
+            : 'Hi ' + displayNameFromTg(rawMsg.from) + '! Add me to a Telegram group to start splitting, and I can send you private reminders here.';
         if (!target && lockOn(store.props) && isOwner(store.props, rawMsg.from)) {
           msg = "🔐 You're my owner. When someone adds me to a new group, I'll ask you here before it can use me or your AI keys.\n\n" + msg;
         }
@@ -949,7 +1080,7 @@ var Bot = (function () {
       } else if (kittyAdd[3]) {
         var kr = Parser.resolveName(kittyAdd[3], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
         if (kr.status !== 'exact') {
-          Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. Ask them to tap "I\'m in ✋", or write ' + botTag(store.props) + ' add ' + kittyAdd[3] + ' for a friend without Telegram.', {}, http);
+          Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' For a friend without Telegram, write ' + botTag(store.props) + ' add ' + kittyAdd[3] + '.', {}, http);
           return true;
         }
         kMemIds = [String(kr.member.id)];
@@ -1160,31 +1291,20 @@ var Bot = (function () {
     var state = Ledger.reduceGroup(events, groupId);
     var cur = state.settings.base_currency || 'INR';
 
+    // Anyone tapping a button in a group is in that group.
+    if (msg.chat && msg.chat.type !== 'private' && ensureInGroup(store, state, groupId, from)) {
+      state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+      store.rebuildTabs();
+    }
+
     if (data === 'noop') {
       Telegram.answerCallback(token, cq.id, 'Already done ✓', false, http);
       return;
     }
 
+    // The "I'm in" button on welcomes sent before 4.3.0.
     if (data === 'join') {
-      var already = Boolean(state.members[actorId]) && !state.members[actorId].is_offline;
-      if (!already) {
-        store.appendEvent({
-          group_id: groupId,
-          type: 'member_join',
-          actor_id: actorId,
-          payload: {
-            id: actorId,
-            name: displayNameFromTg(from),
-            username: from.username || ''
-          }
-        });
-      }
-      Telegram.answerCallback(token, cq.id, already ? "You're already in ✓" : "You're in!", false, http);
-      if (!already && msg.message_id && String(msg.text || '').indexOf(WELCOME_INTRO) === 0) {
-        var wel = welcomeMessage(store.props, Ledger.reduceGroup(store.listEvents(groupId), groupId));
-        Telegram.editMessageText(token, groupId, msg.message_id, wel.text, wel.extra, http);
-      }
-      if (!already) store.rebuildTabs();
+      Telegram.answerCallback(token, cq.id, "You're in the splits ✓", false, http);
       return;
     }
 
@@ -1577,6 +1697,40 @@ var Bot = (function () {
     }
   }
 
+  // Someone added to the group is in the splits at once; someone who left is kept for their
+  // balance but no longer in "everyone".
+  function noteJoinsAndLeaves(store, msg) {
+    var gid = String(msg.chat.id);
+    if (lockOn(store.props) && !isApproved(store, gid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(gid), gid);
+    var changed = false;
+    var arrived = msg.new_chat_members || [];
+    if (arrived.length && !msg.sender_chat) arrived = arrived.concat([msg.from]);
+    arrived.forEach(function (u) {
+      if (ensureInGroup(store, st, gid, u)) changed = true;
+    });
+    var gone = msg.left_chat_member;
+    if (gone && !gone.is_bot && st.members[String(gone.id)] && !st.members[String(gone.id)].left) {
+      store.appendEvent({ group_id: gid, type: 'member_update', actor_id: String(gone.id), payload: { id: String(gone.id), left: true } });
+      store.cache.remove('in_' + gid + '_' + gone.id);
+      changed = true;
+    }
+    if (changed) store.rebuildTabs();
+  }
+
+  // A message not meant for the bot: add its sender, at most one Sheet read per person per 6 hours.
+  function noteSender(store, msg) {
+    var from = msg.from;
+    if (!from || from.is_bot || msg.sender_chat) return;
+    var gid = String(msg.chat.id);
+    var key = 'in_' + gid + '_' + from.id;
+    if (store.cache.get(key)) return;
+    if (lockOn(store.props) && !isApproved(store, gid)) return;
+    var st = Ledger.reduceGroup(store.listEvents(gid), gid);
+    if (ensureInGroup(store, st, gid, from)) store.rebuildTabs();
+    store.cache.put(key, '1', 21600);
+  }
+
   function shouldBotHandleGroupMsg(msg, botUser, state) {
     if (msg.chat.type === 'private') return true;
     var text = msg.text || msg.caption || '';
@@ -1619,20 +1773,36 @@ var Bot = (function () {
         closeRequest(store, String(chat.id), quoted(chat.title) + ' removed me before you decided, so there is nothing to approve.', token, http);
         return { ok: true };
       }
-      // Greet only when newly added, not when promoted to admin, and not in private chats.
-      if ((newSt === 'member' || newSt === 'administrator') && wasOut && chat.type !== 'private') {
-        if (locked && !isApproved(store, chat.id)) {
-          if (!isOwner(store.props, update.my_chat_member.from)) {
-            askOwner(store, chat, update.my_chat_member.from, token, http);
-            return { ok: true };
-          }
-          ownerAllows(store, chat, token, http);
+      var nowIn = newSt === 'member' || newSt === 'administrator';
+      if (!nowIn || chat.type === 'private') return { ok: true };
+      var cgid = String(chat.id);
+      var adder = update.my_chat_member.from;
+      if (wasOut && locked && !isApproved(store, cgid)) {
+        if (!isOwner(store.props, adder)) {
+          askOwner(store, chat, adder, token, http);
+          return { ok: true };
         }
-        var gst = Ledger.reduceGroup(store.listEvents(String(chat.id)), String(chat.id));
-        if (chat.title && gst.settings.title !== chat.title) {
-          store.appendEvent({ group_id: String(chat.id), type: 'group_settings', actor_id: 'bot', payload: { title: chat.title } });
-        }
-        var wel = welcomeMessage(store.props, gst);
+        ownerAllows(store, chat, token, http);
+      }
+      if (locked && !isApproved(store, cgid)) return { ok: true };
+      var gst = Ledger.reduceGroup(store.listEvents(cgid), cgid);
+      var isAdmin = newSt === 'administrator';
+      if (Boolean(gst.settings.bot_admin) !== isAdmin) {
+        store.appendEvent({ group_id: cgid, type: 'group_settings', actor_id: 'bot', payload: { bot_admin: isAdmin } });
+      }
+      if (chat.title && gst.settings.title !== chat.title) {
+        store.appendEvent({ group_id: cgid, type: 'group_settings', actor_id: 'bot', payload: { title: chat.title } });
+      }
+      // Everyone the bot can see is in at once: the adder and the admins. Being made an
+      // admin later also shows the bot the admins added since.
+      addVisiblePeople(store, cgid, wasOut ? adder : null, token, http);
+      // The welcome asked for this when Group Privacy is on; say it worked.
+      if (!wasOut && isAdmin && oldSt === 'member' && !privacyOff(store, token, http)) {
+        Telegram.sendMessage(token, chat.id, "👍 Thanks! Now I'll add people to the splits the moment they write here.", {}, http);
+      }
+      // Greet only when newly added, not when promoted to admin.
+      if (wasOut) {
+        var wel = welcomeMessage(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
         Telegram.sendMessage(token, chat.id, wel.text, wel.extra, http);
       }
       return { ok: true };
@@ -1668,6 +1838,20 @@ var Bot = (function () {
       return { ok: true };
     }
 
+    if (msg.chat.type !== 'private') {
+      if (msg.new_chat_members || msg.left_chat_member) {
+        noteJoinsAndLeaves(store, msg);
+        return { ok: true, ignored: true };
+      }
+      // Group chatter reaches the bot only when it is an admin or Group Privacy is off. It is
+      // never read or saved: it only tells the bot who is in the group. (Voice notes may be
+      // for the bot when "voice all" is on, so they take the full path.)
+      if (!(msg.voice || msg.audio) && !shouldBotHandleGroupMsg(msg, botUser, { settings: {} })) {
+        noteSender(store, msg);
+        return { ok: true, ignored: true };
+      }
+    }
+
     if (lockOn(store.props) && !chatAllowed(store, msg, botUser, token, http)) return { ok: true, locked: true };
 
     var chatId = String(msg.chat.id);
@@ -1691,27 +1875,22 @@ var Bot = (function () {
       });
     }
 
-    if (!shouldBotHandleGroupMsg(msg, botUser, state)) return { ok: true, ignored: true };
+    if (!shouldBotHandleGroupMsg(msg, botUser, state)) {
+      if (msg.chat.type !== 'private' && !msg.sender_chat && ensureInGroup(store, state, groupId, msg.from)) store.rebuildTabs();
+      return { ok: true, ignored: true };
+    }
 
     if (msg.sender_chat && String(msg.sender_chat.id) === chatId) {
       Telegram.sendMessage(token, chatId, "You're posting as the group (anonymous admin), so I can't tell who paid. Turn off \"Remain anonymous\" in your admin settings and send it again.", {}, http);
       return { ok: true };
     }
 
-    // Auto-register active sender if they haven't tapped "I'm in" yet.
-    if (!state.members[actorId]) {
-      store.appendEvent({
-        group_id: groupId,
-        type: 'member_join',
-        actor_id: actorId,
-        payload: {
-          id: actorId,
-          name: displayNameFromTg(msg.from),
-          username: msg.from.username || '',
-          private_chat_id: msg.chat.type === 'private' ? chatId : ''
-        }
-      });
-      state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
+    // Whoever talks to the bot is in the group from then on; so are admins appointed since
+    // the last look (and, in groups from before 4.3.0, the admins at all).
+    if (msg.chat.type !== 'private' && !msg.sender_chat) {
+      var grew = ensureInGroup(store, state, groupId, msg.from);
+      if (!store.cache.get('adm_' + groupId) && addVisiblePeople(store, groupId, null, token, http)) grew = true;
+      if (grew) state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
     }
 
     if (msg.voice || msg.audio || msg.photo || msg.document) {
@@ -1725,7 +1904,7 @@ var Bot = (function () {
       if (msg.chat.type === 'private') {
         Telegram.sendMessage(token, chatId, 'Send /help to see what I can do.', {}, http);
       } else {
-        var wel = welcomeMessage(store.props, state);
+        var wel = welcomeMessage(store, state, chatId, token, http);
         Telegram.sendMessage(token, chatId, wel.text, wel.extra, http);
       }
       return { ok: true };
@@ -1767,7 +1946,7 @@ var Bot = (function () {
       aiRes = aiUnderstand(store, cfg, state, actorId, { mode: 'text', text: clean, chatId: chatId, msgId: msg.message_id }, http);
       if (aiRes && aiRes.status === 'ok' && (aiRes.unknown_names || []).length) {
         Telegram.sendMessage(token, chatId, 'I don\'t see ' + aiRes.unknown_names.map(function (n) { return '"' + n + '"'; }).join(', ') +
-          ' in this group yet. Ask them to tap "I\'m in ✋", or add them with: ' + botTag(store.props) + ' add ' + aiRes.unknown_names[0] + '. Then send it again.', {}, http);
+          ' in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' Or add them with: ' + botTag(store.props) + ' add ' + aiRes.unknown_names[0] + '. Then send it again.', {}, http);
         return { ok: true };
       }
       if (aiRes && aiRes.status === 'ok') {

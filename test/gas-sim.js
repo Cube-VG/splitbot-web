@@ -10,6 +10,8 @@
  *  - Telegram rejects callback_data over 64 bytes, empty text, text over 4096
  *    characters, web_app buttons in groups, and edits that change nothing.
  *  - Apps Script has no URL, TextEncoder, Buffer, require or setTimeout.
+ *  - With Group Privacy on (the default), a bot that isn't an admin gets only commands,
+ *    mentions, replies to it and service messages; never the group's member list.
  */
 const fs = require('fs');
 const path = require('path');
@@ -139,7 +141,7 @@ function utf8Bytes(s) { return Buffer.byteLength(String(s), 'utf8'); }
 class FakeTelegram {
   constructor(token, username) {
     this.token = token;
-    this.bot = { id: 7000001, is_bot: true, first_name: 'Split bot', username };
+    this.bot = { id: Number(String(token).split(':')[0]), is_bot: true, first_name: 'Split bot', username, can_read_all_group_messages: false };
     this.chats = {};
     this.webhook = { url: '', pending: [], lastError: '', deliveries: [] };
     this.calls = [];
@@ -149,9 +151,26 @@ class FakeTelegram {
     this.offline = [];
   }
 
-  addChat(chat, memberIds) {
-    this.chats[chat.id] = { chat, members: new Set(memberIds || []), messages: [], nextId: 1 };
+  addChat(chat, memberIds, admins) {
+    this.chats[chat.id] = { chat, members: new Set(memberIds || []), admins: admins || [], messages: [], nextId: 1 };
     return this.chats[chat.id];
+  }
+
+  botIsAdmin(chatId) {
+    const rec = this.chats[String(chatId)];
+    return Boolean(rec && rec.admins.some((u) => u.id === this.bot.id));
+  }
+
+  // What Telegram sends a bot from a group: everything when it is an admin or Group
+  // Privacy is off; otherwise commands, @mentions, replies to it and service messages.
+  reachesBot(message) {
+    if (!message || !message.chat || message.chat.type === 'private') return true;
+    if (this.bot.can_read_all_group_messages || this.botIsAdmin(message.chat.id)) return true;
+    if (message.new_chat_members || message.left_chat_member || message.migrate_to_chat_id || message.migrate_from_chat_id) return true;
+    const text = message.text || message.caption || '';
+    if (/^\//.test(text)) return true;
+    if (new RegExp('@' + this.bot.username + '\\b', 'i').test(text)) return true;
+    return Boolean(message.reply_to_message && message.reply_to_message.from && message.reply_to_message.from.id === this.bot.id);
   }
 
   fail(code, description) {
@@ -253,11 +272,16 @@ class FakeTelegram {
       case 'getChatMember': {
         if (!chatRec) return this.fail(400, 'Bad Request: chat not found');
         const isIn = chatRec.members.has(Number(body.user_id)) || chatRec.members.has(String(body.user_id));
-        return { ok: true, result: { status: isIn ? 'member' : 'left', user: { id: Number(body.user_id) } } };
+        const isAdmin = (chatRec.admins || []).some((u) => String(u.id) === String(body.user_id));
+        return { ok: true, result: { status: isIn ? (isAdmin ? 'administrator' : 'member') : 'left', user: { id: Number(body.user_id) } } };
       }
       case 'getChatMemberCount': {
         if (!chatRec) return this.fail(400, 'Bad Request: chat not found');
         return { ok: true, result: chatRec.members.size };
+      }
+      case 'getChatAdministrators': {
+        if (!chatRec || (chatRec.chat.type !== 'private' && !chatRec.members.has(this.bot.id))) return this.fail(400, 'Bad Request: chat not found');
+        return { ok: true, result: chatRec.admins.map((u, i) => ({ status: i === 0 ? 'creator' : 'administrator', user: u })) };
       }
       case 'editMessageReplyMarkup': {
         if (!chatRec) return this.fail(400, 'Bad Request: chat not found');
@@ -445,6 +469,7 @@ function createGasWorld(opts) {
   function deliver(update) {
     update.update_id = update.update_id || telegram.nextUpdateId++;
     if (!telegram.webhook.url) throw new Error('No webhook set; Telegram would not deliver anything.');
+    if (update.message && !telegram.reachesBot(update.message)) return { status: 200, body: '', notSent: true };
     const r = callWebApp('POST', telegram.webhook.url, JSON.stringify(update));
     telegram.webhook.deliveries.push({ update_id: update.update_id, status: r.status });
     if (r.status < 200 || r.status > 299) {
@@ -512,14 +537,18 @@ function createGasWorld(opts) {
     };
   }
 
-  function addBotToGroup(chat, adder, memberIds) {
-    const rec = telegram.addChat(chat, (memberIds || []).concat([telegram.bot.id]));
+  // opts.admins: the group's admins (people), creator first; the adder by default.
+  // opts.asAdmin: the bot is added as an admin.
+  function addBotToGroup(chat, adder, memberIds, opts) {
+    opts = opts || {};
+    const admins = (opts.admins || [adder]).map((u) => u.from || u).concat(opts.asAdmin ? [telegram.bot] : []);
+    const rec = telegram.addChat(chat, (memberIds || []).concat([telegram.bot.id]), admins);
     const before = rec.messages.length;
     deliver({
       my_chat_member: {
         chat, from: adder.from, date: Math.floor(Date.now() / 1000),
         old_chat_member: { user: telegram.bot, status: 'left' },
-        new_chat_member: { user: telegram.bot, status: 'member' }
+        new_chat_member: { user: telegram.bot, status: opts.asAdmin ? 'administrator' : 'member' }
       }
     });
     deliver({ message: { message_id: 1, date: Math.floor(Date.now() / 1000), chat, from: adder.from, new_chat_members: [telegram.bot] } });

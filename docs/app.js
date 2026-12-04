@@ -1628,6 +1628,11 @@
     return state.members.map((m) => m.id);
   }
 
+  // Everyone still in the chat: people who left keep their balance but aren't split with.
+  function everyoneIds() {
+    return state.members.filter((m) => !m.left).map((m) => m.id);
+  }
+
   function newDraft(ex) {
     const ids = memberIds();
     const mine = me();
@@ -1635,7 +1640,7 @@
       return {
         id: '', desc: '', category: 'general', catAuto: true, currency: baseCur(), amount: '',
         payer: isMemberMe() ? mine : ids[0] || '', fromKitty: false, mode: 'equal',
-        included: ids.slice(), values: {}
+        included: everyoneIds(), values: {}
       };
     }
     const cur = ex.orig_currency || baseCur();
@@ -1949,7 +1954,7 @@
       status.textContent = r.ids ? `(${plural(r.ids.length, 'person', 'people')})` : r.status || '';
       if (r.error && !r.ids) status.classList.add('split-bad');
       allBtn.hidden = false;
-      const all = state.members.every((m) => d.included.indexOf(m.id) !== -1);
+      const all = everyoneIds().every((id) => d.included.indexOf(id) !== -1);
       allBtn.textContent = all ? 'None' : 'All';
     } else {
       allBtn.hidden = true;
@@ -2302,7 +2307,7 @@
     setIfIdle($('title-input'), s.title || '');
     const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
-      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? ' · not on Telegram' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
+      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? ' · not on Telegram' : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
       <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`).join('');
     const ml = $('member-list');
     const mhtml = members || '<p class="list-row row-sub-only">Nobody yet. People join when they message the group.</p>';
@@ -2759,8 +2764,8 @@
       paintSplitStatus();
     });
     $('split-all').addEventListener('click', () => {
-      const all = state.members.every((m) => draft.included.indexOf(m.id) !== -1);
-      draft.included = all ? [] : memberIds();
+      const all = everyoneIds().every((id) => draft.included.indexOf(id) !== -1);
+      draft.included = all ? [] : everyoneIds();
       haptic('select');
       paintSplit(true);
     });

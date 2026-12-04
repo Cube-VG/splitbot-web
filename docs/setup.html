@@ -104,6 +104,7 @@
             <li>Send a name people will see, like <em>Goa Trip Money</em>.</li>
             <li>Send a username that ends in <code>bot</code>, like <code>goa_money_bot</code>.</li>
             <li>BotFather replies with a <strong>token</strong> that looks like <code class="mono">7123456789:AAH4k…</code>. Keep that chat open; you paste the token in step 4.</li>
+            <li>Send <code>/setprivacy</code>, pick your bot, and tap <span class="ui">Disable</span>. Now your bot can add everyone who writes in your group, so nobody has to sign up. From messages not meant for it, the bot only notes who wrote, never what they wrote.</li>
           </ol>
           <div class="note" role="note">🔒 The token is the key to your bot. Only ever paste it into your own Sheet (step 4), never into a website or a chat.</div>
           <div class="field" style="margin-block: 0.75rem 0;">
@@ -210,7 +211,7 @@
         <div class="step-body" id="s5" hidden>
           <ol>
             <li>In your Telegram group: tap the group name → <span class="ui">Add members</span> → search for <span class="personal-bot">your bot</span>.</li>
-            <li>The bot posts an <span class="ui">I'm in ✋</span> button. Everyone taps it once.</li>
+            <li>The bot adds the group's admins straight away, then everyone else the moment they write anything. Nobody has to tap anything.</li>
             <li>Try it: send <code class="personal-example">@your_bot dinner 2400 I paid</code></li>
           </ol>
           <div class="chat-box" aria-label="Example">

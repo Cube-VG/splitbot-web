@@ -5,7 +5,6 @@ const assert = require('node:assert/strict');
 const { createGasWorld } = require('./gas-sim.js');
 
 const GROUP = { id: -1001234567890, type: 'supergroup', title: 'Gokarna' };
-const JOIN = "I'm in ✋";
 
 function connected(opts) {
   const w = createGasWorld(opts);
@@ -14,15 +13,14 @@ function connected(opts) {
   return { w, res };
 }
 
-// Bot added to "Gokarna", three friends tap the join button.
+// Bot added to "Gokarna", where all three friends are admins, so all three are in at once.
 function tripGroup(opts) {
   const { w } = connected(opts);
   const arjun = w.user(111, 'Arjun', 'Kapoor', 'arjun');
   const riya = w.user(222, 'Riya');
   const amit = w.user(333, 'Amit', 'K');
-  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333]);
+  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333], { admins: [arjun, riya, amit] });
   assert.equal(welcome.length, 1, 'one welcome message');
-  for (const u of [arjun, riya, amit]) u.tap(welcome[0], JOIN);
   return { w, arjun, riya, amit, welcome: welcome[0] };
 }
 
@@ -92,17 +90,148 @@ test('connect greets groups the bot was added to before it was connected', () =>
   assert.equal(res.ok, true);
   const msgs = w.telegram.chats[GROUP.id].messages;
   assert.equal(msgs.length, 1);
-  assert.match(msgs[0].text, /Tap "I'm in/);
-  assert.ok(allButtons(msgs[0]).some((b) => b.text === JOIN));
+  assert.match(msgs[0].text, /Everyone's in the splits: Arjun\./);
+  assert.equal(allButtons(msgs[0]).length, 0, 'nothing to tap');
 });
 
-test('adding the bot posts one welcome and joins update the list in place', () => {
-  const { w, welcome } = tripGroup();
-  assert.match(welcome.text, /Joined: .*Arjun.*Riya.*Amit/s);
-  assert.equal(w.telegram.chats[GROUP.id].messages.length, 1, 'joins edit the welcome instead of posting');
-  // Tapping again changes nothing and is not an error.
-  const again = w.user(222, 'Riya').tap(welcome, JOIN);
-  assert.equal(again.answered, true);
+test('adding the bot puts everyone it can see in the splits at once, with nothing to tap', () => {
+  const { w, arjun, welcome } = tripGroup();
+  assert.match(welcome.text, /Everyone's in the splits: Arjun Kapoor, Riya and Amit K\./);
+  assert.doesNotMatch(welcome.text, /I'm in|tap/i);
+  assert.equal(allButtons(welcome).length, 0);
+  assert.equal(w.telegram.chats[GROUP.id].messages.length, 1, 'one message');
+  const r = arjun.say(GROUP, '@SplitDemoBot dinner 3000 I paid');
+  assert.match(texts(r), /₹1,000/, 'split three ways without anyone tapping anything');
+  assert.doesNotMatch(texts(r), /haven't seen/);
+  // An "I'm in" button on a welcome from an older version still answers.
+  const old = w.user(222, 'Riya').press(welcome, 'join');
+  assert.equal(old.answered, true);
+  assertHealthy(w);
+});
+
+test("the person who adds the bot is in even when they aren't an admin; admins are in too", () => {
+  const { w } = connected();
+  const owner = w.user(100, 'Neha');
+  const arjun = w.user(111, 'Arjun');
+  const welcome = w.addBotToGroup(GROUP, arjun, [100, 111, 222], { admins: [owner] })[0];
+  assert.match(welcome.text, /In the splits so far: Arjun and Neha\./, welcome.text);
+  assert.match(welcome.text, /the 1 other person here/);
+  assert.match(welcome.text, /Make me an admin/, 'Group Privacy is on and the bot is no admin, so it says how to fix that');
+  assertHealthy(w);
+});
+
+test('people who join later are in at once; people who leave keep their balance but drop out of "everyone"', () => {
+  const { w, arjun, riya } = tripGroup();
+  const neha = w.user(444, 'Neha');
+  w.telegram.chats[GROUP.id].members.add(444);
+  arjun.send(GROUP, { new_chat_members: [neha.from] });
+  const four = arjun.say(GROUP, '@SplitDemoBot cab 400 I paid');
+  assert.match(texts(four), /₹100/, texts(four));
+
+  w.telegram.chats[GROUP.id].members.delete(222);
+  riya.send(GROUP, { left_chat_member: riya.from });
+  const three = arjun.say(GROUP, '@SplitDemoBot snacks 300 I paid');
+  assert.match(texts(three), /Arjun Kapoor, Amit K and Neha|₹100 each|3 people/, texts(three));
+  assert.doesNotMatch(texts(three), /Riya/);
+  const bal = arjun.say(GROUP, '@SplitDemoBot balances');
+  assert.match(texts(bal), /Riya/, 'Riya still owes for the cab');
+
+  // Coming back puts her back in.
+  w.telegram.chats[GROUP.id].members.add(222);
+  riya.send(GROUP, { new_chat_members: [riya.from] });
+  const four2 = arjun.say(GROUP, '@SplitDemoBot water 400 I paid');
+  assert.match(texts(four2), /₹100/, texts(four2));
+  assertHealthy(w);
+});
+
+test('with Group Privacy off, anyone who writes is added without the bot replying or keeping the text', () => {
+  const { w } = connected();
+  w.telegram.bot.can_read_all_group_messages = true;
+  const arjun = w.user(111, 'Arjun');
+  const riya = w.user(222, 'Riya');
+  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333])[0];
+  assert.match(welcome.text, /I'll add the other 2 people here the moment they write anything/);
+  assert.doesNotMatch(welcome.text, /admin/);
+  const chat = riya.say(GROUP, 'my secret plan for saturday');
+  assert.equal(chat.replies.length, 0, 'the bot stays quiet');
+  const log = w.scriptProps.getProperty('BOT_LOG') || '';
+  assert.doesNotMatch(log, /secret plan/, 'chatter is not written down');
+  assert.ok(!w.eventsSheetRows().some((row) => row.join(' ').includes('secret plan')));
+  const r = arjun.say(GROUP, '@SplitDemoBot dinner 1000 I paid');
+  assert.match(texts(r), /₹500/, texts(r));
+  assert.match(texts(r), /haven't seen 1 person here yet/, texts(r));
+  // A second message costs no Sheet read: the bot remembers it has seen her.
+  const rowsBefore = w.eventsSheetRows().length;
+  riya.say(GROUP, 'ok');
+  assert.equal(w.eventsSheetRows().length, rowsBefore);
+  assertHealthy(w);
+});
+
+test('with Group Privacy on, chatter never reaches the bot, and making it an admin fixes that', () => {
+  const { w } = connected();
+  const arjun = w.user(111, 'Arjun');
+  const riya = w.user(222, 'Riya');
+  const amit = w.user(333, 'Amit');
+  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333])[0];
+  assert.match(welcome.text, /Make me an admin \(every permission can stay off\)/);
+  riya.say(GROUP, 'hello');
+  const r = arjun.say(GROUP, '@SplitDemoBot split 3000 among all');
+  assert.match(texts(r), /haven't seen anyone else/, texts(r));
+  assert.match(texts(r), /Make me an admin/);
+  assert.equal(allButtons(r.replies[0]).length, 0, 'no button to tap');
+  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 0, 'nothing saved');
+
+  // Riya was made an admin meanwhile; then the bot is promoted.
+  w.telegram.chats[GROUP.id].admins.push(riya.from, w.telegram.bot);
+  const before = w.telegram.chats[GROUP.id].messages.length;
+  w.deliver({
+    my_chat_member: {
+      chat: GROUP, from: arjun.from, date: 1,
+      old_chat_member: { user: w.telegram.bot, status: 'member' },
+      new_chat_member: { user: w.telegram.bot, status: 'administrator' }
+    }
+  });
+  const after = w.telegram.chats[GROUP.id].messages.slice(before);
+  assert.equal(after.length, 1, 'no second welcome, just a thank-you');
+  assert.match(after[0].text, /Thanks! Now I'll add people to the splits the moment they write here/);
+  amit.say(GROUP, 'count me in');
+  const r2 = arjun.say(GROUP, '@SplitDemoBot dinner 3000 I paid');
+  assert.match(texts(r2), /₹1,000/, texts(r2));
+  assert.doesNotMatch(texts(r2), /haven't seen/);
+  assertHealthy(w);
+});
+
+test('other bots in the group are not counted as people the bot has not seen', () => {
+  const { w } = connected();
+  const arjun = w.user(111, 'Arjun');
+  const riya = w.user(222, 'Riya');
+  const other = { id: 9000, is_bot: true, first_name: 'Polls', username: 'PollBot' };
+  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 9000], { admins: [arjun, riya, other] })[0];
+  assert.match(welcome.text, /Everyone's in the splits: Arjun and Riya\./, welcome.text);
+  assertHealthy(w);
+});
+
+test('tapping any button, or opening a group link in a private chat, puts that person in', () => {
+  const { w } = connected();
+  const arjun = w.user(111, 'Arjun');
+  const riya = w.user(222, 'Riya');
+  const amit = w.user(333, 'Amit');
+  w.addBotToGroup(GROUP, arjun, [111, 222, 333]);
+  arjun.say(GROUP, '@SplitDemoBot add Mom');
+  const exp = arjun.say(GROUP, '@SplitDemoBot dinner 900 I paid');
+  assert.match(texts(exp), /₹450/, texts(exp));
+  riya.tap(exp.replies[0], 'Edit');
+  const dm = { id: 333, type: 'private', first_name: 'Amit' };
+  w.telegram.addChat(dm, [333, w.telegram.bot.id]);
+  const start = amit.say(dm, '/start g' + String(GROUP.id).replace('-', 'n'));
+  assert.doesNotMatch(texts(start), /can't find you/, texts(start));
+  const r = arjun.say(GROUP, '@SplitDemoBot taxi 1000 I paid');
+  assert.match(texts(r), /₹250/, texts(r));
+  // Someone not in the group gets a plain answer instead.
+  const stranger = w.user(999, 'Zed');
+  const zdm = { id: 999, type: 'private', first_name: 'Zed' };
+  w.telegram.addChat(zdm, [999, w.telegram.bot.id]);
+  assert.match(texts(stranger.say(zdm, '/start g' + String(GROUP.id).replace('-', 'n'))), /can't find you in that group/);
   assertHealthy(w);
 });
 
@@ -156,28 +285,14 @@ test('a phrase corpus parses into the right entries', () => {
   assertHealthy(w);
 });
 
-test('"split all" with only one person joined asks others to join first', () => {
+test('a split across "all" says who the bot has not seen yet', () => {
   const { w } = connected();
   const arjun = w.user(111, 'Arjun');
-  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333]);
-  arjun.tap(welcome[0], JOIN);
-  const r = arjun.say(GROUP, '@SplitDemoBot split 3000 among all');
-  assert.match(texts(r), /Only you have joined/);
-  assert.ok(allButtons(r.replies[0]).some((b) => b.text === JOIN));
-  assert.equal(w.eventsSheetRows().filter((row) => row.includes('expense')).length, 0, 'nothing saved');
-  assertHealthy(w);
-});
-
-test('a split across "all" notes chat members who have not joined', () => {
-  const { w } = connected();
-  const arjun = w.user(111, 'Arjun');
-  const riya = w.user(222, 'Riya');
-  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333, 444]);
-  arjun.tap(welcome[0], JOIN);
-  riya.tap(welcome[0], JOIN);
+  w.addBotToGroup(GROUP, arjun, [111, 222, 333, 444], { admins: [arjun, w.user(222, 'Riya')] });
   const r = arjun.say(GROUP, '@SplitDemoBot dinner 3000 split all');
   assert.match(texts(r), /₹1,500/);
-  assert.match(texts(r), /2 (more )?(people|members)|haven't joined|not joined/i, texts(r));
+  assert.match(texts(r), /haven't seen 2 people here yet, so this split leaves them out/, texts(r));
+  assert.match(texts(r), /tap Undo and send it again/);
   assertHealthy(w);
 });
 
@@ -285,9 +400,7 @@ test('a group upgraded to a supergroup keeps its balances', () => {
   const small = { id: -4001, type: 'group', title: 'Gokarna' };
   const arjun = w.user(111, 'Arjun');
   const riya = w.user(222, 'Riya');
-  const welcome = w.addBotToGroup(small, arjun, [111, 222]);
-  arjun.tap(welcome[0], JOIN);
-  riya.tap(welcome[0], JOIN);
+  w.addBotToGroup(small, arjun, [111, 222], { admins: [arjun, riya] });
   arjun.say(small, '@SplitDemoBot dinner 2000 I paid split all');
   w.telegram.addChat(GROUP, [111, 222, w.telegram.bot.id]);
   arjun.send(small, { migrate_to_chat_id: GROUP.id });
@@ -324,7 +437,7 @@ test('a private /start and a bare mention both get a helpful answer', () => {
   assert.ok(arjun.say(dm, '/help').replies.length >= 1);
   const { w: w2, arjun: s2 } = tripGroup();
   const r = s2.say(GROUP, '@SplitDemoBot');
-  assert.match(texts(r), /I'm in|Joined/);
+  assert.match(texts(r), /Everyone's in the splits/);
   assertHealthy(w);
   assertHealthy(w2);
 });
@@ -453,11 +566,11 @@ test('📊 Open in a group leads to a signed Mini App that can read the group', 
   assert.notEqual(body._status, 401, api.body.slice(0, 200));
   assert.ok(JSON.stringify(body).includes('Riya'), 'state includes the group members');
 
-  // Someone who never joined is turned away in the private chat.
+  // Someone who isn't in the group is turned away in the private chat.
   const stranger = w.user(999, 'Stranger');
   w.telegram.addChat({ id: 999, type: 'private', first_name: 'Stranger' }, [999, w.telegram.bot.id]);
   const no = stranger.say({ id: 999, type: 'private', first_name: 'Stranger' }, '/start ' + startPayload);
-  assert.match(texts(no), /haven't joined/);
+  assert.match(texts(no), /can't find you in that group/);
   assertHealthy(w);
 });
 
@@ -563,9 +676,7 @@ function aiGroup(aiOpts, keys) {
   }, keys));
   const arjun = w.user(111, 'Arjun', 'Kapoor');
   const riya = w.user(222, 'Riya');
-  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222]);
-  arjun.tap(welcome[0], JOIN);
-  riya.tap(welcome[0], JOIN);
+  w.addBotToGroup(GROUP, arjun, [111, 222], { admins: [arjun, riya] });
   return { w, res, arjun, riya };
 }
 
@@ -896,7 +1007,7 @@ test("a stranger's new group waits for the owner's Allow, with no AI and nothing
   const first = w.addBotToGroup(TRIP, rahul, [700, 701]);
   assert.equal(first.length, 1);
   assert.match(first[0].text, /owner's OK/);
-  assert.equal(allButtons(first[0]).length, 0, 'no join button before approval');
+  assert.equal(allButtons(first[0]).length, 0, 'no buttons before approval');
   const ask = lastDm(w, owner);
   assert.match(ask.text, /Goa boys/);
   assert.match(ask.text, /Rahul \(@rahul\)/);
@@ -917,8 +1028,7 @@ test("a stranger's new group waits for the owner's Allow, with no AI and nothing
   assert.match(ask.text, /Allowed "Goa boys"/);
   assert.equal(allButtons(ask).length, 0, 'buttons go once decided');
   const welcome = w.telegram.botMessages(TRIP.id).slice(-1)[0];
-  assert.match(welcome.text, /Tap "I'm in/);
-  rahul.tap(welcome, JOIN);
+  assert.match(welcome.text, /In the splits so far: Rahul\./, 'the person who added the bot is in');
   const added = rahul.say(TRIP, VEG);
   assert.match(texts(added), /₹840/, texts(added));
   assert.ok(groqChats(w) > aiBefore, 'AI works once allowed');
@@ -957,7 +1067,7 @@ test('groups already in use keep working, and groups the owner adds need no appr
   const owner = w.user(500, 'Arjun', 'Kapoor', 'arjun_kapoor');
   const mine = w.addBotToGroup(TRIP, owner, [500, 222]);
   assert.equal(mine.length, 1);
-  assert.match(mine[0].text, /Tap "I'm in/);
+  assert.match(mine[0].text, /In the splits so far: Arjun Kapoor\./);
   assert.equal(w.scriptProps.getProperty('OWNER_ID'), '500', 'owner learned from the group add');
   assertHealthy(w);
 });
@@ -1000,8 +1110,7 @@ test('strangers get nothing in a private chat; members of allowed groups do', ()
   const { w, owner, rahul } = lockedWorld();
   startDm(w, owner);
   const riya = w.user(222, 'Riya');
-  const welcome = w.addBotToGroup(TRIP, owner, [500, 222]);
-  riya.tap(welcome[0], JOIN);
+  w.addBotToGroup(TRIP, owner, [500, 222], { admins: [owner, riya] });
 
   const stranger = startDm(w, rahul);
   assert.match(texts(stranger), /my owner approves each new group/);
@@ -1071,7 +1180,7 @@ test('AI naming only my 20% gives the other 80% to everyone else', () => {
 });
 
 // ---- AI reads what the parser can't, answers questions, looks prices up ----------------
-// The organiser's group from the screenshots: Arjun Kapoor, Charan, and Riya who has not joined.
+// The organiser's group from the screenshots: Arjun Kapoor and Charan.
 function charanGroup(aiOpts, keys) {
   const w = createGasWorld(aiOpts);
   const res = w.ctx.connectBotConfig(Object.assign({
@@ -1081,9 +1190,7 @@ function charanGroup(aiOpts, keys) {
   assert.equal(res.ok, true, JSON.stringify(res));
   const arjun = w.user(111, 'Arjun', 'Kapoor', 'arjun_kapoor');
   const charan = w.user(222, 'Charan');
-  const welcome = w.addBotToGroup(GROUP, arjun, [111, 222]);
-  arjun.tap(welcome[0], JOIN);
-  charan.tap(welcome[0], JOIN);
+  w.addBotToGroup(GROUP, arjun, [111, 222], { admins: [arjun, charan] });
   return { w, arjun, charan };
 }
 const expenseRows = (w) => w.eventsSheetRows().filter((row) => row.includes('expense')).length;
@@ -1268,4 +1375,20 @@ test('/help shows the AI examples only when AI is on', () => {
   assert.match(on, /✨ AI is on.*\n.*\n.*Colombo Marriott.*\nPrices I look up are only saved after you tap ✅ Save\./s);
   const off = tripGroup();
   assert.doesNotMatch(texts(off.arjun.say(GROUP, '/help')), /AI is on/);
+});
+
+test('admins appointed later, and admins of groups from older versions, are picked up when someone next talks to the bot', () => {
+  const { w } = connected();
+  const arjun = w.user(111, 'Arjun');
+  const riya = w.user(222, 'Riya');
+  w.addBotToGroup(GROUP, arjun, [111, 222]);
+  w.telegram.chats[GROUP.id].admins.push(riya.from);
+  arjun.say(GROUP, '@SplitDemoBot balances');
+  const riyaIn = () => w.eventsSheetRows().some((row) => row.includes('member_join') && row.join(' ').includes('"Riya"'));
+  assert.equal(riyaIn(), false, 'the admin list is checked at most every 6 hours');
+  w.cache.remove('adm_' + GROUP.id);
+  const r = arjun.say(GROUP, '@SplitDemoBot dinner 1000 I paid');
+  assert.match(texts(r), /₹500/, texts(r));
+  assert.ok(riyaIn());
+  assertHealthy(w);
 });

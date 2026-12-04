@@ -245,3 +245,19 @@ test('bill claims are idempotent with explicit claimed flag; settings are whitel
   assert.equal(post(store, '101', 'nope', {}).status, 400);
   assert.equal(Api.handlePost('{not json', store, http).status, 400);
 });
+
+test('a group member who opens the app is in its splits; someone who left is out of new default splits', () => {
+  const store = makeStore();
+  const opened = Api.handleGet({ action: 'state', group: GID, initData: initDataFor('777') }, store, http);
+  assert.equal(opened.status, 200);
+  const me = opened.body.members.find((m) => m.id === '777');
+  assert.ok(me, 'the person who opened the app is a member now');
+  assert.equal(me.name, 'U777');
+  assert.equal(me.left, false);
+
+  store.appendEvent({ group_id: GID, type: 'member_update', actor_id: '777', payload: { id: '777', left: true } });
+  const res = post(store, '101', 'add_expense', { desc: 'Chai', amount: 100, payer_id: '101' });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const ex = res.body.expenses.find((e) => e.desc === 'Chai');
+  assert.ok(ex && !('777' in ex.shares), 'left members are not in a split by default');
+});

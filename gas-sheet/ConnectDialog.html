@@ -231,6 +231,9 @@
             if (res.owner_username && !res.owner_linked) {
               aiParts.push('So new groups can ask you first: open @' + res.bot_username + ' in Telegram as @' + res.owner_username + ' and tap Start.');
             }
+            if (res.reads_all === false) {
+              aiParts.push('So I can add everyone who writes in your group: in @BotFather send /setprivacy, pick @' + res.bot_username + ', and tap Disable. Do it before adding me to the group.');
+            }
             const aiNote = aiParts.length ? ' ' + aiParts.join(' ') : '';
             if (res.warnings && res.warnings.length) {
               return showStatus(false, 'Connected @' + res.bot_username + ', but: ' + res.warnings.join(' ') + aiNote, res.webhook_url || '');
