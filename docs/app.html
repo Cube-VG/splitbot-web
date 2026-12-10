@@ -39,6 +39,18 @@
         }
       } catch (e) {}
       d.setAttribute('data-scheme', scheme);
+      try {
+        // Arriving from the Groups screen: the group slides in instead of cutting in.
+        if (sessionStorage.getItem('splitbot_arrive')) {
+          sessionStorage.removeItem('splitbot_arrive');
+          d.classList.add('arrive');
+        }
+        // A new launch of the home-screen app starts on Groups: keep the group underneath out
+        // of sight until app.js has put that screen up, so it never flashes.
+        if (!sessionStorage.getItem('splitbot_launch') && (navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches))) {
+          d.classList.add('fresh');
+        }
+      } catch (e) {}
     })();
   </script>
   <link rel="stylesheet" href="styles.css">
@@ -99,6 +111,7 @@
 
   <main id="app" class="app" aria-busy="true">
     <header class="hero">
+      <button id="groups-btn" type="button" class="hero-back" hidden><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg>Groups</button>
       <div class="hero-top">
         <div id="group-tile" class="group-tile sk" aria-hidden="true"></div>
         <div class="hero-titles">
@@ -413,6 +426,16 @@
     </div>
   </dialog>
 
+  <!-- GROUPS: every group this person has; the first screen of the home-screen app -->
+  <dialog id="sheet-groups" class="screen alt" data-enter="left" aria-labelledby="groups-title">
+    <div class="sheet-body groups-body">
+      <h2 id="groups-title" class="groups-title" tabindex="-1" autofocus>Groups</h2>
+      <section id="groups-total" class="groups-total" aria-label="Your balance across all groups"></section>
+      <div id="groups-list" class="groups-list"></div>
+      <p class="hint foot-note">Add SplitBot to another Telegram group and it shows up here.</p>
+    </div>
+  </dialog>
+
   <!-- ACTIVITY: the group's permanent record -->
   <dialog id="sheet-activity" class="screen alt" aria-labelledby="activity-title">
     <header class="sheet-head">
@@ -521,11 +544,6 @@
           <p id="settings-sync" class="hint"></p>
           <button id="install-btn" type="button" class="btn tonal block"><svg class="ic sm"><use href="#i-phone"/></svg>Add to home screen</button>
         </div>
-      </section>
-
-      <section class="group-section" aria-labelledby="set-cross-h">
-        <h3 id="set-cross-h" class="section-title">You across all groups</h3>
-        <div id="cross-group-list" class="list"></div>
       </section>
 
       <p id="settings-about" class="hint foot-note"></p>

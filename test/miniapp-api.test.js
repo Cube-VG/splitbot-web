@@ -157,14 +157,37 @@ test('every state field docs/app.js reads is present in the API payload', () => 
   assert.ok(Array.isArray(payload.payments) && payload.payments[0].event_id);
 });
 
-test('cross_group only exposes the caller, not every user of every group', () => {
+test('my_groups lists every group the caller is in with only their own balance', () => {
   const store = makeStore();
   store.appendEvent({ group_id: '-200', type: 'member_join', actor_id: '900', payload: { id: '900', name: 'Stranger' } });
   store.appendEvent({ group_id: '-200', type: 'member_join', actor_id: '101', payload: { id: '101', name: 'Rahul' } });
-  store.appendEvent({ group_id: '-200', type: 'expense', actor_id: '900', payload: { desc: 'Rent', amount_paise: 100000, payer_id: '900', shares: { 900: 50000, 101: 50000 } } });
+  store.appendEvent({ group_id: '-200', type: 'group_settings', actor_id: '900', payload: { title: 'Flat 4B' } });
+  store.appendEvent({ group_id: '-200', type: 'expense', actor_id: '900', ts: Date.now() + 1000, payload: { desc: 'Rent', amount_paise: 100000, payer_id: '900', shares: { 900: 50000, 101: 50000 } } });
+  // A group the caller is not in, one they joined with no expenses yet, one they left with nothing open.
+  store.appendEvent({ group_id: '-300', type: 'member_join', actor_id: '900', payload: { id: '900', name: 'Stranger' } });
+  store.appendEvent({ group_id: '-400', type: 'member_join', actor_id: '101', payload: { id: '101', name: 'Rahul' } });
+  store.appendEvent({ group_id: '-500', type: 'member_join', actor_id: '101', payload: { id: '101', name: 'Rahul' } });
+  store.appendEvent({ group_id: '-500', type: 'member_update', actor_id: 'bot', payload: { id: '101', left: true } });
   const res = Api.handleGet({ group: GID, initData: initDataFor(101) }, store, http);
-  assert.deepEqual(Object.keys(res.body.cross_group), ['101']);
-  assert.equal(res.body.cross_group['101'].groups.length, 2);
+  const mine = res.body.my_groups;
+  assert.deepEqual(mine.map((g) => g.group_id).sort(), ['-200', '-400', GID].sort());
+  assert.equal(mine[0].group_id, '-200', 'newest activity first');
+  const flat = mine.find((g) => g.group_id === '-200');
+  assert.deepEqual(flat, { group_id: '-200', title: 'Flat 4B', currency: 'INR', net_paise: -50000, people: 2, last_ts: flat.last_ts, rev: flat.rev });
+  // rev moves only for the group that got a new row.
+  const goaRev = mine.find((g) => g.group_id === GID).rev;
+  store.appendEvent({ group_id: '-200', type: 'expense', actor_id: '900', payload: { desc: 'Wifi', amount_paise: 60000, payer_id: '900', shares: { 900: 30000, 101: 30000 } } });
+  const after = Api.buildGroupPayload(store, GID, '101').my_groups;
+  assert.notEqual(after.find((g) => g.group_id === '-200').rev, flat.rev);
+  assert.equal(after.find((g) => g.group_id === GID).rev, goaRev);
+  // A row changed by hand in the Sheet moves every group's rev, so phones fetch them again.
+  store.props.set('EVENTS_EDITED', '1765400000000');
+  assert.notEqual(Api.buildGroupPayload(store, GID, '101').my_groups.find((g) => g.group_id === GID).rev, goaRev);
+  assert.equal(mine.find((g) => g.group_id === GID).net_paise, Math.round(res.body.totals['101'].net));
+  assert.ok(!('cross_group' in res.body));
+  // The stranger sees their groups, not the caller's.
+  const other = Api.buildGroupPayload(store, '-200', '900').my_groups;
+  assert.deepEqual(other.map((g) => g.group_id).sort(), ['-200', '-300']);
 });
 
 test('auth: tampered, expired and wrong-bot initData are rejected', () => {

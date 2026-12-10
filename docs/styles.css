@@ -973,3 +973,71 @@ dialog.screen:not(.alt) .list { border-radius: 0; }
 .act-row .row-title, .act-row .row-sub { white-space: normal; }
 .act-row.del .row-title { color: var(--danger); }
 .activity-more { display: block; margin: 16px auto 0; }
+
+/* Groups: every group in one place, the first screen of the home-screen app */
+.hero-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-block-size: 40px;
+  margin: -8px 0 4px -10px;
+  padding: 0 12px 0 4px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--accent-text);
+  font-size: 16px;
+  font-weight: 500;
+}
+.miniapp .hero-back { color: var(--accent-text); }
+.hero-back .ic { inline-size: 22px; block-size: 22px; }
+.hero-back:active { opacity: 0.5; }
+dialog.screen[data-enter="left"] { box-shadow: 8px 0 24px rgb(0 0 0 / 0.08); }
+.groups-body { padding: 0 16px calc(24px + var(--safe-bottom)); }
+.groups-title { font-size: 34px; line-height: 41px; font-weight: 750; letter-spacing: -0.022em; padding: 24px 4px 16px; outline: 0; }
+.groups-total {
+  padding: 20px;
+  border-radius: 22px;
+  color: #fff;
+  background: linear-gradient(135deg, #2b2875 0%, #5753d6 100%);
+  box-shadow: 0 10px 28px rgb(64 60 180 / 0.26);
+}
+:root[data-scheme="dark"] .groups-total { box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08); }
+.gt-label { font-size: 14px; line-height: 20px; font-weight: 550; opacity: 0.84; }
+.gt-amt { font-size: 40px; line-height: 46px; font-weight: 750; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; margin-block-start: 2px; overflow-wrap: anywhere; }
+.gt-amt.words { font-size: 30px; line-height: 38px; letter-spacing: -0.02em; }
+.gt-line { font-size: 20px; line-height: 28px; font-weight: 500; margin-block-start: 2px; }
+.gt-line strong { font-weight: 750; font-variant-numeric: tabular-nums; }
+.gt-sub { font-size: 13px; line-height: 18px; opacity: 0.74; margin-block-start: 10px; }
+.gt-split { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-block-start: 14px; }
+.gt-split p { display: grid; gap: 1px; padding: 10px 12px; border-radius: 14px; background: rgb(255 255 255 / 0.13); min-inline-size: 0; }
+.gt-split span { font-size: 12px; line-height: 16px; opacity: 0.82; }
+.gt-split strong { font-size: 17px; line-height: 22px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.groups-list { display: grid; gap: 10px; margin-block-start: 20px; }
+.g-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  inline-size: 100%;
+  min-block-size: 76px;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--section);
+  text-align: start;
+  transition: transform 0.12s ease-out, background-color 0.12s ease-out;
+}
+.miniapp .g-row:active { transform: scale(0.98); background: color-mix(in srgb, var(--section) 90%, var(--text)); }
+.group-tile.sm { inline-size: 48px; block-size: 48px; border-radius: 14px; font-size: 18px; }
+.group-tile.sm.emoji { font-size: 26px; }
+.g-row .row-title { font-size: 17px; font-weight: 600; }
+.g-row .row-sub { margin-block-start: 1px; }
+.g-row .row-end .lbl { font-size: 12px; line-height: 16px; color: var(--muted); }
+.g-row .row-end .amt { font-size: 17px; line-height: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+/* Arriving in a group from the Groups screen (the list left to the left, so this comes from the right). */
+@media (prefers-reduced-motion: no-preference) {
+  html.arrive .app { animation: arrive 0.24s cubic-bezier(0.2, 0.8, 0.2, 1); }
+}
+@keyframes arrive { from { opacity: 0; transform: translate3d(28px, 0, 0); } }
+html.fresh .app, html.fresh .fab { visibility: hidden; }
+.gt-split + .gt-sub { margin-block-start: 12px; }

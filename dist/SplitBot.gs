@@ -1068,6 +1068,55 @@ var Ledger = (function () {
     return byPerson;
   }
 
+  // Every group this person is in, newest activity first, for the app's Groups screen.
+  // Only their own balance in each: nobody else's numbers leave their group.
+  // `rev` changes whenever the group gets a new row, so a phone knows which of its saved
+  // groups to fetch again. `current` is an already-reduced state, so the open group is
+  // not folded twice.
+  function myGroups(events, personId, current) {
+    var pid = String(personId || '');
+    var out = [];
+    if (!pid) return out;
+    var rows = {};
+    var order = [];
+    for (var i = 0; i < events.length; i++) {
+      var id = events[i] && events[i].group_id ? String(events[i].group_id) : '';
+      if (!id) continue;
+      if (!rows[id]) {
+        rows[id] = { n: 0, last: '' };
+        order.push(id);
+      }
+      rows[id].n++;
+      rows[id].last = String(events[i].event_id || '');
+    }
+    for (var g = 0; g < order.length; g++) {
+      var gid = order[g];
+      var st = current && current.group_id === gid ? current : reduceGroup(events, gid);
+      var mem = st.members[pid];
+      if (!mem) continue;
+      var t = totals(st)[pid];
+      var net = t ? Math.round(t.net) : 0;
+      // Someone who left stays listed only while money is still open.
+      if (mem.left && net === 0) continue;
+      var people = 0;
+      for (var m = 0; m < st.memberOrder.length; m++) {
+        if (!st.members[st.memberOrder[m]].left) people++;
+      }
+      var last = st.activity[st.activity.length - 1];
+      out.push({
+        group_id: gid,
+        title: st.settings.title || '',
+        currency: st.settings.base_currency || 'INR',
+        net_paise: net,
+        people: people,
+        last_ts: last ? Number(last.ts) || 0 : 0,
+        rev: rows[gid].n + ':' + rows[gid].last
+      });
+    }
+    out.sort(function (a, b) { return b.last_ts - a.last_ts; });
+    return out;
+  }
+
   return {
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     reduceGroup: reduceGroup,
@@ -1078,7 +1127,8 @@ var Ledger = (function () {
     activeMembersForDay: activeMembersForDay,
     linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
-    crossGroupTotals: crossGroupTotals
+    crossGroupTotals: crossGroupTotals,
+    myGroups: myGroups
   };
 })();
 
@@ -6733,6 +6783,15 @@ var Api = (function () {
     if (Bot.ensureInGroup(store, st, groupId, user, tg) && store.rebuildTabs) store.rebuildTabs();
   }
 
+  // A row changed by hand in the Sheet changes no row count, so the mark left by that edit is
+  // part of every group's rev: phones then fetch their saved groups again.
+  function myGroups(store, allEvents, actorKey, state) {
+    var edited = store.props.get('EVENTS_EDITED') || '';
+    var list = Ledger.myGroups(allEvents, actorKey, state);
+    if (edited) list.forEach(function (g) { g.rev += ':' + edited; });
+    return list;
+  }
+
   function buildGroupPayload(store, groupId, actorId) {
     var allEvents = store.listEvents();
     var state = Ledger.reduceGroup(allEvents, groupId);
@@ -6744,12 +6803,7 @@ var Api = (function () {
       whyMap[p.from + '->' + p.to] = Simplify.explainPayment(p, state);
     });
 
-    // Only the caller's own cross-group totals: other people's balances in
-    // groups the caller is not part of must not leak through this endpoint.
     var actorKey = String(actorId || '');
-    var allCross = Ledger.crossGroupTotals(allEvents);
-    var crossGroup = {};
-    if (actorKey && allCross[actorKey]) crossGroup[actorKey] = allCross[actorKey];
 
     return {
       ok: true,
@@ -6768,7 +6822,8 @@ var Api = (function () {
       bills: Object.keys(state.billsById).map(function (id) { return state.billsById[id]; }),
       recurring: Object.keys(state.recurringById).map(function (id) { return state.recurringById[id]; }),
       report: ImportExport.buildSummaryReport(state),
-      cross_group: crossGroup,
+      // The caller's own groups and their own balance in each, nothing about other people.
+      my_groups: myGroups(store, allEvents, actorKey, state),
       pay_page_url: store.props.get('PAY_PAGE_URL'),
       version: store.version ? store.version() : ''
     };
@@ -7044,7 +7099,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.6.0-7874b47';
+var LIB_VERSION = '4.7.0-63c1129';
 
 function getVersion() {
   return LIB_VERSION;

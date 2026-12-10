@@ -1111,10 +1111,27 @@ def main():
             wait_row_gone(page, "Ice cream")
             page.click("#settings-btn")
             wait_open(page, "#sheet-settings")
-            assert "Flat 4B" in text(page, "#cross-group-list")
             assert "Demo mode" in text(page, "#settings-about")
             page.keyboard.press("Escape")
             wait_closed(page, "#sheet-settings")
+            # The demo has two groups: the Groups screen totals them and switches between them.
+            page.click("#groups-btn")
+            wait_open(page, "#sheet-groups")
+            assert "Overall, you are owed" in text(page, "#groups-total") and "across 2 groups" in text(page, "#groups-total")
+            assert page.locator("#groups-list .g-row").count() == 2
+            assert_no_overflow(page, "groups")
+            page.screenshot(path=str(STATES / "groups-demo.png"))
+            page.click('#groups-list .g-row:has-text("Flat 4B")')
+            wait_text(page, "#group-title", "Flat 4B")
+            wait_text(page, "#summary", "You are owed")
+            assert "group=flat_demo" in page.url, page.url
+            page.click("#groups-btn")
+            wait_open(page, "#sheet-groups")
+            page.click('#groups-list .g-row:has-text("Flat 4B")')  # the group already open: just closes the list
+            wait_closed(page, "#sheet-groups")
+            page.click("#groups-btn")
+            page.click('#groups-list .g-row:has-text("Goa")')
+            wait_text(page, "#group-title", "Goa")
             ctx.close()
 
             # Plain browser with no parameters at all is the demo too.
@@ -1228,6 +1245,112 @@ def main():
             bus = [e for e in st["expenses"] if e["desc"] == "Bus to Panjim"]
             assert len(bus) == 1 and bus[0]["actor_id"] == "102", bus
             page.screenshot(path=str(STATES / "home-screen-app.png"))
+            ctx.close()
+
+            # ---------------- 13. One app for every group: Groups screen, switching, offline ----------------
+            FLAT_GID = "-100888"
+            has_copy = "Object.keys(localStorage).some((k) => k.startsWith('splitbot_cache_v1:') && k.includes('|%s|'))"
+            flat_state = lambda: json.loads(urllib.request.urlopen(  # noqa: E731
+                api + "?" + urllib.parse.urlencode({"action": "state", "group": FLAT_GID, "initData": init_riya})).read())
+
+            # A second group: opening it puts Riya in; one expense gives it some activity.
+            ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME})
+            page = track(ctx.new_page(), "groups-telegram")
+            page.goto(f"{page_base}/app.html?api={api}&group={FLAT_GID}")
+            page.wait_for_selector(".feed-empty")
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Wifi")
+            page.fill("#exp-amount", "1200")
+            tg_main(page)
+            wait_row_saved(page, "Wifi")
+            # From Telegram the app opens in the group it was opened from, with a way to the others.
+            page.goto(f"{page_base}/app.html?api={api}#tgWebAppStartParam=gn100999_r&tgWebAppVersion=8.0")
+            wait_open(page, "#sheet-totals")
+            tg_back(page)
+            wait_closed(page, "#sheet-totals")
+            assert not page.is_visible("#sheet-groups")
+            page.wait_for_selector("#groups-btn:visible")
+            # The other groups are copied to the phone in the background, so they open at once.
+            poll(page, lambda: page.evaluate(has_copy % FLAT_GID), timeout=15)
+            page.click("#groups-btn")
+            wait_open(page, "#sheet-groups")
+            wait_text(page, "#groups-total", "Overall")
+            goa_row = page.locator('#groups-list .g-row:has-text("Goa")')
+            assert "5 people" in goa_row.text_content() and "you are owed" in goa_row.text_content(), goa_row.text_content()
+            assert page.locator("#groups-list .g-row").count() >= 2
+            flat_row = page.locator(f'#groups-list .g-row[data-group="{FLAT_GID}"]')
+            assert "1 person" in flat_row.text_content() and "settled up" in flat_row.text_content(), flat_row.text_content()
+            assert_no_overflow(page, "groups (telegram)")
+            page.screenshot(path=str(STATES / "groups.png"))
+            tg_back(page)
+            wait_closed(page, "#sheet-groups")
+            page.click("#groups-btn")
+            # Nobody changed that group since its copy was saved: the server only says "nothing new".
+            answers = []
+            page.on("response", lambda r: answers.append(r) if r.status == 200 and "/echo" in r.url else None)
+            flat_row.click()
+            wait_row_saved(page, "Wifi")
+            poll(page, lambda: len(answers) > 0)
+            assert answers[0].json().get("same") is True, answers[0].text()[:200]
+            assert f"group={FLAT_GID}" in page.url, page.url
+            # The link Telegram opened the app with (the totals screen) is not replayed in the new group.
+            page.wait_for_timeout(300)
+            assert not page.is_visible("#sheet-totals")
+            page.click("#groups-btn")
+            page.click('#groups-list .g-row:has-text("Goa")')
+            wait_text(page, "#summary", "overall")
+            assert not page.is_visible("#sheet-totals")
+            ctx.close()
+
+            # The home-screen app starts on Groups, opens any group with no internet, and whichever
+            # group is open sends what waited in the others.
+            ctx = new_context(sw=True)
+            ctx.add_init_script("Object.defineProperty(navigator, 'standalone', { get: () => true });")
+            page = track(ctx.new_page(), "groups-home", expect_fail=True)
+            page.goto(home.replace("#install", ""))
+            wait_text(page, "#summary", "overall")
+            assert not page.is_visible("#sheet-groups"), "first ever open: the list of groups is not known yet"
+            poll(page, lambda: shell_cached(page), timeout=15)
+            poll(page, lambda: page.evaluate(has_copy % FLAT_GID), timeout=15)
+            # A reload is the same launch (the phone bringing the app back): it stays in the group.
+            page.reload()
+            wait_text(page, "#summary", "overall")
+            assert not page.is_visible("#sheet-groups")
+            # Opened again from the home screen: a new launch starts on Groups.
+            page.close()
+            page = track(ctx.new_page(), "groups-home", expect_fail=True)
+            page.goto(home.replace("#install", ""))
+            wait_open(page, "#sheet-groups")
+            page.screenshot(path=str(STATES / "groups-home.png"))
+            ctx.set_offline(True)
+            page.click(f'#groups-list .g-row[data-group="{FLAT_GID}"]')
+            wait_text(page, "#group-title", "Your group")
+            assert feed_row(page, "Wifi").count() == 1
+            assert not page.is_visible("#sheet-groups")
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Milk")
+            page.fill("#exp-amount", "60")
+            page.click("#exp-save")
+            wait_closed(page, "#sheet-expense")
+            assert "Not sent yet" in feed_row(page, "Milk").text_content()
+            page.click("#groups-btn")
+            wait_text(page, f'#groups-list .g-row[data-group="{FLAT_GID}"]', "1 not sent yet")
+            page.click('#groups-list .g-row:has-text("Goa")')
+            wait_text(page, "#group-title", "Goa")
+            page.click("#groups-btn")
+            wait_text(page, f'#groups-list .g-row[data-group="{FLAT_GID}"]', "1 not sent yet")
+            page.screenshot(path=str(STATES / "groups-waiting.png"))
+            assert not any(e["desc"] == "Milk" for e in flat_state()["expenses"])
+            ctx.set_offline(False)
+            wait_text(page, "#toast", "A waiting change in another group was sent")
+            assert len([e for e in flat_state()["expenses"] if e["desc"] == "Milk"]) == 1
+            poll(page, lambda: "not sent yet" not in page.locator(f'#groups-list .g-row[data-group="{FLAT_GID}"]').text_content(), timeout=10)
+            # Its fresh copy is fetched again, so the group opens with the expense saved.
+            page.click(f'#groups-list .g-row[data-group="{FLAT_GID}"]')
+            wait_row_saved(page, "Milk")
+            assert len([e for e in flat_state()["expenses"] if e["desc"] == "Milk"]) == 1
             ctx.close()
 
             # telegram.org never answers: the app still opens (it no longer waits for that script).

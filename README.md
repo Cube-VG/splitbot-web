@@ -45,6 +45,8 @@ Stuck? **Split → Check Bot Status** in the Sheet fixes what it can and tells y
 
 **Activity.** Tap **Activity** in the app to see everything anyone did in the group, newest first: who added, edited (old → new), deleted or brought back an expense, payments, and people joining or leaving. Lines can't be edited or deleted from the app or the bot, so a deleted expense stays on record.
 
+**All your groups in one app.** The home-screen app starts on **Groups**: your total across every group, then each group with what you owe or are owed. Tap one to open it; **‹ Groups** at the top of a group takes you back. Every group is kept on your phone, so each opens at once and works with no internet, and an expense that waited offline in one group is sent while any group is open. From Telegram the app still opens in the group you tapped. (Groups on someone else's SplitBot, with a different Sheet, are a separate app.)
+
 **Fast.** The app opens from what's on your phone at once. It then asks the server only "anything new?": an unchanged group answers in a few bytes, without reading the Sheet. While the app is open, others' changes appear within about 20 seconds.
 
 Everything is free. There is no Pro tier.

@@ -67,7 +67,9 @@
     if (h.has('report')) return { report: true };
     return null;
   }
-  let pendingRoute = routeFromUrl() || (start && start.route) || null;
+  // Telegram's own link carries the group in its start value only; a group in the address means
+  // the person switched groups in the app, so the screen that link asked for is not opened again.
+  let pendingRoute = routeFromUrl() || (start && !params.get('group') && start.route) || null;
 
   // ---------------------------------------------------------------- Formatting
 
@@ -580,12 +582,40 @@
 
   // ---------------------------------------------------------------- Demo store (static pages, no server)
 
-  const DEMO_KEY = 'splitbot_demo_v5_' + groupId;
-  function makeDemoSeed() {
-    const now = Date.now();
+  const demoKey = (gid) => 'splitbot_demo_v5_' + gid;
+  // The demo has two groups, so the Groups screen has something to show.
+  const DEMO_GROUPS = groupId === 'flat_demo' ? ['goa_demo', 'flat_demo'] : [groupId, 'flat_demo'];
+  const demoExpense = (e) => Object.assign({ orig_amount_paise: e.amount_paise, orig_currency: 'INR', fx_rate: 1, from_kitty: false, actor_id: e.payer_id, split_mode: 'equal', source: 'text' }, e);
+  function makeFlatSeed(now) {
+    const each = (paise) => ({ u_riya: paise, u_neha: paise, u_kabir: paise });
     return {
       ok: true,
-      group_id: groupId,
+      group_id: 'flat_demo',
+      actor_id: 'u_riya',
+      pay_page_url: 'pay.html',
+      settings: { title: 'Flat 4B', simplify: true, nightly_summary: true, base_currency: 'INR' },
+      members: [
+        { id: 'u_riya', name: 'Riya', upi_id: 'riya@okaxis', rules: [] },
+        { id: 'u_neha', name: 'Neha', upi_id: 'neha@okhdfc', rules: [] },
+        { id: 'u_kabir', name: 'Kabir', upi_id: '', rules: [] }
+      ],
+      expenses: [
+        { event_id: 'f3', ts: now - 2 * 86400000, desc: 'Groceries', category: 'food', amount_paise: 300000, payer_id: 'u_riya', shares: each(100000) },
+        { event_id: 'f2', ts: now - 5 * 86400000, desc: 'Electricity bill', category: 'bills', amount_paise: 210000, payer_id: 'u_riya', shares: each(70000) },
+        { event_id: 'f1', ts: now - 9 * 86400000, desc: 'Wifi', category: 'bills', amount_paise: 120000, payer_id: 'u_neha', shares: each(40000) }
+      ].map(demoExpense),
+      payments: [],
+      kitty: { perMember: {}, holder_id: '' },
+      bills: [],
+      recurring: []
+    };
+  }
+  function makeDemoSeed(gid) {
+    const now = Date.now();
+    if (gid === 'flat_demo') return makeFlatSeed(now);
+    return {
+      ok: true,
+      group_id: gid,
       actor_id: 'u_riya',
       pay_page_url: 'pay.html',
       settings: { title: 'Goa 🌴', simplify: true, nightly_summary: true, trip_mode: true, budget_paise: 4500000, base_currency: 'INR', kitty_holder_id: 'u_riya' },
@@ -600,7 +630,7 @@
         { event_id: 'e3', ts: now - 12000000, desc: 'Cab from airport', category: 'travel', amount_paise: 60000, payer_id: 'u_priya', shares: { u_rahul: 15000, u_riya: 15000, u_priya: 15000, u_amit: 15000 }, split_mode: 'equal', source: 'voice' },
         { event_id: 'e2', ts: now - 43200000, desc: 'Dinner at Brittos', category: 'food', amount_paise: 240000, payer_id: 'u_rahul', shares: { u_rahul: 80000, u_riya: 80000, u_priya: 80000 }, split_mode: 'except', source: 'text' },
         { event_id: 'e1', ts: now - 86400000, desc: 'Villa deposit', category: 'stay', amount_paise: 1200000, payer_id: 'u_rahul', shares: { u_rahul: 300000, u_riya: 300000, u_priya: 300000, u_amit: 300000 }, split_mode: 'equal', source: 'text' }
-      ].map((e) => Object.assign({ orig_amount_paise: e.amount_paise, orig_currency: 'INR', fx_rate: 1, from_kitty: false, actor_id: e.payer_id }, e)),
+      ].map(demoExpense),
       payments: [
         { event_id: 'p1', ts: now - 30000000, from_id: 'u_amit', to_id: 'u_rahul', amount_paise: 100000, status: 'confirmed', confirmed_by: 'u_rahul', method: 'upi' }
       ],
@@ -613,21 +643,21 @@
           { id: 'i3', name: 'Kingfisher Pitcher', amount_paise: 150000, claimed_by: [] }
         ]
       }],
-      recurring: [],
-      cross_group: { u_riya: { name: 'Riya', net_paise: 160000, groups: [{ title: 'Goa 🌴', net_paise: 40000 }, { title: 'Flat 4B', net_paise: 120000 }] } }
+      recurring: []
     };
   }
-  function loadDemoStore() {
+  function loadDemoStore(gid) {
+    gid = gid || groupId;
     try {
-      const saved = JSON.parse(localStorage.getItem(DEMO_KEY) || 'null');
+      const saved = JSON.parse(localStorage.getItem(demoKey(gid)) || 'null');
       if (saved && Array.isArray(saved.members)) return recompute(saved);
     } catch (err) { /* corrupt demo data: start over */ }
-    const seed = recompute(makeDemoSeed());
-    saveDemoStore(seed);
+    const seed = recompute(makeDemoSeed(gid));
+    try { localStorage.setItem(demoKey(gid), JSON.stringify(seed)); } catch (err) { /* storage full: demo still works this session */ }
     return seed;
   }
   function saveDemoStore(st) {
-    try { localStorage.setItem(DEMO_KEY, JSON.stringify(st)); } catch (err) { /* storage full: demo still works this session */ }
+    try { localStorage.setItem(demoKey(groupId), JSON.stringify(st)); } catch (err) { /* storage full: demo still works this session */ }
   }
   function mutateDemoStore(action, payload) {
     const st = loadDemoStore();
@@ -662,8 +692,9 @@
     syncMirror();
   }
 
-  function authFields() {
-    const f = { group: groupId, demo: isDemoQuery ? '1' : '0' };
+  // gid: another of this person's groups (the same sign-in works for all of them).
+  function authFields(gid) {
+    const f = { group: gid || groupId, demo: isDemoQuery ? '1' : '0' };
     if (initData) f.initData = initData;
     const k = deviceKey();
     if (k) f.key = k;
@@ -694,14 +725,14 @@
     if (!data || data.ok === false) throw new ApiError((data && data.error) || 'Request failed', (data && data._status) || res.status || 500);
     return data;
   }
-  async function apiGet(actionName, extra) {
+  async function apiGet(actionName, extra, gid) {
     if (!apiUrl) return clone(loadDemoStore());
-    const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, extra, authFields()));
+    const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, extra, authFields(gid)));
     return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' }, 25000);
   }
-  async function apiPost(actionName, payload) {
+  async function apiPost(actionName, payload, gid) {
     if (!apiUrl) return mutateDemoStore(actionName, payload || {});
-    const body = Object.assign({}, payload || {}, { action: actionName }, authFields());
+    const body = Object.assign({}, payload || {}, { action: actionName }, authFields(gid));
     return send(apiUrlWith('api=1'), {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -711,7 +742,8 @@
 
   // ---------------------------------------------------------------- Cache (instant first paint)
 
-  const CACHE_KEY = 'splitbot_cache_v1:' + apiUrl + '|' + groupId + '|' + tgUserId;
+  const cacheKey = (gid) => 'splitbot_cache_v1:' + apiUrl + '|' + gid + '|' + tgUserId;
+  const CACHE_KEY = cacheKey(groupId);
   function readCache() {
     if (!apiUrl) return null;
     try {
@@ -725,7 +757,18 @@
   function writeCache(s) {
     if (!apiUrl) return;
     idle(() => {
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ t: Date.now(), s })); } catch (err) { /* quota: skip caching */ }
+      const text = JSON.stringify({ t: Date.now(), s });
+      try {
+        localStorage.setItem(CACHE_KEY, text);
+      } catch (err) {
+        // Storage full: the open group matters most, so the saved copies of the others go.
+        try {
+          Object.keys(groups.have).forEach((gid) => { if (gid !== groupId) localStorage.removeItem(cacheKey(gid)); });
+          groups.have = {};
+          saveGroups();
+          localStorage.setItem(CACHE_KEY, text);
+        } catch (err2) { /* still no room: works online only */ }
+      }
     });
   }
   function dropCache() {
@@ -859,7 +902,7 @@
   function setPos(L, x) {
     L.x = x;
     const target = L.kind === 'sheet' ? L.panel : L.el;
-    target.style.transform = x ? (L.kind === 'screen' && !L.up ? `translate3d(${x}px,0,0)` : `translate3d(0,${x}px,0)`) : '';
+    target.style.transform = x ? (L.kind === 'screen' && !L.up ? `translate3d(${L.left ? -x : x}px,0,0)` : `translate3d(0,${x}px,0)`) : '';
     if (L.scrim) L.scrim.style.opacity = String(Math.max(0, Math.min(1, 1 - x / (L.dist || 1))));
   }
 
@@ -937,6 +980,7 @@
       el,
       kind: el.classList.contains('sheet') ? 'sheet' : 'screen',
       up: el.dataset.enter === 'up',
+      left: el.dataset.enter === 'left',
       panel: el.querySelector('.panel'),
       scrim: el.querySelector('.scrim'),
       onClose: o.onClose || null,
@@ -945,8 +989,11 @@
     layers.push(L);
     if (!el.open) el.showModal();
     L.dist = layerDistance(L);
-    setPos(L, L.dist);
-    springTo(L, 0, { response: L.kind === 'sheet' ? 0.34 : 0.4 });
+    if (o.instant) setPos(L, 0);
+    else {
+      setPos(L, L.dist);
+      springTo(L, 0, { response: L.kind === 'sheet' ? 0.34 : 0.4 });
+    }
     syncChrome();
     return L;
   }
@@ -1171,7 +1218,9 @@
   // has them, so they survive no signal, a closed app or a flat battery. Each carries an id the
   // server remembers, so a change sent twice is still saved once.
   const OUTBOX_ACTIONS = { add_expense: 1, edit_expense: 1, undo: 1, confirm_payment: 1 };
-  const OUTBOX_KEY = 'splitbot_outbox_v1:' + apiUrl + '|' + groupId + '|' + tgUserId;
+  const OUTBOX_PRE = 'splitbot_outbox_v1:' + apiUrl + '|';
+  const outboxKey = (gid) => OUTBOX_PRE + gid + '|' + tgUserId;
+  const OUTBOX_KEY = outboxKey(groupId);
   const OP_ID_RE = /^[A-Za-z0-9_-]{8,40}$/;
   function newOpId() {
     let r = '';
@@ -1226,9 +1275,11 @@
   // worker that does it can't read localStorage, so it gets a copy in IndexedDB.
   const canBgSync = Boolean(apiUrl && 'serviceWorker' in navigator && 'SyncManager' in window && window.indexedDB);
   function syncMirror() {
+    mirrorOutbox(groupId, ops.filter((o) => o.oid && !o.failed).map((o) => ({ id: o.oid, action: o.action, payload: o.payload })));
+  }
+  function mirrorOutbox(gid, list) {
     if (!canBgSync) return;
-    const list = ops.filter((o) => o.oid && !o.failed).map((o) => ({ id: o.oid, action: o.action, payload: o.payload }));
-    const rec = { api: apiUrl, group: groupId, demo: isDemoQuery ? '1' : '0', key: deviceKey(), initData, ops: list };
+    const rec = { api: apiUrl, group: gid, demo: isDemoQuery ? '1' : '0', key: deviceKey(), initData, ops: list };
     let req;
     try { req = indexedDB.open('splitbot', 1); } catch (err) { return; }
     req.onupgradeneeded = () => req.result.createObjectStore('outbox');
@@ -1236,8 +1287,8 @@
       const db = req.result;
       try {
         const tx = db.transaction('outbox', 'readwrite');
-        if (list.length && (rec.key || rec.initData)) tx.objectStore('outbox').put(rec, OUTBOX_KEY);
-        else tx.objectStore('outbox').delete(OUTBOX_KEY);
+        if (list.length && (rec.key || rec.initData)) tx.objectStore('outbox').put(rec, outboxKey(gid));
+        else tx.objectStore('outbox').delete(outboxKey(gid));
         tx.oncomplete = tx.onerror = tx.onabort = () => db.close();
       } catch (err) { db.close(); }
     };
@@ -1274,10 +1325,281 @@
     server = s;
     fromCache = Boolean(o.cached);
     lastSync = o.time || Date.now();
-    if (!o.cached) writeCache(s);
+    if (!o.cached) {
+      writeCache(s);
+      noteGroups(s);
+    }
     rebuildView();
     render();
     applyRoute(!o.cached);
+  }
+
+  // ---------------------------------------------------------------- Groups: one app for every group
+  // `groups.list` is this person's groups as the server last sent them. `groups.have` says which
+  // version of each group is saved on this phone, so only a group that changed is fetched again
+  // and every group opens at once, with or without internet.
+  const GROUPS_KEY = 'splitbot_groups_v1:' + apiUrl + '|' + tgUserId;
+  // Per launch of the app: 'in' once a group has been shown, 'groups' to open on the Groups screen.
+  const LAUNCH_KEY = 'splitbot_launch';
+  let groups = { list: [], have: {}, version: '' };
+  function loadGroups() {
+    try {
+      const g = JSON.parse(localStorage.getItem(GROUPS_KEY) || 'null');
+      if (g && Array.isArray(g.list)) groups = { list: g.list, have: g.have || {}, version: g.version || '' };
+    } catch (err) { /* unreadable: the next answer from the server fills it */ }
+  }
+  function saveGroups() {
+    try { localStorage.setItem(GROUPS_KEY, JSON.stringify(groups)); } catch (err) { /* storage full */ }
+  }
+  const isHere = (g) => String(g.group_id) === groupId;
+  const hasOtherGroups = () => (apiUrl ? groups.list.some((g) => !isHere(g)) : isDemo);
+
+  function noteGroups(s) {
+    if (!apiUrl) return;
+    let list = s.my_groups;
+    if (!Array.isArray(list)) {
+      // A server from before 4.7 lists only groups with expenses, without people or dates.
+      const cg = s.cross_group && s.cross_group[String(s.actor_id)];
+      list = cg && Array.isArray(cg.groups) ? cg.groups.filter((g) => g.group_id) : [];
+    }
+    const have = {};
+    list.forEach((g) => { if (g.group_id in groups.have) have[g.group_id] = groups.have[g.group_id]; });
+    // A group this person is no longer in: its copy leaves this phone.
+    Object.keys(groups.have).forEach((gid) => {
+      if (gid in have || gid === groupId) return;
+      try { localStorage.removeItem(cacheKey(gid)); } catch (err) { /* ignore */ }
+    });
+    const mine = list.find(isHere);
+    have[groupId] = (mine && mine.rev) || '';
+    groups = { list, have, version: s.version || '' };
+    saveGroups();
+    idle(warmGroups);
+  }
+
+  // The version to ask "anything new?" with. The copy of this group saved on the phone may be
+  // older than the last answer (it was fetched while another group was open), but when its rev
+  // still matches that answer it is current as of then, and the server can say "nothing new".
+  function sinceVersion() {
+    if (!server) return '';
+    const known = groups.list.find(isHere);
+    if (groups.version && known && known.rev && groups.have[groupId] === known.rev) return groups.version;
+    return server.version || '';
+  }
+
+  // Fetch the groups whose saved copy is missing or old, one at a time, while the app is idle.
+  // Only the most recently used ones, so the phone's storage keeps room for the open group.
+  const WARM_MAX = 8;
+  let warming = false;
+  async function warmGroups() {
+    if (warming || !apiUrl || navigator.onLine === false) return;
+    warming = true;
+    try {
+      for (const g of groups.list.slice(0, WARM_MAX)) {
+        const gid = String(g.group_id);
+        const rev = g.rev || '';
+        if (gid === groupId || groups.have[gid] === rev) continue;
+        let s;
+        try {
+          s = await apiGet('state', {}, gid);
+        } catch (err) {
+          if (canWait(err)) break; // no connection or sign-in: the next refresh tries again
+          continue;
+        }
+        if (s.device_key) saveDeviceKey(s.device_key);
+        delete s.device_key;
+        try { localStorage.setItem(cacheKey(gid), JSON.stringify({ t: Date.now(), s })); } catch (err) { break; /* storage full */ }
+        groups.have[gid] = rev;
+        saveGroups();
+      }
+    } finally {
+      warming = false;
+    }
+  }
+
+  // Changes made offline in this person's other groups: group id -> saved list.
+  function otherOutboxes() {
+    const out = {};
+    const tail = '|' + tgUserId;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i) || '';
+        if (k === OUTBOX_KEY || !k.startsWith(OUTBOX_PRE) || !k.endsWith(tail)) continue;
+        const list = JSON.parse(localStorage.getItem(k) || '[]');
+        if (Array.isArray(list) && list.length) out[k.slice(OUTBOX_PRE.length, k.length - tail.length)] = list;
+      }
+    } catch (err) { /* storage blocked: nothing waits elsewhere */ }
+    return out;
+  }
+  function storeOutbox(gid, list) {
+    try {
+      if (list.length) localStorage.setItem(outboxKey(gid), JSON.stringify(list));
+      else localStorage.removeItem(outboxKey(gid));
+    } catch (err) { /* ignore */ }
+    mirrorOutbox(gid, list.filter((x) => !x.failed).map((x) => ({ id: x.id, action: x.action, payload: x.payload })));
+  }
+  // An iPhone only sends while the app is open, so whichever group is open sends for all of
+  // them. Each change carries its id, so one sent twice is still saved once.
+  let sendingOthers = false;
+  async function sendOtherGroups() {
+    if (sendingOthers || !apiUrl || navigator.onLine === false) return;
+    sendingOthers = true;
+    let sent = 0;
+    try {
+      const boxes = otherOutboxes();
+      for (const gid of Object.keys(boxes)) {
+        const list = boxes[gid];
+        for (const x of list.slice()) {
+          if (x.failed || !OUTBOX_ACTIONS[x.action] || !OP_ID_RE.test(String(x.id))) continue;
+          try {
+            await apiPost(x.action, Object.assign({}, x.payload, { op_id: x.id }), gid);
+          } catch (err) {
+            if (canWait(err)) return;
+            // Deleting something already deleted is done; anything else refused waits in its
+            // group with the reason, to fix or discard there.
+            if (!(x.action === 'undo' && isConflict(err))) {
+              x.failed = friendlyError(err);
+              storeOutbox(gid, list);
+              continue;
+            }
+          }
+          list.splice(list.indexOf(x), 1);
+          storeOutbox(gid, list);
+          sent++;
+        }
+      }
+    } finally {
+      sendingOthers = false;
+      if (sent) {
+        toast(sent === 1 ? 'A waiting change in another group was sent' : `${sent} waiting changes in your other groups were sent`);
+        refresh(true);
+      }
+    }
+  }
+
+  function groupTile(gid, title) {
+    const emoji = (title.match(/\p{Extended_Pictographic}/u) || [])[0];
+    return { emoji, color: AV_COLORS[hashStr(gid) % AV_COLORS.length], text: emoji || initials(title.replace(/\p{Extended_Pictographic}/gu, '')) };
+  }
+  function agoText(ts) {
+    if (!ts) return '';
+    const mins = Math.floor((Date.now() - ts) / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return mins + ' min ago';
+    if (mins < 1440) return plural(Math.floor(mins / 60), 'hour') + ' ago';
+    const days = Math.floor(mins / 1440);
+    if (days < 2) return 'yesterday';
+    if (days < 7) return days + ' days ago';
+    const d = new Date(ts);
+    return d.getDate() + ' ' + monFmt.format(d) + (d.getFullYear() === new Date().getFullYear() ? '' : ' ' + d.getFullYear());
+  }
+  // One Groups row from a whole group (the open one with its unsent changes, or a demo group).
+  function groupSummary(st) {
+    const t = st.totals && st.totals[String(st.actor_id || '')];
+    let last = 0;
+    st.expenses.concat(st.payments).forEach((x) => { last = Math.max(last, tsOf(x.ts)); });
+    return {
+      group_id: String(st.group_id || groupId), title: st.settings.title || '', currency: st.settings.base_currency || 'INR',
+      net_paise: t ? Math.round(t.net) : 0, people: st.members.filter((m) => !m.left).length, last_ts: last
+    };
+  }
+  function groupRows() {
+    const here = Object.assign(groupSummary(state), { waiting: waitingOps().length, stuck: ops.filter((o) => o.oid && o.failed).length });
+    let rest;
+    if (apiUrl) {
+      const boxes = otherOutboxes();
+      const known = groups.list.find(isHere);
+      if (known) here.last_ts = Math.max(here.last_ts, Number(known.last_ts) || 0);
+      rest = groups.list.filter((g) => !isHere(g)).map((g) => {
+        const box = boxes[g.group_id] || [];
+        const stuck = box.filter((x) => x.failed).length;
+        return Object.assign({}, g, { group_id: String(g.group_id), waiting: box.length - stuck, stuck });
+      });
+    } else {
+      rest = DEMO_GROUPS.filter((gid) => gid !== groupId).map((gid) => groupSummary(loadDemoStore(gid)));
+    }
+    return [here].concat(rest).sort((a, b) => (Number(b.last_ts) || 0) - (Number(a.last_ts) || 0));
+  }
+
+  function groupsTotalHtml(rows) {
+    // Different currencies are never added together.
+    const by = {};
+    rows.forEach((r) => {
+      const c = by[r.currency] || (by[r.currency] = { owed: 0, owe: 0 });
+      if (r.net_paise >= DUST_PAISE) c.owed += r.net_paise;
+      else if (r.net_paise <= -DUST_PAISE) c.owe -= r.net_paise;
+    });
+    const curs = Object.keys(by).filter((c) => by[c].owed || by[c].owe);
+    const across = 'across ' + plural(rows.length, 'group');
+    if (!curs.length) {
+      return `<p class="gt-label">Overall</p><p class="gt-amt words">All settled up</p><p class="gt-sub">Nothing to pay or collect ${across}.</p>`;
+    }
+    if (curs.length > 1) {
+      const lines = curs.map((c) => {
+        const net = by[c].owed - by[c].owe;
+        return `<p class="gt-line">${net >= 0 ? 'You are owed' : 'You owe'} <strong>${fmt(net, c)}</strong></p>`;
+      });
+      return `<p class="gt-label">Overall</p>${lines.join('')}<p class="gt-sub">${across}</p>`;
+    }
+    const c = by[curs[0]];
+    const net = c.owed - c.owe;
+    const label = net >= DUST_PAISE ? 'Overall, you are owed' : net <= -DUST_PAISE ? 'Overall, you owe' : 'Overall, it evens out';
+    const both = c.owed && c.owe
+      ? `<div class="gt-split"><p><span>You are owed</span><strong>${fmt(c.owed, curs[0])}</strong></p><p><span>You owe</span><strong>${fmt(c.owe, curs[0])}</strong></p></div>`
+      : '';
+    return `<p class="gt-label">${label}</p><p class="gt-amt">${fmt(net, curs[0])}</p>${both}<p class="gt-sub">${across}</p>`;
+  }
+  function groupRowHtml(r) {
+    const title = r.title || 'Group';
+    const tile = groupTile(r.group_id, title);
+    const net = Number(r.net_paise) || 0;
+    const notSent = r.stuck ? `${plural(r.stuck, 'change')} couldn't be saved` : r.waiting ? `${r.waiting} not sent yet` : '';
+    const sub = notSent
+      ? `<span class="row-wait"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>${notSent}</span>`
+      : esc([r.people ? plural(r.people, 'person', 'people') : '', agoText(Number(r.last_ts) || 0)].filter(Boolean).join(' · '));
+    const end = Math.abs(net) < DUST_PAISE
+      ? '<span class="lbl">settled up</span>'
+      : `<span class="lbl">${net > 0 ? 'you are owed' : 'you owe'}</span><span class="amt ${net > 0 ? 'pos' : 'neg'}">${fmt(net, r.currency)}</span>`;
+    return `<button type="button" class="g-row" data-group="${esc(r.group_id)}">
+      <span class="group-tile sm${tile.emoji ? ' emoji' : ''}" style="--tile:${tile.color}" aria-hidden="true">${esc(tile.text)}</span>
+      <span class="row-main"><span class="row-title">${esc(title)}</span><span class="row-sub">${sub}</span></span>
+      <span class="row-end">${end}</span>
+    </button>`;
+  }
+  function renderGroups() {
+    const rows = groupRows();
+    const total = groupsTotalHtml(rows);
+    const tEl = $('groups-total');
+    if (tEl._html !== total) { tEl.innerHTML = total; tEl._html = total; }
+    const html = rows.map(groupRowHtml).join('');
+    const list = $('groups-list');
+    if (list._html !== html) { list.innerHTML = html; list._html = html; }
+  }
+  function openGroups(o) {
+    renderGroups();
+    openLayer($('sheet-groups'), o);
+  }
+  function markLaunch(v) {
+    try { sessionStorage.setItem(LAUNCH_KEY, v); } catch (err) { /* storage blocked */ }
+  }
+  // The home-screen app starts on the Groups screen; from Telegram it starts in the group it
+  // was opened from.
+  function openHome() {
+    let mark = '';
+    try { mark = sessionStorage.getItem(LAUNCH_KEY) || ''; } catch (err) { /* storage blocked */ }
+    markLaunch('in');
+    if (state && hasOtherGroups() && (mark === 'groups' || (!mark && standalone && !pendingRoute))) openGroups({ instant: true });
+  }
+  // Another group is the same app opened again for that group: it draws from the copy saved
+  // on this phone, so it is on screen before the server answers.
+  function switchGroup(gid, toGroups) {
+    if (gid === groupId) return closeLayer($('sheet-groups'));
+    const q = new URLSearchParams(location.search);
+    q.set('group', gid);
+    const k = deviceKey();
+    if (k) q.set('k', k);
+    markLaunch(toGroups ? 'groups' : 'in');
+    try { sessionStorage.setItem('splitbot_arrive', '1'); } catch (err) { /* storage blocked */ }
+    location.replace(location.pathname + '?' + q.toString());
   }
 
   // quiet: the check made every few seconds while the app is on screen shows no "Updating…".
@@ -1289,17 +1611,22 @@
       const seq = postSeq;
       try {
         // Saying which version this phone has lets the server answer "nothing new" in a few bytes.
-        const s = await apiGet('state', server && server.version ? { since: server.version } : {});
+        const since = sinceVersion();
+        const s = await apiGet('state', since ? { since } : {});
         loadError = null;
-        hideBanner();
+        // An answer that was already on its way when the phone went offline must not take
+        // the "You're offline" note away.
+        if (navigator.onLine !== false) hideBanner();
         if (s.same) {
           if (s.device_key) saveDeviceKey(s.device_key);
-          if (server && s.version === server.version) {
+          if (server && s.version === since) {
             // The copy on this phone is confirmed current: treat it like a fresh answer.
+            server.version = since;
             fromCache = false;
             lastSync = Date.now();
             writeCache(server);
             applyRoute(true);
+            idle(warmGroups);
           }
         // A change sent meanwhile brings its own, newer state back; this older one would hide it.
         } else if (seq === postSeq && !ops.some((o) => o.inflight)) setServer(s);
@@ -1312,6 +1639,7 @@
       }
       // The server answered, so the connection works: send what waited.
       if (!loadError && ops.some((o) => !o.failed)) pump();
+      if (!loadError) sendOtherGroups();
     })();
     return refreshing;
   }
@@ -1321,7 +1649,12 @@
     const s = err.status;
     if (s === 403) {
       dropCache();
-      return showGate("You're not in this group", 'Only members of this Telegram group can see its expenses. Ask someone to add you to the group, then open SplitBot again from there.', err.message);
+      groups.list = groups.list.filter((g) => !isHere(g));
+      delete groups.have[groupId];
+      saveGroups();
+      const next = groups.list[0];
+      return showGate("You're not in this group", 'Only members of this Telegram group can see its expenses. Ask someone to add you to the group, then open SplitBot again from there.', err.message,
+        next && { label: 'See your other groups', run: () => switchGroup(String(next.group_id), true) });
     }
     if (s === 400 && /Missing group/i.test(err.message)) return gateNoGroup();
     if (!server) {
@@ -1602,10 +1935,11 @@
     const h = $('group-title');
     if (h.textContent !== title) h.textContent = title;
     const tile = $('group-tile');
-    const emoji = (title.match(/\p{Extended_Pictographic}/u) || [])[0];
-    tile.className = 'group-tile' + (emoji ? ' emoji' : '');
-    tile.style.setProperty('--tile', AV_COLORS[hashStr(state.group_id || groupId) % AV_COLORS.length]);
-    tile.textContent = emoji || initials(title.replace(/\p{Extended_Pictographic}/gu, ''));
+    const look = groupTile(state.group_id || groupId, title);
+    tile.className = 'group-tile' + (look.emoji ? ' emoji' : '');
+    tile.style.setProperty('--tile', look.color);
+    tile.textContent = look.text;
+    $('groups-btn').hidden = !hasOtherGroups();
     const members = state.members;
     const shown = members.slice(0, 4).map((m) => avatar(m.id, 'xs')).join('');
     $('member-stack').innerHTML = shown + (members.length > 4 ? `<span class="av xs more" aria-hidden="true">+${members.length - 4}</span>` : '');
@@ -1874,6 +2208,7 @@
       else if (id === 'sheet-balances') renderBalances();
       else if (id === 'sheet-totals') renderTotals();
       else if (id === 'sheet-activity') renderActivity();
+      else if (id === 'sheet-groups') renderGroups();
       else if (id === 'sheet-settings') renderSettings();
       else if (id === 'sheet-member') renderMember();
       else if (id === 'sheet-bill') renderBill();
@@ -2773,31 +3108,9 @@
       bl.innerHTML = bhtml;
       bl._html = bhtml;
     }
-    const cg = state.cross_group && state.cross_group[mine];
-    const cross = cg && cg.groups && cg.groups.length
-      ? cg.groups.map((g) => crossRow(esc(g.title || 'Group'), g.net_paise, g.currency)).join('') + crossOverall(cg)
-      : '<p class="list-row row-sub-only">Only this group so far.</p>';
-    const cl = $('cross-group-list');
-    if (cl._html !== cross) {
-      cl.innerHTML = cross;
-      cl._html = cross;
-    }
     $('settings-about').textContent = isDemo
       ? 'Demo mode: this sample group lives only on this device.'
       : `Synced with your SplitBot server${lastSync ? ' at ' + timeFmt.format(new Date(lastSync)) : ''}.`;
-  }
-
-  function crossRow(label, net, cur) {
-    const cls = net >= DUST_PAISE ? 'pos' : net <= -DUST_PAISE ? 'neg' : 'none';
-    const text = Math.abs(net) < DUST_PAISE ? 'settled' : (net > 0 ? 'you’re owed ' : 'you owe ') + fmt(net, cur);
-    return `<div class="list-row"><span class="row-main"><span class="row-title">${label}</span></span><span class="row-end"><span class="amt ${cls}">${text}</span></span></div>`;
-  }
-  // Different currencies are never added together.
-  function crossOverall(cg) {
-    const byCur = cg.by_currency || {};
-    const curs = Object.keys(byCur);
-    if (curs.length > 1) return curs.map((c) => crossRow('<strong>Overall in ' + esc(c) + '</strong>', byCur[c], c)).join('');
-    return crossRow('<strong>Overall</strong>', cg.net_paise, curs[0]);
   }
 
   function toggleSetting(input) {
@@ -3586,12 +3899,20 @@
     setInterval(() => {
       if (apiUrl && server && document.visibilityState === 'visible' && navigator.onLine !== false && Date.now() - lastSync > 15000) refresh(true);
     }, 20000);
+    $('groups-btn').addEventListener('click', () => openGroups());
+    $('groups-list').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-group]');
+      if (row) switchGroup(row.dataset.group);
+    });
     $('install-btn').addEventListener('click', openInstall);
     $('install-copy').addEventListener('click', copyHomeLink);
     if ('serviceWorker' in navigator) {
       // The background sender hands over to the open app instead of sending twice.
       navigator.serviceWorker.addEventListener('message', (e) => {
-        if (e.data && e.data.type === 'splitbot-sync' && server) pump();
+        if (e.data && e.data.type === 'splitbot-sync' && server) {
+          pump();
+          sendOtherGroups();
+        }
       });
     }
     const schemeMQ = window.matchMedia('(prefers-color-scheme: dark)');
@@ -3605,6 +3926,9 @@
   }
 
   function boot() {
+    // A new launch of the home-screen app hides the page until its first screen (Groups or a
+    // group) is in place; see the script in app.html.
+    setTimeout(() => document.documentElement.classList.remove('fresh'), 0);
     // Telegram's loading screen goes away now, not when telegram.org's script finally arrives.
     if (inTelegram) {
       tgPost('web_app_ready');
@@ -3623,11 +3947,14 @@
     if (!groupId) return gateNoGroup();
     if (isDemo) {
       setServer(clone(loadDemoStore()));
+      openHome();
       return;
     }
     loadOutbox();
+    loadGroups();
     const cached = readCache();
     if (cached) setServer(cached.s, { cached: true, time: cached.t });
+    openHome();
     if (location.hash === '#install' && !standalone) {
       // Opened from "Add to home screen" in Telegram: keep the link clean for the home screen.
       try { history.replaceState(null, '', location.pathname + location.search); } catch (err) { /* ignore */ }

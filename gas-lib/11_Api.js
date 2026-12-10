@@ -122,6 +122,15 @@ var Api = (function () {
     if (Bot.ensureInGroup(store, st, groupId, user, tg) && store.rebuildTabs) store.rebuildTabs();
   }
 
+  // A row changed by hand in the Sheet changes no row count, so the mark left by that edit is
+  // part of every group's rev: phones then fetch their saved groups again.
+  function myGroups(store, allEvents, actorKey, state) {
+    var edited = store.props.get('EVENTS_EDITED') || '';
+    var list = Ledger.myGroups(allEvents, actorKey, state);
+    if (edited) list.forEach(function (g) { g.rev += ':' + edited; });
+    return list;
+  }
+
   function buildGroupPayload(store, groupId, actorId) {
     var allEvents = store.listEvents();
     var state = Ledger.reduceGroup(allEvents, groupId);
@@ -133,12 +142,7 @@ var Api = (function () {
       whyMap[p.from + '->' + p.to] = Simplify.explainPayment(p, state);
     });
 
-    // Only the caller's own cross-group totals: other people's balances in
-    // groups the caller is not part of must not leak through this endpoint.
     var actorKey = String(actorId || '');
-    var allCross = Ledger.crossGroupTotals(allEvents);
-    var crossGroup = {};
-    if (actorKey && allCross[actorKey]) crossGroup[actorKey] = allCross[actorKey];
 
     return {
       ok: true,
@@ -157,7 +161,8 @@ var Api = (function () {
       bills: Object.keys(state.billsById).map(function (id) { return state.billsById[id]; }),
       recurring: Object.keys(state.recurringById).map(function (id) { return state.recurringById[id]; }),
       report: ImportExport.buildSummaryReport(state),
-      cross_group: crossGroup,
+      // The caller's own groups and their own balance in each, nothing about other people.
+      my_groups: myGroups(store, allEvents, actorKey, state),
       pay_page_url: store.props.get('PAY_PAGE_URL'),
       version: store.version ? store.version() : ''
     };

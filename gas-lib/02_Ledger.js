@@ -799,6 +799,55 @@ var Ledger = (function () {
     return byPerson;
   }
 
+  // Every group this person is in, newest activity first, for the app's Groups screen.
+  // Only their own balance in each: nobody else's numbers leave their group.
+  // `rev` changes whenever the group gets a new row, so a phone knows which of its saved
+  // groups to fetch again. `current` is an already-reduced state, so the open group is
+  // not folded twice.
+  function myGroups(events, personId, current) {
+    var pid = String(personId || '');
+    var out = [];
+    if (!pid) return out;
+    var rows = {};
+    var order = [];
+    for (var i = 0; i < events.length; i++) {
+      var id = events[i] && events[i].group_id ? String(events[i].group_id) : '';
+      if (!id) continue;
+      if (!rows[id]) {
+        rows[id] = { n: 0, last: '' };
+        order.push(id);
+      }
+      rows[id].n++;
+      rows[id].last = String(events[i].event_id || '');
+    }
+    for (var g = 0; g < order.length; g++) {
+      var gid = order[g];
+      var st = current && current.group_id === gid ? current : reduceGroup(events, gid);
+      var mem = st.members[pid];
+      if (!mem) continue;
+      var t = totals(st)[pid];
+      var net = t ? Math.round(t.net) : 0;
+      // Someone who left stays listed only while money is still open.
+      if (mem.left && net === 0) continue;
+      var people = 0;
+      for (var m = 0; m < st.memberOrder.length; m++) {
+        if (!st.members[st.memberOrder[m]].left) people++;
+      }
+      var last = st.activity[st.activity.length - 1];
+      out.push({
+        group_id: gid,
+        title: st.settings.title || '',
+        currency: st.settings.base_currency || 'INR',
+        net_paise: net,
+        people: people,
+        last_ts: last ? Number(last.ts) || 0 : 0,
+        rev: rows[gid].n + ':' + rows[gid].last
+      });
+    }
+    out.sort(function (a, b) { return b.last_ts - a.last_ts; });
+    return out;
+  }
+
   return {
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     reduceGroup: reduceGroup,
@@ -809,7 +858,8 @@ var Ledger = (function () {
     activeMembersForDay: activeMembersForDay,
     linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
-    crossGroupTotals: crossGroupTotals
+    crossGroupTotals: crossGroupTotals,
+    myGroups: myGroups
   };
 })();
 

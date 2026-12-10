@@ -1,6 +1,6 @@
 {
   "name": "splitbot",
-  "version": "4.6.0",
+  "version": "4.7.0",
   "private": true,
   "description": "Free, open-source Telegram bot that splits group expenses. Runs in your own Google Sheet: no server, no app.",
   "scripts": {
