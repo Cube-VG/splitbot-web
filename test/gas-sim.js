@@ -70,6 +70,31 @@ class FakeRange {
   }
   setFontWeight() { return this; }
   setNumberFormat() { return this; }
+  getValue() { return this.getValues()[0][0]; }
+  getSheet() { return this.sheet; }
+  // Like Sheets: ignores case unless matchCase(true); matchEntireCell(true) compares whole cells.
+  createTextFinder(text) {
+    const range = this;
+    let whole = false;
+    let matchCase = false;
+    const norm = (v) => (matchCase ? String(v) : String(v).toLowerCase());
+    const finder = {
+      matchEntireCell(on) { whole = Boolean(on); return finder; },
+      matchCase(on) { matchCase = Boolean(on); return finder; },
+      findNext() {
+        const want = norm(text);
+        const vals = range.getValues();
+        for (let r = 0; r < vals.length; r++) {
+          for (let c = 0; c < vals[r].length; c++) {
+            const cell = norm(vals[r][c]);
+            if (whole ? cell === want : cell.includes(want)) return new FakeRange(range.sheet, range.row + r, range.col + c, 1, 1);
+          }
+        }
+        return null;
+      }
+    };
+    return finder;
+  }
 }
 
 class FakeSheet {

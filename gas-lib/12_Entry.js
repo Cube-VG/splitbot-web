@@ -10,7 +10,7 @@ if (typeof Storage === 'undefined' && typeof require === 'function') {
   var AI = require('./07_AI.js');
 }
 
-var LIB_VERSION = '4.5.0';
+var LIB_VERSION = '4.6.0';
 
 function getVersion() {
   return LIB_VERSION;
@@ -161,6 +161,17 @@ function runDailyTrigger() {
   var report = Bot.runDailyTasks(store, http, new Date());
   if (store.props.get('TABS_DIRTY') === '1') store.rebuildTabs();
   return report;
+}
+
+// Called from onEdit: a hand edit to the Events tab makes the app reload the group in full.
+function noteSheetEdit(e) {
+  try {
+    if (e && e.range && e.range.getSheet().getName() === 'Events') {
+      PropertiesService.getScriptProperties().setProperty('EVENTS_EDITED', String(Date.now()));
+    }
+  } catch (err) {
+    // Simple triggers may lack permissions; the next added row refreshes the app anyway.
+  }
 }
 
 // Called from onOpen: brings the Expenses/Balances tabs up to date after Mini App changes.

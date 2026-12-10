@@ -166,7 +166,7 @@ def feed_row(page, needle):
 def wait_row_saved(page, needle):
     page.wait_for_function(
         "(n) => { const r = [...document.querySelectorAll('.feed-row')].find((b) => b.textContent.includes(n));"
-        " return r && !r.hasAttribute('aria-disabled') && !/Saving…|Not sent yet/.test(r.textContent); }",
+        " return r && !r.hasAttribute('aria-disabled') && !/Saving:|Not sent yet/.test(r.textContent); }",
         arg=needle,
     )
 
@@ -690,6 +690,17 @@ def main():
             page.wait_for_load_state("networkidle")
             assert not any(e["desc"] == "Scooter rental" for e in api_state(page)["expenses"])
 
+            # Activity keeps the delete on record, with who did it.
+            page.click("#chip-activity")
+            wait_open(page, "#sheet-activity")
+            act = page.text_content("#activity-list")
+            assert "You deleted “Scooter rental”" in act, act[:400]
+            assert "You edited “Dinner" in act, act[:400]
+            assert page.locator("#activity-list .act-row.del").count() >= 1
+            page.screenshot(path=str(STATES / "activity.png"))
+            tg_back(page)
+            wait_closed(page, "#sheet-activity")
+
             # Optimistic add the server refuses: rolled back, the form comes back with the reason.
             held = hold(page, is_post)
             page.click("#fab-add")
@@ -699,7 +710,7 @@ def main():
             tg_main(page)
             poll(page, lambda: len(held) > 0)
             row = feed_row(page, "Parasailing")
-            assert "Saving…" in row.text_content()
+            assert "Saving:" in row.text_content()
             assert row.get_attribute("aria-disabled") is None, "a row being saved can already be opened"
             page.screenshot(path=str(STATES / "saving-pending.png"))
             answer = {"Access-Control-Allow-Origin": "*", "Content-Type": "application/json"}

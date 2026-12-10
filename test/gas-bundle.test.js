@@ -1517,3 +1517,31 @@ test('admins appointed later, and admins of groups from older versions, are pick
   assert.ok(riyaIn());
   assertHealthy(w);
 });
+
+test('app through Apps Script: a save sent twice is one row; an unchanged group answers "nothing new"; a hand edit sends it again', () => {
+  const { w } = tripGroup();
+  const initData = w.ctx.Telegram.signInitData({
+    auth_date: String(Math.floor(Date.now() / 1000)), query_id: 'AAE111', user: JSON.stringify({ id: 111, first_name: 'Arjun' })
+  }, w.telegram.token);
+  const save = () => JSON.parse(w.callWebApp('POST', w.EXEC_URL + '?api=1', JSON.stringify({
+    action: 'add_expense', group: String(GROUP.id), initData, op_id: 'k3J9xQ2mP7aa', desc: 'Tea', amount: 90, payer_id: '111'
+  })).body);
+  const first = save();
+  assert.equal(first._status, 200, first.error);
+  const again = save();
+  assert.equal(again.duplicate, true);
+  assert.equal(w.eventsSheetRows().filter((r) => r[0] === 'op_k3J9xQ2mP7aa').length, 1);
+
+  const open = (since) => JSON.parse(w.callWebApp('GET', w.EXEC_URL + '?' + new URLSearchParams({ action: 'state', group: String(GROUP.id), initData, since })).body);
+  const full = open('');
+  assert.equal(full.version, first.version, 'the save answer carries the current version');
+  assert.ok(full.activity.some((a) => a.act === 'expense_add' && a.desc === 'Tea'));
+  const same = open(full.version);
+  assert.equal(same.same, true, JSON.stringify(same).slice(0, 200));
+  assert.equal(same.expenses, undefined);
+
+  // Someone fixes a row by hand in the Events tab: the next open gets the whole group again.
+  w.ctx.onEdit({ range: w.ss.getSheetByName('Events').getRange(2, 7, 1, 1) });
+  assert.ok(Array.isArray(open(full.version).expenses));
+  assertHealthy(w);
+});

@@ -43,6 +43,10 @@ Stuck? **Split → Check Bot Status** in the Sheet fixes what it can and tells y
 
 **Works with no internet.** In the Mini App, tap **Add to home screen** once. SplitBot then opens from its own icon even offline, and expenses you add are kept on your phone and sent by themselves when you're back online. Each one is saved exactly once, however many times it's retried. The bot pins an **📊 Open SplitBot** message at the top of the group (make it an admin with *Pin messages*), and `/open` posts a fresh one.
 
+**Activity.** Tap **Activity** in the app to see everything anyone did in the group, newest first: who added, edited (old → new), deleted or brought back an expense, payments, and people joining or leaving. Lines can't be edited or deleted from the app or the bot, so a deleted expense stays on record.
+
+**Fast.** The app opens from what's on your phone at once. It then asks the server only "anything new?": an unchanged group answers in a few bytes, without reading the Sheet. While the app is open, others' changes appear within about 20 seconds.
+
 Everything is free. There is no Pro tier.
 
 ## Your data and your costs

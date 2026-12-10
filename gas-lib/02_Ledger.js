@@ -129,9 +129,10 @@ var Ledger = (function () {
    * Resolves every undo/restore event (in ledger order) to its final effect on a
    * target event id. "Undo" of an undo (or restore) event flips that event's effect,
    * so undo → undo-of-undo restores the original; repeated undos are idempotent.
+   * `effectOf` (optional) is filled with what each undo/restore event did.
    */
-  function resolveUndoState(events, gid) {
-    var effectOf = {}; // undo/restore event id -> { target, undone }
+  function resolveUndoState(events, gid, effectOf) {
+    effectOf = effectOf || {}; // undo/restore event id -> { target, undone }
     var finalState = {}; // target event id -> undone boolean
     for (var i = 0; i < events.length; i++) {
       var ev = events[i];
@@ -187,6 +188,30 @@ var Ledger = (function () {
     exp.shares = shares;
   }
 
+  /** What an edit event changes on an expense, as { f, from, to } pairs, for the activity record. */
+  function editChanges(exp, p) {
+    var out = [];
+    if (p.desc !== undefined && p.desc !== exp.desc) out.push({ f: 'desc', from: exp.desc, to: p.desc });
+    if (p.category !== undefined && String(p.category).toLowerCase() !== exp.category) {
+      out.push({ f: 'category', from: exp.category, to: String(p.category).toLowerCase() });
+    }
+    var newAmount = p.amount_paise !== undefined ? Number(p.amount_paise) || 0 : exp.amount_paise;
+    if (newAmount !== exp.amount_paise) out.push({ f: 'amount', from: exp.amount_paise, to: newAmount });
+    if (p.payer_id !== undefined && String(p.payer_id || '') !== exp.payer_id) {
+      out.push({ f: 'payer', from: exp.payer_id, to: String(p.payer_id || '') });
+    }
+    if (p.shares !== undefined) {
+      var newShares = p.shares || {};
+      var before = Object.keys(exp.shares).sort();
+      var after = Object.keys(newShares).sort();
+      if (before.join() !== after.join()) out.push({ f: 'people', from: before, to: after });
+      else if (newAmount === exp.amount_paise && before.some(function (k) { return Number(exp.shares[k]) !== Number(newShares[k]); })) {
+        out.push({ f: 'split' });
+      }
+    }
+    return out;
+  }
+
   function reduceGroup(events, groupId) {
     var gid = String(groupId);
     events = events || [];
@@ -209,10 +234,14 @@ var Ledger = (function () {
       billsById: {},
       recurringById: {},
       lastReminderTs: 0,
-      lastSettleTs: 0
+      lastSettleTs: 0,
+      // Who did what, in sheet order. Built from the append-only Events rows, so nothing
+      // done in the app or bot (a delete included) can remove a line from it.
+      activity: []
     };
 
-    var undoState = resolveUndoState(events, gid);
+    var undoEffects = {};
+    var undoState = resolveUndoState(events, gid, undoEffects);
     function isUndone(eventId) {
       return undoState[String(eventId)] === true;
     }
@@ -227,6 +256,11 @@ var Ledger = (function () {
       }
       return state.members[sid];
     }
+
+    function note(ev, evId, act, details) {
+      state.activity.push(Object.assign({ id: evId, ts: ev.ts, by: String(ev.actor_id || ''), act: act }, details));
+    }
+    var editTarget = {}; // edit event id -> expense id
 
     var seenIds = {};
     for (var i = 0; i < events.length; i++) {
@@ -246,6 +280,7 @@ var Ledger = (function () {
         case 'member_join': {
           var joinId = hasId(p.id) ? p.id : ev.actor_id;
           if (!hasId(joinId)) break;
+          var wasIn = state.members[String(joinId)] && !state.members[String(joinId)].left;
           var m = ensureMember(joinId, p.name);
           if (p.name) m.name = p.name;
           if (p.username !== undefined) m.username = p.username || '';
@@ -259,6 +294,7 @@ var Ledger = (function () {
           if (!state.settings.kitty_holder_id && !m.is_offline) {
             state.settings.kitty_holder_id = m.id;
           }
+          if (!m.left && !wasIn) note(ev, evId, 'member_join', { member_id: m.id });
           break;
         }
         case 'member_link': {
@@ -280,7 +316,10 @@ var Ledger = (function () {
           if (p.username !== undefined) target.username = p.username || '';
           if (typeof p.is_offline === 'boolean') target.is_offline = p.is_offline;
           if (typeof p.in_chat === 'boolean') target.in_chat = p.in_chat;
-          if (typeof p.left === 'boolean') target.left = p.left;
+          if (typeof p.left === 'boolean') {
+            if (p.left !== target.left) note(ev, evId, p.left ? 'member_leave' : 'member_join', { member_id: target.id });
+            target.left = p.left;
+          }
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
           if (p.active_days !== undefined) target.active_days = p.active_days;
@@ -297,6 +336,8 @@ var Ledger = (function () {
         }
         case 'group_settings': {
           var keys = Object.keys(p);
+          var shown = keys.filter(function (key) { return !/_sent$/.test(key); });
+          if (shown.length && ev.actor_id !== 'bot') note(ev, evId, 'settings', { keys: shown });
           for (var k = 0; k < keys.length; k++) {
             state.settings[keys[k]] = p[keys[k]];
           }
@@ -333,10 +374,19 @@ var Ledger = (function () {
           for (var s = 0; s < shareIds.length; s++) ensureMember(shareIds[s]);
           state.expensesById[evId] = exp;
           state.expenseOrder.push(evId);
+          note(ev, evId, 'expense_add', {
+            desc: exp.desc, amount_paise: exp.amount_paise, payer_id: exp.payer_id,
+            from_kitty: exp.from_kitty, people: shareIds.length
+          });
           break;
         }
         case 'edit': {
           var orig = state.expensesById[ev.ref_event_id];
+          if (orig) {
+            editTarget[evId] = orig.event_id;
+            var changes = editChanges(orig, p);
+            if (changes.length) note(ev, evId, 'expense_edit', { desc: orig.desc, changes: changes });
+          }
           if (!orig || isUndone(evId)) break;
           var changed = false;
           if (p.msg_id !== undefined) orig.msg_id = p.msg_id;
@@ -371,9 +421,26 @@ var Ledger = (function () {
           break;
         }
         case 'undo':
-        case 'restore':
-          // Resolved up front by resolveUndoState.
+        case 'restore': {
+          // Their effect is resolved up front by resolveUndoState; here they only go on record.
+          var eff = undoEffects[evId];
+          if (!eff) break;
+          var verb = eff.undone ? 'delete' : 'restore';
+          var tid = eff.target;
+          if (state.expensesById[tid]) {
+            var te = state.expensesById[tid];
+            note(ev, evId, 'expense_' + verb, { desc: te.desc, amount_paise: te.amount_paise });
+          } else if (state.paymentsById[tid]) {
+            var tp = state.paymentsById[tid];
+            note(ev, evId, 'payment_' + verb, { from_id: tp.from_id, to_id: tp.to_id, amount_paise: tp.amount_paise });
+          } else if (state.kitty.contributions[tid]) {
+            var tk = state.kitty.contributions[tid];
+            note(ev, evId, 'kitty_' + verb, { member_id: tk.member_id, amount_paise: tk.amount_paise });
+          } else if (editTarget[tid]) {
+            note(ev, evId, eff.undone ? 'edit_undo' : 'edit_restore', { desc: state.expensesById[editTarget[tid]].desc });
+          }
           break;
+        }
         case 'payment': {
           if (!hasId(p.from_id) || !hasId(p.to_id)) break;
           var pay = {
@@ -392,10 +459,12 @@ var Ledger = (function () {
           ensureMember(pay.to_id);
           state.paymentsById[evId] = pay;
           state.paymentOrder.push(evId);
+          note(ev, evId, 'payment_add', { from_id: pay.from_id, to_id: pay.to_id, amount_paise: pay.amount_paise });
           break;
         }
         case 'payment_confirm': {
           var targetPay = state.paymentsById[ev.ref_event_id];
+          if (targetPay) note(ev, evId, 'payment_confirm', { from_id: targetPay.from_id, to_id: targetPay.to_id, amount_paise: targetPay.amount_paise });
           if (targetPay && !isUndone(targetPay.event_id)) {
             targetPay.status = 'confirmed';
             targetPay.confirmed_by = String(p.confirmed_by || ev.actor_id || targetPay.to_id);
@@ -415,6 +484,7 @@ var Ledger = (function () {
             amount_paise: Math.round(Number(p.amount_paise) || 0),
             undone: false
           };
+          note(ev, evId, 'kitty_add', { member_id: mid, amount_paise: state.kitty.contributions[evId].amount_paise });
           break;
         }
         case 'bill_session': {

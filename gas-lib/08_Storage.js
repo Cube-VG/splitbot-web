@@ -70,6 +70,9 @@ var Storage = (function () {
       renameGroup: function (fromId, toId) {
         events.forEach(function (e) { if (String(e.group_id) === String(fromId)) e.group_id = String(toId); });
       },
+      version: function () {
+        return events.length + ':' + (events.length ? events[events.length - 1].event_id : '');
+      },
       rebuildTabs: function () {}
     };
   }
@@ -143,9 +146,20 @@ var Storage = (function () {
     var scriptProps = PropertiesService.getScriptProperties();
     var scriptCache = CacheService.getScriptCache();
     var cachedEvents = null;
+    // Each Google call costs time, so one run reads all settings at once, on first use.
+    var propsMemo = null;
+    function allProps() {
+      if (!propsMemo) propsMemo = scriptProps.getProperties() || {};
+      return propsMemo;
+    }
+    // Row count and last event id of the Events rows this run has read (or written).
+    var seenRows = 0;
+    var seenLastId = '';
 
+    var eventsSheet = null;
     function getEventsSheet() {
-      return ensureSheet(ss, 'Events', EVENTS_HEADERS);
+      if (!eventsSheet) eventsSheet = ensureSheet(ss, 'Events', EVENTS_HEADERS);
+      return eventsSheet;
     }
 
     function loadAllEvents() {
@@ -157,6 +171,8 @@ var Storage = (function () {
         return cachedEvents;
       }
       var values = sheet.getRange(2, 1, lastRow - 1, EVENTS_HEADERS.length).getValues();
+      seenRows = lastRow;
+      seenLastId = String(values[values.length - 1][0] || '');
       cachedEvents = values.map(function (row) {
         var payload = {};
         try { payload = row[6] ? JSON.parse(row[6]) : {}; } catch (err) { payload = {}; }
@@ -239,10 +255,10 @@ var Storage = (function () {
 
     return {
       props: {
-        get: function (k) { return scriptProps.getProperty(k) || ''; },
-        set: function (k, v) { scriptProps.setProperty(k, String(v)); },
-        remove: function (k) { scriptProps.deleteProperty(k); },
-        getAll: function () { return scriptProps.getProperties(); }
+        get: function (k) { var v = allProps()[k]; return v === undefined || v === null ? '' : String(v); },
+        set: function (k, v) { scriptProps.setProperty(k, String(v)); if (propsMemo) propsMemo[k] = String(v); },
+        remove: function (k) { scriptProps.deleteProperty(k); if (propsMemo) delete propsMemo[k]; },
+        getAll: function () { return Object.assign({}, allProps()); }
       },
       cache: {
         get: function (k) { return scriptCache.get(k); },
@@ -274,7 +290,11 @@ var Storage = (function () {
             record.ref_event_id,
             JSON.stringify(record.payload)
           ]);
-          if (cachedEvents) cachedEvents.push(record);
+          if (cachedEvents) {
+            cachedEvents.push(record);
+            seenRows += 1;
+            seenLastId = record.event_id;
+          }
           return record;
         } finally {
           lock.releaseLock();
@@ -313,6 +333,16 @@ var Storage = (function () {
         } finally {
           lock.releaseLock();
         }
+      },
+      // Changes whenever a row is added, or someone edits the Events tab by hand. It describes the
+      // rows this run read, so a version is never newer than the answer sent with it.
+      version: function () {
+        if (!cachedEvents) {
+          var sheet = getEventsSheet();
+          seenRows = sheet.getLastRow();
+          seenLastId = seenRows > 1 ? String(sheet.getRange(seenRows, 1).getValue() || '') : '';
+        }
+        return seenRows + ':' + seenLastId + ':' + (allProps().EVENTS_EDITED || '');
       },
       rebuildTabs: rebuildTabs
     };

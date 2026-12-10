@@ -148,6 +148,7 @@ var Api = (function () {
       members: state.memberOrder.map(function (id) { return state.members[id]; }),
       expenses: Ledger.activeExpenses(state).reverse(),
       payments: Ledger.activePayments(state).reverse(),
+      activity: state.activity.slice().reverse(),
       totals: totals,
       simplified_debts: simplified,
       direct_debts: direct,
@@ -157,7 +158,8 @@ var Api = (function () {
       recurring: Object.keys(state.recurringById).map(function (id) { return state.recurringById[id]; }),
       report: ImportExport.buildSummaryReport(state),
       cross_group: crossGroup,
-      pay_page_url: store.props.get('PAY_PAGE_URL')
+      pay_page_url: store.props.get('PAY_PAGE_URL'),
+      version: store.version ? store.version() : ''
     };
   }
 
@@ -171,6 +173,12 @@ var Api = (function () {
       return { status: 200, body: { ok: true, csv: ImportExport.exportGroupCsv(st) } };
     }
     if (action !== 'state') return fail('Unknown action');
+    // The app says which version it already has: if nothing changed, a tiny answer instead of the
+    // whole group (no Sheet read, no sums, no 300 KB download).
+    var since = String((queryParams && queryParams.since) || '');
+    if (since && store.version && since === store.version()) {
+      return { status: 200, body: withDeviceKey({ ok: true, same: true, version: since }, auth, store) };
+    }
     return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id), auth, store) };
   }
 

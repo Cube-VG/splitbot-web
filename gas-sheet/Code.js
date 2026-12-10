@@ -15,6 +15,10 @@ function onOpen() {
   try { SplitBotLib.refreshTabsIfStale(SpreadsheetApp.getActiveSpreadsheet()); } catch (err) {}
 }
 
+function onEdit(e) {
+  try { SplitBotLib.noteSheetEdit(e); } catch (err) {}
+}
+
 function openConnectDialog() {
   var html = HtmlService.createHtmlOutputFromFile('ConnectDialog')
     .setWidth(480)

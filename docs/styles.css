@@ -967,3 +967,9 @@ dialog.screen:not(.alt) .list { border-radius: 0; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   .spinner, .btn[aria-busy="true"]::after { animation: spin 1.6s linear infinite !important; }
 }
+
+/* Activity: the permanent record */
+.act-row { align-items: flex-start; }
+.act-row .row-title, .act-row .row-sub { white-space: normal; }
+.act-row.del .row-title { color: var(--danger); }
+.activity-more { display: block; margin: 16px auto 0; }

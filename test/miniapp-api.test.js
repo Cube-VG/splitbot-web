@@ -338,3 +338,23 @@ test('a change sent twice with the same op_id is saved once, even if it would fa
   const dup = store.appendEvent({ event_id: 'op_k3j9x2abcd01', unique: true, group_id: GID, type: 'expense', payload: {} });
   assert.equal(dup.duplicate, true);
 });
+
+test('an app that already has the latest version gets a tiny "nothing new" answer; any change sends the group again', () => {
+  const store = makeStore();
+  const get = (since) => Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101), since }, store, http);
+  const full = get('');
+  assert.equal(full.status, 200);
+  assert.ok(full.body.version && Array.isArray(full.body.expenses) && Array.isArray(full.body.activity));
+  const same = get(full.body.version);
+  // (device_key: the phone's own sign-in, renewed while Telegram's lasts.)
+  assert.deepEqual(Object.keys(same.body).filter((k) => k !== 'device_key').sort(), ['ok', 'same', 'version']);
+  assert.ok(JSON.stringify(Object.assign({}, same.body, { device_key: '' })).length < 100);
+
+  // Someone else adds an expense: the old version no longer matches, so the full group comes back.
+  const saved = post(store, 102, 'add_expense', { desc: 'Chai', amount: 60, payer_id: '102', split_ids: ['101', '102'] });
+  assert.notEqual(saved.body.version, full.body.version);
+  const after = get(full.body.version);
+  assert.ok(after.body.expenses.some((e) => e.desc === 'Chai'));
+  assert.equal(after.body.version, saved.body.version, 'the answer to a save carries the version that includes it');
+  assert.equal(get(saved.body.version).body.same, true);
+});

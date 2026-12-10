@@ -694,9 +694,9 @@
     if (!data || data.ok === false) throw new ApiError((data && data.error) || 'Request failed', (data && data._status) || res.status || 500);
     return data;
   }
-  async function apiGet(actionName) {
+  async function apiGet(actionName, extra) {
     if (!apiUrl) return clone(loadDemoStore());
-    const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, authFields()));
+    const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, extra, authFields()));
     return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' }, 25000);
   }
   async function apiPost(actionName, payload) {
@@ -1280,18 +1280,29 @@
     applyRoute(!o.cached);
   }
 
-  async function refresh() {
+  // quiet: the check made every few seconds while the app is on screen shows no "Updating…".
+  async function refresh(quiet) {
     if (refreshing) return refreshing;
     if (!apiUrl) return null;
-    $('sync-status').hidden = false;
+    if (!quiet) $('sync-status').hidden = false;
     refreshing = (async () => {
       const seq = postSeq;
       try {
-        const s = await apiGet('state');
+        // Saying which version this phone has lets the server answer "nothing new" in a few bytes.
+        const s = await apiGet('state', server && server.version ? { since: server.version } : {});
         loadError = null;
         hideBanner();
+        if (s.same) {
+          if (s.device_key) saveDeviceKey(s.device_key);
+          if (server && s.version === server.version) {
+            // The copy on this phone is confirmed current: treat it like a fresh answer.
+            fromCache = false;
+            lastSync = Date.now();
+            writeCache(server);
+            applyRoute(true);
+          }
         // A change sent meanwhile brings its own, newer state back; this older one would hide it.
-        if (seq === postSeq && !ops.some((o) => o.inflight)) setServer(s);
+        } else if (seq === postSeq && !ops.some((o) => o.inflight)) setServer(s);
         else if (s.device_key) saveDeviceKey(s.device_key);
       } catch (err) {
         onLoadError(err);
@@ -1577,6 +1588,8 @@
     renderSummary();
     renderNotes();
     renderFeed();
+    // An Apps Script from before 4.6 sends no activity: the button stays hidden until it is updated.
+    $('chip-activity').hidden = !Array.isArray(state.activity);
     $('fab-add').hidden = false;
     renderOpenLayers();
     if (firstRender && performance.mark) performance.mark('splitbot-first-render');
@@ -1705,7 +1718,7 @@
   // on this phone for later. Kept rows stay tappable: edits and deletes queue up behind them.
   let pendingRows = new Map();
   const rowState = (id) => pendingRows.get(id) || (String(id).startsWith('tmp') ? 'saving' : '');
-  const SAVING_HTML = '<span class="spinner" aria-hidden="true"></span>Saving…';
+  const SAVING_HTML = '<span class="spinner" aria-hidden="true"></span><span class="visually-hidden">Saving: </span>';
   const WAITING_HTML = '<span class="row-wait"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>Not sent yet</span>';
 
   function matches(it, q) {
@@ -1728,7 +1741,7 @@
       const paidAmt = foreign ? fmt(e.orig_amount_paise, e.orig_currency) : fmt(e.amount_paise);
       const who = e.from_kitty ? 'The kitty' : shortName(e.payer_id);
       const paid = `${esc(who)} paid ${paidAmt}`;
-      const sub = pending === 'waiting' ? WAITING_HTML + ' · ' + paid : pending ? SAVING_HTML : paid;
+      const sub = pending === 'waiting' ? WAITING_HTML + ' · ' + paid : pending ? SAVING_HTML + paid : paid;
       const myShare = (e.shares && e.shares[mine]) || 0;
       const payer = e.from_kitty ? '' : e.payer_id;
       let effect;
@@ -1743,7 +1756,7 @@
     // When you are in it the amount sits on the right; otherwise it belongs in the title.
     const mineToo = p.from_id === mine || p.to_id === mine;
     const title = `${esc(nameOf(p.from_id))} paid ${esc(nameOf(p.to_id, false))}${mineToo ? '' : ' ' + fmt(p.amount_paise)}`;
-    const sub = pending === 'waiting' ? WAITING_HTML : pending ? SAVING_HTML
+    const sub = pending === 'waiting' ? WAITING_HTML : pending ? SAVING_HTML + 'Payment'
       : p.status === 'confirmed' ? 'Payment' : `Waiting for ${esc(nameOf(p.to_id))} to confirm`;
     let effect = '<span class="effect none"><span class="lbl">payment</span></span>';
     if (p.from_id === mine) effect = `<span class="effect none"><span class="lbl">you paid</span><span class="amt">${fmt(p.amount_paise)}</span></span>`;
@@ -1860,6 +1873,7 @@
       else if (id === 'sheet-settle') renderSettle();
       else if (id === 'sheet-balances') renderBalances();
       else if (id === 'sheet-totals') renderTotals();
+      else if (id === 'sheet-activity') renderActivity();
       else if (id === 'sheet-settings') renderSettings();
       else if (id === 'sheet-member') renderMember();
       else if (id === 'sheet-bill') renderBill();
@@ -2576,6 +2590,71 @@
     renderCard();
   }
 
+  // ---------------------------------------------------------------- Activity (permanent record)
+
+  let activityLimit = 150;
+  function openActivity() {
+    activityLimit = 150;
+    renderActivity();
+    openLayer($('sheet-activity'));
+  }
+  const SETTING_WORDS = { title: 'group name', base_currency: 'currency', budget_paise: 'budget', simplify: 'simplify debts', trip_mode: 'trip mode', trip_closed: 'trip', confirm_over_paise: 'big-expense check', nightly_summary: 'nightly summary', hear_all_voice: 'voice notes', kitty_holder_id: 'kitty holder' };
+  // One activity line as [title, detail], using people's current names.
+  function activityLine(a) {
+    const by = a.by && a.by !== 'bot' ? esc(nameOf(a.by)) : 'SplitBot';
+    const q = (d) => `“${esc(d)}”`;
+    const people = (ids) => ids.length ? ids.map((id) => esc(nameOf(id, false))).join(', ') : 'nobody';
+    const pay = `${esc(nameOf(a.from_id))} → ${esc(nameOf(a.to_id))} · ${fmt(a.amount_paise)}`;
+    const kitty = `${fmt(a.amount_paise)} from ${esc(nameOf(a.member_id, false))}`;
+    switch (a.act) {
+      case 'expense_add': return [`${by} added ${q(a.desc)}`, `${fmt(a.amount_paise)} · ${a.from_kitty ? 'from the kitty' : 'paid by ' + esc(nameOf(a.payer_id, false))} · split ${plural(a.people, 'way')}`];
+      case 'expense_edit': return [`${by} edited ${q(a.desc)}`, a.changes.map((c) => {
+        if (c.f === 'amount') return `amount ${fmt(c.from)} → ${fmt(c.to)}`;
+        if (c.f === 'desc') return `name → ${q(c.to)}`;
+        if (c.f === 'category') return `category ${esc(catLabel(c.from))} → ${esc(catLabel(c.to))}`;
+        if (c.f === 'payer') return `paid by ${esc(nameOf(c.from, false))} → ${esc(nameOf(c.to, false))}`;
+        if (c.f === 'people') return `split between ${people(c.from)} → ${people(c.to)}`;
+        return 'changed who owes how much';
+      }).join(' · ')];
+      case 'expense_delete': return [`${by} deleted ${q(a.desc)}`, fmt(a.amount_paise)];
+      case 'expense_restore': return [`${by} brought back ${q(a.desc)}`, fmt(a.amount_paise)];
+      case 'edit_undo': return [`${by} undid an edit to ${q(a.desc)}`, ''];
+      case 'edit_restore': return [`${by} put back an edit to ${q(a.desc)}`, ''];
+      case 'payment_add': return [`${by} recorded a payment`, pay];
+      case 'payment_confirm': return [`${by} confirmed a payment`, pay];
+      case 'payment_delete': return [`${by} deleted a payment`, pay];
+      case 'payment_restore': return [`${by} brought back a payment`, pay];
+      case 'kitty_add': return [`${by} added to the kitty`, kitty];
+      case 'kitty_delete': return [`${by} removed a kitty top-up`, kitty];
+      case 'kitty_restore': return [`${by} brought back a kitty top-up`, kitty];
+      case 'member_join': return [`${esc(nameOf(a.member_id))} joined the splits`, ''];
+      case 'member_leave': return [`${esc(nameOf(a.member_id))} left the group`, ''];
+      case 'settings': return [`${by} changed the group settings`, esc(a.keys.map((k) => SETTING_WORDS[k] || k.replace(/_/g, ' ')).join(', '))];
+      default: return null;
+    }
+  }
+  function renderActivity() {
+    const all = state.activity || [];
+    const days = [];
+    all.slice(0, activityLimit).forEach((a) => {
+      const line = activityLine(a);
+      if (!line) return;
+      const t = tsOf(a.ts);
+      const day = t ? longDate.format(new Date(t)) : 'Earlier';
+      if (!days.length || days[days.length - 1].day !== day) days.push({ day, rows: [] });
+      const del = /_delete$|^edit_undo$/.test(a.act);
+      const who = a.by && a.by !== 'bot' ? avatar(a.by, 'sm') : '<span class="row-icon"><svg class="ic"><use href="#i-logo"/></svg></span>';
+      const sub = [line[1], t ? timeFmt.format(new Date(t)) : ''].filter(Boolean).join(' · ');
+      days[days.length - 1].rows.push(`<div class="list-row act-row${del ? ' del' : ''}">${who}<span class="row-main"><span class="row-title">${line[0]}</span><span class="row-sub">${sub}</span></span></div>`);
+    });
+    const today = longDate.format(new Date());
+    const html = days.length ? days.map((d) => `<section class="group-section"><h3 class="section-title">${d.day === today ? 'Today' : esc(d.day)}</h3><div class="list">${d.rows.join('')}</div></section>`).join('')
+      : '<p class="hint foot-note">Nothing yet. Adding, editing or deleting an expense shows up here.</p>';
+    const list = $('activity-list');
+    if (list._html !== html) { list.innerHTML = html; list._html = html; }
+    $('activity-more').hidden = all.length <= activityLimit;
+  }
+
   function renderCard() {
     const rep = state.report || {};
     const title = state.settings.title || 'Trip summary';
@@ -3075,6 +3154,8 @@
     $('chip-settle').addEventListener('click', () => state && openSettle());
     $('chip-balances').addEventListener('click', () => state && openBalances());
     $('chip-totals').addEventListener('click', () => state && openTotals());
+    $('chip-activity').addEventListener('click', () => state && openActivity());
+    $('activity-more').addEventListener('click', () => { activityLimit += 150; renderActivity(); });
     $('chip-export').addEventListener('click', (e) => exportCsv(e.currentTarget));
     $('export-csv-btn').addEventListener('click', (e) => exportCsv(e.currentTarget));
     $('app-error-retry').addEventListener('click', () => { hideBanner(); refresh(); });
@@ -3501,6 +3582,10 @@
       if (ops.some((o) => !o.failed && o.oid)) pump();
       if (Date.now() - lastSync > 30000) refresh();
     });
+    // While the app is on screen, what others add shows up within about 20 seconds.
+    setInterval(() => {
+      if (apiUrl && server && document.visibilityState === 'visible' && navigator.onLine !== false && Date.now() - lastSync > 15000) refresh(true);
+    }, 20000);
     $('install-btn').addEventListener('click', openInstall);
     $('install-copy').addEventListener('click', copyHomeLink);
     if ('serviceWorker' in navigator) {

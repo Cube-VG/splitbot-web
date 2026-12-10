@@ -198,3 +198,37 @@ test('"only" puts the cost on just those people; questions are never expenses; n
   assert.equal(needs('dinner at toit brewery tonight 2400'), true);
   assert.equal(needs('snacks 500 charan'), true, 'a name left in the description');
 });
+
+test('Activity keeps every change on record, deletes included, with who did it and what changed', () => {
+  const st = seedState([
+    { event_id: 'e1', ts: 10, group_id: 'g1', type: 'expense', actor_id: '1', payload: { desc: 'Dinner', amount_paise: 240000, payer_id: '1', shares: { 1: 60000, 2: 60000, 3: 60000, 4: 60000 } } },
+    { event_id: 'x1', ts: 11, group_id: 'g1', type: 'edit', actor_id: '2', ref_event_id: 'e1', payload: { amount_paise: 300000, desc: 'Dinner at Toit' } },
+    { event_id: 'x2', ts: 12, group_id: 'g1', type: 'edit', actor_id: '2', ref_event_id: 'e1', payload: { msg_id: 55 } },
+    { event_id: 'x3', ts: 13, group_id: 'g1', type: 'edit', actor_id: '3', ref_event_id: 'e1', payload: { shares: { 1: 150000, 2: 150000 }, payer_id: '2' } },
+    { event_id: 'u0', ts: 14, group_id: 'g1', type: 'undo', actor_id: '1', ref_event_id: 'x3', payload: {} },
+    { event_id: 'u1', ts: 15, group_id: 'g1', type: 'undo', actor_id: '3', ref_event_id: 'e1', payload: {} },
+    { event_id: 'u2', ts: 16, group_id: 'g1', type: 'undo', actor_id: '1', ref_event_id: 'u1', payload: {} },
+    { event_id: 'p1', ts: 17, group_id: 'g1', type: 'payment', actor_id: '2', payload: { from_id: '2', to_id: '1', amount_paise: 75000 } },
+    { event_id: 'pc', ts: 18, group_id: 'g1', type: 'payment_confirm', actor_id: '1', ref_event_id: 'p1', payload: {} },
+    { event_id: 'u3', ts: 19, group_id: 'g1', type: 'undo', actor_id: '2', ref_event_id: 'p1', payload: {} },
+    { event_id: 'l1', ts: 20, group_id: 'g1', type: 'member_update', actor_id: '4', payload: { id: '4', left: true } },
+    { event_id: 's1', ts: 21, group_id: 'g1', type: 'group_settings', actor_id: 'bot', payload: { budget_alert_80_sent: true } },
+    { event_id: 'u1', ts: 15, group_id: 'g1', type: 'undo', actor_id: '3', ref_event_id: 'e1', payload: {} }
+  ]);
+  const rows = st.activity.map((a) => [a.by, a.act]);
+  assert.deepEqual(rows, [
+    ['', 'member_join'], ['', 'member_join'], ['', 'member_join'], ['', 'member_join'],
+    ['1', 'expense_add'], ['2', 'expense_edit'], ['3', 'expense_edit'], ['1', 'edit_undo'],
+    ['3', 'expense_delete'], ['1', 'expense_restore'],
+    ['2', 'payment_add'], ['1', 'payment_confirm'], ['2', 'payment_delete'], ['4', 'member_leave']
+  ]);
+  const byId = Object.fromEntries(st.activity.map((a) => [a.id, a]));
+  assert.deepEqual(byId.e1, { id: 'e1', ts: 10, by: '1', act: 'expense_add', desc: 'Dinner', amount_paise: 240000, payer_id: '1', from_kitty: false, people: 4 });
+  assert.deepEqual(byId.x1.changes, [{ f: 'desc', from: 'Dinner', to: 'Dinner at Toit' }, { f: 'amount', from: 240000, to: 300000 }]);
+  assert.deepEqual(byId.x3.changes, [{ f: 'payer', from: '1', to: '2' }, { f: 'people', from: ['1', '2', '3', '4'], to: ['1', '2'] }]);
+  assert.equal(byId.u1.desc, 'Dinner at Toit');
+  assert.equal(byId.u3.amount_paise, 75000);
+  // The record never changes what the money adds up to.
+  assert.equal(Ledger.activeExpenses(st)[0].payer_id, '1');
+  assert.equal(Ledger.activePayments(st).length, 0);
+});

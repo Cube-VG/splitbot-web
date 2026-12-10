@@ -122,6 +122,7 @@
         <button id="chip-settle" type="button" class="chip primary">Settle up</button>
         <button id="chip-balances" type="button" class="chip">Balances</button>
         <button id="chip-totals" type="button" class="chip">Totals</button>
+        <button id="chip-activity" type="button" class="chip" hidden>Activity</button>
         <button id="chip-export" type="button" class="chip"><svg class="ic sm"><use href="#i-download"/></svg>Export</button>
       </nav>
     </header>
@@ -142,7 +143,7 @@
 
     <div id="bill-banners"></div>
 
-    <section id="feed" class="feed" aria-label="Activity">
+    <section id="feed" class="feed" aria-label="Expenses">
       <div class="feed-month sk-month"><span class="sk sk-line w30"></span></div>
       <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w60"></span><span class="sk sk-line w40"></span></span></div>
       <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w50"></span><span class="sk sk-line w30"></span></span></div>
@@ -409,6 +410,20 @@
           </div>
         </div>
       </section>
+    </div>
+  </dialog>
+
+  <!-- ACTIVITY: the group's permanent record -->
+  <dialog id="sheet-activity" class="screen alt" aria-labelledby="activity-title">
+    <header class="sheet-head">
+      <button type="button" class="icon-btn sheet-back" data-close aria-label="Back"><svg class="ic"><use href="#i-back"/></svg></button>
+      <h2 id="activity-title" tabindex="-1" autofocus>Activity</h2>
+      <span class="head-spacer"></span>
+    </header>
+    <div class="sheet-body">
+      <p class="hint foot-note">Everything anyone does in this group, newest first. Lines can't be edited or deleted, so a deleted expense stays on record.</p>
+      <div id="activity-list"></div>
+      <button id="activity-more" type="button" class="btn ghost activity-more" hidden>Show older</button>
     </div>
   </dialog>
 
