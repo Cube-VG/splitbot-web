@@ -42,6 +42,9 @@ var Storage = (function () {
         remove: function (k) { delete cacheMap[k]; }
       },
       appendEvent: function (ev) {
+        if (ev.unique && ev.event_id && events.some(function (e) { return e.event_id === ev.event_id; })) {
+          return { event_id: ev.event_id, duplicate: true };
+        }
         var record = {
           event_id: ev.event_id || makeId('ev'),
           ts: ev.ts || Date.now(),
@@ -170,6 +173,14 @@ var Storage = (function () {
       return cachedEvents;
     }
 
+    // Looks in the sheet itself, not this run's copy: another run may have just written it.
+    function hasEventRow(eventId) {
+      var sheet = getEventsSheet();
+      var lastRow = sheet.getLastRow();
+      if (lastRow <= 1) return false;
+      return Boolean(sheet.getRange(2, 1, lastRow - 1, 1).createTextFinder(String(eventId)).matchEntireCell(true).findNext());
+    }
+
     function rebuildTabs() {
       var events = loadAllEvents();
       var groupIds = {};
@@ -242,6 +253,8 @@ var Storage = (function () {
         var lock = LockService.getScriptLock();
         lock.waitLock(10000);
         try {
+          // A retried save (same client id) must never become a second row.
+          if (ev.unique && ev.event_id && hasEventRow(ev.event_id)) return { event_id: ev.event_id, duplicate: true };
           var record = {
             event_id: ev.event_id || makeId('ev'),
             ts: ev.ts || Date.now(),

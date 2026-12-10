@@ -1,17 +1,38 @@
 /* SplitBot Mini App. Vanilla JS, no build step.
  *
  * Data flow: `server` is the last state the API (or the on-device demo store) returned.
- * `ops` are changes the user made that the server has not answered yet. `state` is what
- * the screen shows: server + pending ops, recomputed locally, so every change appears
- * the moment it is made and rolls back if the server says no.
+ * `outbox` holds expense and payment changes kept on this phone until the server has them
+ * (they survive closing the app and having no internet); `ops` are other changes waiting
+ * for an answer. `state` is what the screen shows: server + outbox + ops, recomputed
+ * locally, so every change appears the moment it is made.
  */
 (function () {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const tg = window.Telegram && window.Telegram.WebApp;
-  const initData = (tg && tg.initData) || '';
+
+  // Telegram puts its sign-in and theme in the launch link (#tgWebAppData=...), and its script
+  // keeps them in sessionStorage for reloads. Reading them here means the app never waits for
+  // telegram.org's script: on a slow connection it can take many seconds, or never arrive.
+  function launchParams() {
+    const out = {};
+    try { new URLSearchParams(location.hash.replace(/^#/, '')).forEach((v, k) => { out[k] = v; }); } catch (err) { /* ignore */ }
+    try {
+      const saved = JSON.parse(sessionStorage.getItem('__telegram__initParams') || 'null');
+      if (saved) Object.keys(saved).forEach((k) => { if (out[k] === undefined) out[k] = saved[k]; });
+      // Telegram's script, loaded later, reads them from here once the app has changed the URL.
+      if (out.tgWebAppData) sessionStorage.setItem('__telegram__initParams', JSON.stringify(out));
+    } catch (err) { /* storage blocked */ }
+    return out;
+  }
+  const launch = launchParams();
+  let tg = (window.Telegram && window.Telegram.WebApp) || null;
+  const initData = (tg && tg.initData) || launch.tgWebAppData || '';
   const inTelegram = Boolean(initData);
+  const initFields = new URLSearchParams(initData);
+  let tgUser = null;
+  try { tgUser = JSON.parse(initFields.get('user') || 'null'); } catch (err) { /* ignore */ }
+  const standalone = Boolean(window.navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches));
   const reduceMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
   const motionOff = () => reduceMQ.matches;
 
@@ -21,8 +42,8 @@
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
   const apiUrl = (params.get('api') || '').trim();
   const isDemoQuery = params.get('demo') === '1';
-  const startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) ||
-    params.get('tgWebAppStartParam') || hashParams.get('tgWebAppStartParam') || '';
+  const startParam = initFields.get('start_param') ||
+    params.get('tgWebAppStartParam') || hashParams.get('tgWebAppStartParam') || launch.tgWebAppStartParam || '';
   const START_RE = /^g(n?)(\d+)(?:_(r)|_(e|b)_([A-Za-z0-9_-]+))?$/;
 
   // startapp payload from the bot: g<digits> (gn = negative id), optional _r (report), _e_<id>, _b_<id>.
@@ -35,7 +56,9 @@
   const start = parseStart(startParam);
   const isDemo = !apiUrl && (!inTelegram || isDemoQuery);
   const groupId = params.get('group') || (start && start.group) || (isDemo ? 'goa_demo' : '');
-  const tgUserId = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || 'anon';
+  // Outside Telegram (the home-screen app) the person is known from their device key.
+  const urlKey = /^\d+\.[0-9a-z]+\.[0-9a-f]{32}$/.test(params.get('k') || '') ? params.get('k') : '';
+  const tgUserId = (tgUser && tgUser.id) || (urlKey && urlKey.split('.')[0]) || 'anon';
 
   function routeFromUrl() {
     const h = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -622,18 +645,44 @@
   function apiUrlWith(query) {
     return apiUrl + (apiUrl.includes('?') ? '&' : '?') + query;
   }
-  function authFields() {
-    return { group: groupId, initData, demo: isDemoQuery ? '1' : '0' };
+  // ---- Device key: lets this phone sign in when Telegram's sign-in is missing (the
+  // home-screen app) or older than a day (expenses that waited offline). The server hands
+  // out a fresh one whenever the app is opened from Telegram, and renews old ones.
+  const KEY_STORE = 'splitbot_key_v1:' + apiUrl + '|' + tgUserId;
+  const keyTime = (k) => { const m = /^\d+\.([0-9a-z]+)\./.exec(k || ''); return m ? parseInt(m[1], 36) : 0; };
+  function deviceKey() {
+    let saved = '';
+    try { saved = localStorage.getItem(KEY_STORE) || ''; } catch (err) { /* storage blocked */ }
+    if (saved.split('.')[0] !== String(tgUserId)) saved = '';
+    return keyTime(saved) >= keyTime(urlKey) ? saved : urlKey;
   }
-  async function send(url, init) {
+  function saveDeviceKey(k) {
+    if (!k || k.split('.')[0] !== String(tgUserId) || keyTime(k) <= keyTime(deviceKey())) return;
+    try { localStorage.setItem(KEY_STORE, k); } catch (err) { /* storage blocked: the link's key still works */ }
+    syncMirror();
+  }
+
+  function authFields() {
+    const f = { group: groupId, demo: isDemoQuery ? '1' : '0' };
+    if (initData) f.initData = initData;
+    const k = deviceKey();
+    if (k) f.key = k;
+    return f;
+  }
+  const NET_ERROR = 'Could not reach the SplitBot server. Check your connection and try again.';
+  async function send(url, init, timeoutMs) {
     let res;
+    // A request stuck on a bad connection must end, so the change can wait and be retried.
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs || 30000) : 0;
     try {
-      res = await fetch(url, init);
+      res = await fetch(url, ctl ? Object.assign({ signal: ctl.signal }, init) : init);
     } catch (err) {
-      throw new ApiError('Could not reach the SplitBot server. Check your connection and try again.', 0);
+      clearTimeout(timer);
+      throw new ApiError(NET_ERROR, 0);
     }
     let text = '';
-    try { text = await res.text(); } catch (err) { throw new ApiError('Could not reach the SplitBot server. Check your connection and try again.', 0); }
+    try { text = await res.text(); } catch (err) { throw new ApiError(NET_ERROR, 0); } finally { clearTimeout(timer); }
     let data;
     try {
       data = JSON.parse(text);
@@ -648,7 +697,7 @@
   async function apiGet(actionName) {
     if (!apiUrl) return clone(loadDemoStore());
     const qs = new URLSearchParams(Object.assign({ action: actionName || 'state' }, authFields()));
-    return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' });
+    return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' }, 25000);
   }
   async function apiPost(actionName, payload) {
     if (!apiUrl) return mutateDemoStore(actionName, payload || {});
@@ -657,7 +706,7 @@
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(body)
-    });
+    }, 45000);
   }
 
   // ---------------------------------------------------------------- Cache (instant first paint)
@@ -686,9 +735,46 @@
   // ---------------------------------------------------------------- Telegram chrome, theme, haptics
 
   const tgAt = (v) => Boolean(tg && typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast(v));
-  const hasBack = Boolean(inTelegram && tg.BackButton && tgAt('6.1'));
-  const hasMain = Boolean(inTelegram && tg.MainButton && typeof tg.MainButton.setParams === 'function');
-  const hasHaptics = Boolean(inTelegram && tg.HapticFeedback && tgAt('6.1'));
+  let hasBack = false;
+  let hasMain = false;
+  let hasHaptics = false;
+  function bindTelegram() {
+    hasBack = Boolean(inTelegram && tg && tg.BackButton && tgAt('6.1'));
+    hasMain = Boolean(inTelegram && tg && tg.MainButton && typeof tg.MainButton.setParams === 'function');
+    hasHaptics = Boolean(inTelegram && tg && tg.HapticFeedback && tgAt('6.1'));
+  }
+  bindTelegram();
+
+  // Tells Telegram the app is ready without its script (the same message the script sends),
+  // so Telegram's loading screen goes away even if telegram.org is slow.
+  function tgPost(type, data) {
+    try {
+      if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+        window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || {}));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({ eventType: type, eventData: data || {} }), '*');
+      }
+    } catch (err) { /* not inside Telegram */ }
+  }
+
+  // Back button, main button, haptics and theme changes come with Telegram's script, which is
+  // fetched after the page has loaded so it can never hold the app up.
+  function loadTelegramScript() {
+    if (!inTelegram || tg) return;
+    const s = document.createElement('script');
+    s.src = 'https://telegram.org/js/telegram-web-app.js';
+    s.async = true;
+    s.onload = () => {
+      tg = (window.Telegram && window.Telegram.WebApp) || null;
+      if (!tg) return;
+      bindTelegram();
+      setupTelegram();
+      if (telegramThemed()) applyScheme();
+      chromeNow.back = chromeNow.main = chromeNow.header = null;
+      syncChrome();
+    };
+    document.head.appendChild(s);
+  }
 
   function haptic(kind) {
     if (!hasHaptics) return;
@@ -705,7 +791,7 @@
   function applyScheme() {
     let scheme = '';
     if (telegramThemed()) scheme = tg.colorScheme;
-    else if (!/[#&]tgWebAppThemeParams=/.test(location.hash)) scheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    else if (!launch.tgWebAppThemeParams) scheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     if (scheme) document.documentElement.setAttribute('data-scheme', scheme);
   }
 
@@ -1029,8 +1115,8 @@
   function friendlyError(err, op) {
     const s = err && err.status;
     const m = (err && err.message) || '';
-    if (s === 0) return navigator.onLine === false ? "You're offline. Connect to the internet and try again." : "Couldn't reach SplitBot. Check your connection and try again.";
-    if (s === 401) return 'Your Telegram login has expired. Close SplitBot and open it again from the group.';
+    if (s === 0) return navigator.onLine === false ? "You're offline. This needs the internet, so try again once you're back online." : "Couldn't reach SplitBot. Check your connection and try again.";
+    if (s === 401) return reopenText();
     if (/Only the receiver/i.test(m) && op && op.payload) return 'Only ' + nameOf(op.payload.to_id) + ' can mark this as received, once the money arrives.';
     if (s === 404 || /no longer exists|Unknown (bill|member)|not a member of this group|Unknown member in split/i.test(m)) {
       return 'Someone changed this group while you were busy. We loaded the latest, so please check and try again.';
@@ -1038,14 +1124,24 @@
     return m || 'Something went wrong. Please try again.';
   }
   const isConflict = (err) => err && (err.status === 404 || /no longer exists|Unknown (bill|member)|not a member of this group|Unknown member in split/i.test(err.message || ''));
+  const reopenText = () => (inTelegram
+    ? 'Your Telegram login has expired. Close SplitBot and open it again from the group.'
+    : 'Open SplitBot once from your Telegram group. That signs this phone in again.');
+  const offlineText = (when) => (navigator.onLine === false
+    ? `You're offline, showing what you saw at ${when}. You can still add expenses: they're sent when you're back online.`
+    : `Couldn't reach SplitBot, showing what you saw at ${when}. You can still add expenses: they're sent once the connection works.`);
 
   // ---------------------------------------------------------------- Data flow
 
   let server = null;        // last server (or demo store) state
   let state = null;         // what is on screen: server + pending ops
-  const ops = [];           // changes waiting for the server, oldest first
+  const ops = [];           // changes waiting for the server, oldest first (outbox ones included)
   let opSeq = 0;
   let pumping = false;
+  let postSeq = 0;          // answers to changes so far, so an older refresh can't overwrite one
+  let holdWhy = '';         // why kept changes are waiting: 'offline', 'net' or 'auth'
+  let retryTimer = 0;
+  let retryDelay = 0;
   let lastSync = 0;         // time of the data on screen
   let fromCache = false;
   let refreshing = null;
@@ -1071,9 +1167,90 @@
   const isMemberMe = () => Boolean(memberOf(me()));
   const currentPlan = () => (state.settings.simplify === false ? state.direct_debts : state.simplified_debts) || [];
 
+  // ---- Outbox: new expenses, edits, deletes and payments stay on this phone until the server
+  // has them, so they survive no signal, a closed app or a flat battery. Each carries an id the
+  // server remembers, so a change sent twice is still saved once.
+  const OUTBOX_ACTIONS = { add_expense: 1, edit_expense: 1, undo: 1, confirm_payment: 1 };
+  const OUTBOX_KEY = 'splitbot_outbox_v1:' + apiUrl + '|' + groupId + '|' + tgUserId;
+  const OP_ID_RE = /^[A-Za-z0-9_-]{8,40}$/;
+  function newOpId() {
+    let r = '';
+    try {
+      const a = new Uint32Array(3);
+      crypto.getRandomValues(a);
+      r = Array.from(a, (n) => n.toString(36)).join('');
+    } catch (err) {
+      r = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    }
+    return (Date.now().toString(36) + r).slice(0, 26);
+  }
+  function makeOp(action, payload, opts, oid, saved) {
+    const op = {
+      id: ++opSeq, action, payload, opts: opts || {}, oid: oid || '',
+      at: (saved && saved.at) || Date.now(), failed: (saved && saved.failed) || '', waited: Boolean(saved), optimistic: Boolean(saved)
+    };
+    op.tmp = op.oid ? 'op_' + op.oid : 'tmp' + op.id + '_' + Date.now().toString(36);
+    return op;
+  }
+  function saveOutbox() {
+    if (!apiUrl) return;
+    const list = ops.filter((o) => o.oid).map((o) => ({ id: o.oid, action: o.action, payload: o.payload, at: o.at, failed: o.failed || undefined }));
+    try {
+      if (list.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(list));
+      else localStorage.removeItem(OUTBOX_KEY);
+    } catch (err) { /* storage full: the change is still sent while the app stays open */ }
+    syncMirror();
+  }
+  function loadOutbox() {
+    if (!apiUrl) return;
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (err) { /* unreadable: nothing to send */ }
+    if (!Array.isArray(list)) return;
+    list.forEach((x) => {
+      if (!x || !OUTBOX_ACTIONS[x.action] || !OP_ID_RE.test(String(x.id)) || !x.payload || ops.some((o) => o.oid === x.id)) return;
+      ops.push(makeOp(x.action, x.payload, {}, x.id, x));
+    });
+  }
+  // An expense or payment the server already has (sent by an earlier try whose answer got lost,
+  // or by the background sender) is drawn from the server's copy, never twice.
+  const makesRow = (o) => o.action === 'add_expense' || o.action === 'confirm_payment';
+  function landedIds() {
+    return server ? new Set(server.expenses.map((e) => e.event_id).concat(server.payments.map((p) => p.event_id))) : new Set();
+  }
+  function waitingOps() {
+    const have = landedIds();
+    return ops.filter((o) => o.oid && o.waited && !o.failed && !(makesRow(o) && have.has(o.tmp)));
+  }
+
+  // Android can send waiting changes while the app is closed (Background Sync). The service
+  // worker that does it can't read localStorage, so it gets a copy in IndexedDB.
+  const canBgSync = Boolean(apiUrl && 'serviceWorker' in navigator && 'SyncManager' in window && window.indexedDB);
+  function syncMirror() {
+    if (!canBgSync) return;
+    const list = ops.filter((o) => o.oid && !o.failed).map((o) => ({ id: o.oid, action: o.action, payload: o.payload }));
+    const rec = { api: apiUrl, group: groupId, demo: isDemoQuery ? '1' : '0', key: deviceKey(), initData, ops: list };
+    let req;
+    try { req = indexedDB.open('splitbot', 1); } catch (err) { return; }
+    req.onupgradeneeded = () => req.result.createObjectStore('outbox');
+    req.onsuccess = () => {
+      const db = req.result;
+      try {
+        const tx = db.transaction('outbox', 'readwrite');
+        if (list.length && (rec.key || rec.initData)) tx.objectStore('outbox').put(rec, OUTBOX_KEY);
+        else tx.objectStore('outbox').delete(OUTBOX_KEY);
+        tx.oncomplete = tx.onerror = tx.onabort = () => db.close();
+      } catch (err) { db.close(); }
+    };
+  }
+  function askBgSync() {
+    if (!canBgSync || !waitingOps().length) return;
+    navigator.serviceWorker.ready.then((reg) => reg.sync && reg.sync.register('splitbot-outbox')).catch(() => { /* not allowed: sent on next open */ });
+  }
+
   function rebuildView() {
     if (!server) return;
-    const live = ops.filter((o) => o.optimistic);
+    const have = landedIds();
+    const live = ops.filter((o) => o.optimistic && !o.failed && !(o.oid && makesRow(o) && have.has(o.tmp)));
     if (!live.length) {
       state = server;
       return;
@@ -1091,6 +1268,9 @@
     ['members', 'expenses', 'payments', 'bills'].forEach((k) => { if (!Array.isArray(s[k])) s[k] = []; });
     if (!s.kitty) s.kitty = { perMember: {}, holder_id: '', total_in_paise: 0, total_spent_paise: 0, balance_paise: 0 };
     if (!s.totals || !s.simplified_debts || !s.direct_debts || !s.report) recompute(s);
+    if (s.device_key) saveDeviceKey(s.device_key);
+    delete s.device_key;
+    delete s.duplicate;
     server = s;
     fromCache = Boolean(o.cached);
     lastSync = o.time || Date.now();
@@ -1105,18 +1285,22 @@
     if (!apiUrl) return null;
     $('sync-status').hidden = false;
     refreshing = (async () => {
+      const seq = postSeq;
       try {
         const s = await apiGet('state');
         loadError = null;
         hideBanner();
-        // A change in flight brings its own fresh state back; mixing both could count it twice.
-        if (!ops.length) setServer(s);
+        // A change sent meanwhile brings its own, newer state back; this older one would hide it.
+        if (seq === postSeq && !ops.some((o) => o.inflight)) setServer(s);
+        else if (s.device_key) saveDeviceKey(s.device_key);
       } catch (err) {
         onLoadError(err);
       } finally {
         $('sync-status').hidden = true;
         refreshing = null;
       }
+      // The server answered, so the connection works: send what waited.
+      if (!loadError && ops.some((o) => !o.failed)) pump();
     })();
     return refreshing;
   }
@@ -1131,8 +1315,8 @@
     if (s === 400 && /Missing group/i.test(err.message)) return gateNoGroup();
     if (!server) {
       if (s === 401) {
-        return showGate('Please reopen SplitBot', 'Your Telegram login has expired or was not sent. Close this window and open SplitBot again from your group.', err.message,
-          inTelegram && typeof tg.close === 'function' ? { label: 'Close', run: () => tg.close() } : { label: 'Try again', run: retryBoot });
+        return showGate('Please reopen SplitBot', inTelegram ? 'Your Telegram login has expired or was not sent. Close this window and open SplitBot again from your group.' : reopenText(), err.message,
+          inTelegram && tg && typeof tg.close === 'function' ? { label: 'Close', run: () => tg.close() } : { label: 'Try again', run: retryBoot });
       }
       if (s === 0) {
         return showGate(navigator.onLine === false ? "You're offline" : "Can't reach SplitBot",
@@ -1142,12 +1326,8 @@
       return showGate("SplitBot couldn't load this group", err.message, '', { label: 'Try again', run: retryBoot });
     }
     const when = timeFmt.format(new Date(lastSync));
-    if (s === 401) return showBanner('Your Telegram login has expired. Close SplitBot and open it again from the group to see the latest.', { warn: true });
-    if (s === 0) {
-      return showBanner(navigator.onLine === false
-        ? `You're offline. Showing what you saw at ${when}.`
-        : `Couldn't reach SplitBot. Showing what you saw at ${when}.`, { retry: true, warn: true });
-    }
+    if (s === 401) return showBanner(reopenText() + ' Until then you see what you saw at ' + when + '.', { warn: true });
+    if (s === 0) return showBanner(offlineText(when), { retry: true, warn: true });
     showBanner(`Couldn't refresh: ${err.message} Showing what you saw at ${when}.`, { retry: true });
   }
 
@@ -1159,15 +1339,17 @@
 
   // Every change goes through here. Optimistic changes show at once and roll back on error;
   // the rest show a busy button. One request at a time, so taps can never race each other.
+  // Expenses, edits, deletes and payments go to the outbox first: no internet just means
+  // they wait on this phone and are sent later.
   function mutate(action, payload, o) {
     o = o || {};
     if (!server) return Promise.resolve(false);
-    const op = { id: ++opSeq, action, payload, opts: o, tmp: 'tmp' + (++opSeq) + '_' + Date.now().toString(36) };
-    if (apiUrl && navigator.onLine === false) {
+    const op = makeOp(action, payload, o, apiUrl && OUTBOX_ACTIONS[action] ? newOpId() : '');
+    if (apiUrl && !op.oid && navigator.onLine === false) {
       fail(op, new ApiError('offline', 0));
       return Promise.resolve(false);
     }
-    if (o.optimistic) {
+    if (o.optimistic || op.oid) {
       try {
         applyAction(clone(state), action, payload, me(), op.tmp);
       } catch (err) {
@@ -1178,6 +1360,7 @@
     }
     if (o.button) setBusy(o.button, true);
     ops.push(op);
+    if (op.oid) saveOutbox();
     if (op.optimistic) {
       rebuildView();
       render();
@@ -1188,31 +1371,146 @@
     });
   }
 
+  // No answer, a server hiccup or an expired sign-in: worth trying again later.
+  // Anything else (the change itself is refused) won't get better by waiting.
+  const canWait = (err) => err.status === 0 || err.status === 401 || err.status === 429 || err.status >= 500;
+
+  function dropOp(op) {
+    const i = ops.indexOf(op);
+    if (i >= 0) ops.splice(i, 1);
+    if (op.oid) saveOutbox();
+  }
+
   async function pump() {
     if (pumping) return;
     pumping = true;
-    while (ops.length) {
-      const op = ops[0];
-      op.sent = true;
-      try {
-        const before = new Set(server.expenses.map((e) => e.event_id).concat(server.payments.map((p) => p.event_id)));
-        const res = await apiPost(op.action, op.payload);
-        ops.shift();
-        if (op.optimistic) adoptNewIds(op, before, res);
+    clearTimeout(retryTimer);
+    let hold = '';
+    let sentLater = 0;
+    if (state && waitingOps().length) renderNotes();
+    try {
+      for (;;) {
+        // Once kept changes have to wait, they all wait (an edit must follow its expense);
+        // other changes still go, and say so if they can't.
+        const op = ops.find((o) => !o.failed && !(hold && o.oid));
+        if (!op) break;
+        if (op.oid && navigator.onLine === false) {
+          hold = 'offline';
+          continue;
+        }
+        const before = landedIds();
+        op.inflight = true;
+        let res;
+        try {
+          res = await apiPost(op.action, op.oid ? Object.assign({}, op.payload, { op_id: op.oid }) : op.payload);
+        } catch (err) {
+          op.inflight = false;
+          if (op.oid && canWait(err)) {
+            hold = err.status === 401 ? 'auth' : 'net';
+            continue;
+          }
+          if (op.action === 'undo' && op.oid && isConflict(err)) {
+            // Already deleted, by someone else or an earlier try: that is what they wanted.
+            dropOp(op);
+            if (op.resolve) op.resolve(true);
+            refresh();
+            continue;
+          }
+          if (op.oid && op.waited) {
+            // Nobody is looking at this change any more: keep it, with the reason, to fix or discard.
+            op.failed = friendlyError(err, op);
+            saveOutbox();
+            if (isConflict(err)) refresh();
+            haptic('error');
+            continue;
+          }
+          dropOp(op);
+          rebuildView();
+          render();
+          fail(op, err);
+          if (op.resolve) op.resolve(false);
+          continue;
+        }
+        op.inflight = false;
+        dropOp(op);
+        postSeq++;
+        if (op.optimistic && !op.oid) adoptNewIds(op, before, res);
         loadError = null;
         hideBanner();
         setServer(res);
-        succeed(op, res);
-        op.resolve(true);
-      } catch (err) {
-        ops.shift();
-        rebuildView();
-        render();
-        fail(op, err);
-        op.resolve(false);
+        if (op.waited) sentLater++;
+        else succeed(op, res);
+        if (op.resolve) op.resolve(true);
       }
+    } finally {
+      pumping = false;
     }
-    pumping = false;
+    holdWhy = hold;
+    if (hold) keepWaiting(hold);
+    else retryDelay = 0;
+    if (sentLater && !hold) toast(sentLater === 1 ? 'Your waiting change was sent' : `Your ${sentLater} waiting changes were sent`);
+    rebuildView();
+    render();
+  }
+
+  // Changes that couldn't be sent: say once that they are safe on this phone, then keep trying.
+  function keepWaiting(why) {
+    const fresh = ops.filter((o) => o.oid && !o.failed && !o.waited);
+    fresh.forEach((o) => {
+      o.waited = true;
+      if (o.opts.button) setBusy(o.opts.button, false);
+      if (o.resolve) {
+        o.resolve(true);
+        o.resolve = null;
+      }
+    });
+    if (fresh.some((o) => o.opts.success)) {
+      haptic('success');
+      toast(why === 'auth' ? 'Saved on this phone. Open SplitBot from your Telegram group once to send it.'
+        : why === 'offline' ? "Saved on this phone. It's sent when you're back online."
+          : "Saved on this phone. It's sent once the connection works.");
+    }
+    askBgSync();
+    clearTimeout(retryTimer);
+    if (why === 'auth') return;  // only a new sign-in helps; opening the app tries again
+    retryDelay = Math.min(retryDelay ? retryDelay * 2 : 5000, 120000);
+    retryTimer = setTimeout(() => { if (!document.hidden) pump(); }, retryDelay);
+  }
+
+  // Waiting changes the person chose to drop, or to open again in the editor.
+  function discardOp(id) {
+    const op = ops.find((o) => o.id === id);
+    if (!op) return;
+    dropOp(op);
+    rebuildView();
+    render();
+    toast('Discarded');
+  }
+  let fixingOp = 0;
+  function fixOp(id) {
+    const op = ops.find((o) => o.id === id);
+    if (!op || !state) return;
+    const p = op.payload;
+    const target = p.event_id ? state.expenses.find((e) => e.event_id === p.event_id) : null;
+    const d = newDraft(target || null);
+    const ids = memberIds();
+    d.id = target ? target.event_id : '';
+    d.desc = String(p.desc || (target && target.desc) || '');
+    d.category = p.category || d.category;
+    d.catAuto = false;
+    d.currency = p.currency || baseCur();
+    d.amount = toInput(Math.round(Number(p.amount) * 100));
+    if (p.payer_id && ids.includes(String(p.payer_id))) d.payer = String(p.payer_id);
+    if (p.shares_paise && typeof p.shares_paise === 'object') {
+      d.mode = 'exact';
+      d.values = {};
+      d.included = Object.keys(p.shares_paise).filter((k) => ids.includes(k) && p.shares_paise[k] > 0);
+      d.included.forEach((k) => { d.values[k] = toInput(p.shares_paise[k]); });
+    } else if (Array.isArray(p.split_ids)) {
+      d.mode = 'equal';
+      d.included = p.split_ids.map(String).filter((k) => ids.includes(k));
+    }
+    openEditor(null, { draft: d, error: op.failed, fixOp: op.id });
   }
 
   // The row drawn for a pending change keeps its place once the server gives it a real id.
@@ -1331,21 +1629,57 @@
     lastNet = net;
   }
 
+  function opLabel(o) {
+    const p = o.payload || {};
+    if (o.action === 'confirm_payment') return `${rawName(p.from_id)} → ${rawName(p.to_id)} ${fmt(Math.round(Number(p.amount) * 100))}`;
+    if (o.action === 'undo') {
+      const it = state.expenses.find((e) => e.event_id === p.event_id);
+      return it ? `Deleting “${it.desc}”` : 'A delete';
+    }
+    return `“${p.desc || 'Expense'}”`;
+  }
+  function outboxNotes() {
+    const out = ops.filter((o) => o.failed).map((o) => {
+      const fixable = o.action === 'add_expense' || o.action === 'edit_expense';
+      return `<div class="bill-banner note-fail" role="group" aria-label="Not saved">
+        <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
+        <span class="grow"><span class="t">${esc(opLabel(o))} wasn't saved</span><span class="s">${esc(o.failed)}</span>
+        <span class="note-actions">${fixable ? `<button type="button" class="btn sm tonal" data-op-fix="${o.id}">Fix</button>` : ''}<button type="button" class="btn sm" data-op-drop="${o.id}">Discard</button></span></span></div>`;
+    });
+    const waiting = waitingOps().length;
+    if (waiting) {
+      const sub = holdWhy === 'auth' ? 'Open SplitBot from your Telegram group once to send ' + (waiting === 1 ? 'it' : 'them')
+        : navigator.onLine === false ? `${waiting === 1 ? "It's" : "They're"} sent when you're back online`
+          : pumping ? 'Sending…' : 'Sent once the connection works · Tap to try now';
+      out.push(`<button type="button" class="bill-banner note-wait" data-sync-now>
+        <svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>
+        <span class="grow"><span class="t">${plural(waiting, 'change')} on this phone, not sent yet</span><span class="s">${esc(sub)}</span></span></button>`);
+    }
+    return out;
+  }
+
   function renderNotes() {
     const box = $('bill-banners');
-    const parts = state.bills.filter((b) => !b.finalized_event_id).map((b) => {
+    const parts = outboxNotes().concat(state.bills.filter((b) => !b.finalized_event_id).map((b) => {
       const open = (b.items || []).filter((it) => !(it.claimed_by || []).length).length;
       return `<button type="button" class="bill-banner" data-bill="${esc(b.bill_id)}">
         <svg class="ic" aria-hidden="true"><use href="#i-receipt"/></svg>
         <span class="grow"><span class="t">${esc(b.merchant)} bill</span><span class="s">Tap what you had${open ? ' · ' + plural(open, 'item') + ' unclaimed' : ''}</span></span>
         <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`;
-    });
+    }));
     if (state.members.length === 1) {
       const only = isMemberMe() ? 'you' : rawName(state.members[0].id);
       parts.push(`<button type="button" class="bill-banner" data-open="settings">
         <svg class="ic" aria-hidden="true"><use href="#i-user-plus"/></svg>
         <span class="grow"><span class="t">Only ${esc(only)} here so far</span><span class="s">People appear when they message the group, or add them yourself</span></span>
         <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`);
+    }
+    if (installTip()) {
+      parts.push(`<div class="note-pair"><button type="button" class="bill-banner" data-install>
+        <img class="note-app" src="icons/icon-192.png" alt="" width="32" height="32">
+        <span class="grow"><span class="t">Add SplitBot to your home screen</span><span class="s">It opens with no internet, so you can add expenses anywhere</span></span>
+        <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
+        <button type="button" class="icon-btn note-x" data-install-hide aria-label="Hide this tip"><svg class="ic sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>`);
     }
     const html = parts.join('');
     if (box._html !== html) {
@@ -1367,8 +1701,12 @@
     state.payments.forEach((p) => items.push({ k: 'p:' + p.event_id, t: tsOf(p.ts), p }));
     return items.sort((a, b) => b.t - a.t);
   }
-  let busyIds = new Set();   // expenses with an edit on its way to the server
-  const isPending = (id) => String(id).startsWith('tmp') || busyIds.has(id);
+  // Rows with a change on its way: 'saving' while it is being sent, 'waiting' while it is kept
+  // on this phone for later. Kept rows stay tappable: edits and deletes queue up behind them.
+  let pendingRows = new Map();
+  const rowState = (id) => pendingRows.get(id) || (String(id).startsWith('tmp') ? 'saving' : '');
+  const SAVING_HTML = '<span class="spinner" aria-hidden="true"></span>Saving…';
+  const WAITING_HTML = '<span class="row-wait"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>Not sent yet</span>';
 
   function matches(it, q) {
     if (it.e) {
@@ -1385,11 +1723,12 @@
     const mine = me();
     if (it.e) {
       const e = it.e;
-      const pending = isPending(e.event_id);
+      const pending = rowState(e.event_id);
       const foreign = e.orig_currency && e.orig_currency !== baseCur();
       const paidAmt = foreign ? fmt(e.orig_amount_paise, e.orig_currency) : fmt(e.amount_paise);
       const who = e.from_kitty ? 'The kitty' : shortName(e.payer_id);
-      let sub = pending ? '<span class="spinner" aria-hidden="true"></span>Saving…' : `${esc(who)} paid ${paidAmt}`;
+      const paid = `${esc(who)} paid ${paidAmt}`;
+      const sub = pending === 'waiting' ? WAITING_HTML + ' · ' + paid : pending ? SAVING_HTML : paid;
       const myShare = (e.shares && e.shares[mine]) || 0;
       const payer = e.from_kitty ? '' : e.payer_id;
       let effect;
@@ -1397,19 +1736,19 @@
       else if (payer !== mine && myShare > 0) effect = `<span class="effect neg"><span class="lbl">you borrowed</span><span class="amt">${fmt(myShare)}</span></span>`;
       else if (payer === mine) effect = '<span class="effect none"><span class="lbl">just you</span></span>';
       else effect = '<span class="effect none"><span class="lbl">not involved</span></span>';
-      return `<button type="button" class="feed-row" data-key="${esc(it.k)}"${pending ? ' aria-disabled="true"' : ''}>${date}${catTile(e.category)}<span class="row-text"><span class="row-title">${esc(e.desc)}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
+      return `<button type="button" class="feed-row" data-key="${esc(it.k)}"${pending && !e.event_id.startsWith('op_') ? ' aria-disabled="true"' : ''}>${date}${catTile(e.category)}<span class="row-text"><span class="row-title">${esc(e.desc)}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
     }
     const p = it.p;
-    const pending = isPending(p.event_id);
+    const pending = rowState(p.event_id);
     // When you are in it the amount sits on the right; otherwise it belongs in the title.
     const mineToo = p.from_id === mine || p.to_id === mine;
     const title = `${esc(nameOf(p.from_id))} paid ${esc(nameOf(p.to_id, false))}${mineToo ? '' : ' ' + fmt(p.amount_paise)}`;
-    const sub = pending ? '<span class="spinner" aria-hidden="true"></span>Saving…'
+    const sub = pending === 'waiting' ? WAITING_HTML : pending ? SAVING_HTML
       : p.status === 'confirmed' ? 'Payment' : `Waiting for ${esc(nameOf(p.to_id))} to confirm`;
     let effect = '<span class="effect none"><span class="lbl">payment</span></span>';
     if (p.from_id === mine) effect = `<span class="effect none"><span class="lbl">you paid</span><span class="amt">${fmt(p.amount_paise)}</span></span>`;
     else if (p.to_id === mine) effect = `<span class="effect none"><span class="lbl">you received</span><span class="amt">${fmt(p.amount_paise)}</span></span>`;
-    return `<button type="button" class="feed-row payment${p.status === 'confirmed' ? '' : ' unconfirmed'}" data-key="${esc(it.k)}"${pending ? ' aria-disabled="true"' : ''}>${date}${catTile('payment').replace('cat-general', 'cat-payment').replace('#i-receipt', '#i-swap')}<span class="row-text"><span class="row-title">${title}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
+    return `<button type="button" class="feed-row payment${p.status === 'confirmed' ? '' : ' unconfirmed'}" data-key="${esc(it.k)}"${pending && !p.event_id.startsWith('op_') ? ' aria-disabled="true"' : ''}>${date}${catTile('payment').replace('cat-general', 'cat-payment').replace('#i-receipt', '#i-swap')}<span class="row-text"><span class="row-title">${title}</span><span class="row-sub">${sub}</span></span>${effect}</button>`;
   }
 
   function syncChildren(parent, nodes) {
@@ -1421,7 +1760,13 @@
 
   function renderFeed() {
     const feed = $('feed');
-    busyIds = new Set(ops.filter((o) => o.action === 'edit_expense').map((o) => o.payload.event_id));
+    const have = landedIds();
+    pendingRows = new Map();
+    ops.forEach((o) => {
+      if (o.failed || (o.oid && makesRow(o) && have.has(o.tmp))) return;
+      const id = makesRow(o) ? o.tmp : o.action === 'edit_expense' ? o.payload.event_id : '';
+      if (id) pendingRows.set(id, o.waited && !o.inflight ? 'waiting' : 'saving');
+    });
     const all = feedItems();
     const q = searchQuery.trim().toLowerCase();
     const items = q ? all.filter((it) => matches(it, q)) : all;
@@ -1750,6 +2095,7 @@
     if (!state) return;
     draft = o.draft || newDraft(ex);
     draftTried = Boolean(o.error);
+    fixingOp = o.fixOp || 0;
     $('exp-title').textContent = draft.id ? 'Edit expense' : 'Add expense';
     $('exp-save').textContent = 'Save';
     $('exp-desc').value = draft.desc;
@@ -1844,12 +2190,6 @@
       if (v.field && $(v.field)) $(v.field).focus();
       return;
     }
-    if (apiUrl && navigator.onLine === false) {
-      err.textContent = "You're offline. Connect to the internet and try again.";
-      err.hidden = false;
-      haptic('error');
-      return;
-    }
     err.hidden = true;
     markInvalid('');
     const d = draft;
@@ -1866,6 +2206,8 @@
     haptic('light');
     closeLayer($('sheet-expense'));
     if (!id && window.scrollY > 200) window.scrollTo({ top: 0, behavior: motionOff() ? 'auto' : 'smooth' });
+    const fixing = ops.find((o) => o.id === fixingOp);
+    fixingOp = 0;
     mutate(id ? 'edit_expense' : 'add_expense', payload, {
       optimistic: true,
       success: id ? 'Expense updated' : `Added “${payload.desc}”`,
@@ -1875,6 +2217,12 @@
         openEditor(null, { draft: saved, error: msg });
       }
     });
+    // A fixed copy of a change that wasn't saved replaces it.
+    if (fixing && ops.some((o) => o.payload === payload)) {
+      dropOp(fixing);
+      rebuildView();
+      render();
+    }
   }
 
   // ---- Payer, category and split pickers
@@ -2304,6 +2652,7 @@
   function renderSettings() {
     const s = state.settings;
     const mine = me();
+    renderPhoneStatus();
     setIfIdle($('title-input'), s.title || '');
     const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
@@ -2540,6 +2889,128 @@
 
   // ---------------------------------------------------------------- Events
 
+  // ---------------------------------------------------------------- Home-screen app
+  // Telegram can't open a Mini App with no internet, so offline use comes from the same app
+  // added to the home screen. Its link carries this person's device key (iPhone keeps a
+  // home-screen app's storage apart from Safari's), and the manifest has no start_url so
+  // the home screen keeps that link.
+
+  const ua = navigator.userAgent || '';
+  const tgPlatform = String(launch.tgWebAppPlatform || '');
+  const isIOS = tgPlatform === 'ios' || /iP(hone|ad|od)/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const isAndroid = /^android/.test(tgPlatform) || /Android/i.test(ua);
+  const isIOSSafari = isIOS && /Safari\//.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|GSA\/|YaBrowser/.test(ua);
+  const onPhone = /^(ios|android)/.test(tgPlatform) || (!/^(tdesktop|macos|web)/.test(tgPlatform) && (isIOS || isAndroid));
+  const TIP_KEY = 'splitbot_install_tip_hidden_v1';
+  let installEvt = null;   // Chrome's own install prompt, when it offers one
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installEvt = e;
+  });
+
+  function homeUrl() {
+    const q = new URLSearchParams({ api: apiUrl, group: groupId, k: deviceKey() });
+    return location.origin + location.pathname + '?' + q.toString();
+  }
+  function installTip() {
+    if (!apiUrl || !inTelegram || standalone || !onPhone || !deviceKey()) return false;
+    try { return !localStorage.getItem(TIP_KEY); } catch (err) { return false; }
+  }
+  function hideInstallTip() {
+    try { localStorage.setItem(TIP_KEY, '1'); } catch (err) { /* shows again next time */ }
+    renderNotes();
+    toast('You can add SplitBot to your home screen any time from Settings.');
+  }
+
+  function openInstall() {
+    const steps = [];
+    const go = $('install-go');
+    const copy = $('install-copy');
+    go.hidden = true;
+    copy.hidden = true;
+    $('install-note').hidden = true;
+    go.onclick = null;
+    const share = 'Tap <b>Share</b> <span class="kbd">⬆︎</span> in the toolbar, then <b>Add to Home Screen</b> and <b>Add</b>.';
+    if (standalone) {
+      steps.push("You're in the home-screen app already. It opens with no internet; anything you add offline is sent once you're back online.");
+    } else if (apiUrl && !deviceKey()) {
+      steps.push("This needs the latest SplitBot. Ask whoever set up SplitBot to update its Apps Script, then open SplitBot from your Telegram group again.");
+    } else if (inTelegram) {
+      steps.push(`Tap <b>${isIOS ? 'Open in Safari' : 'Open in browser'}</b> below.`);
+      steps.push(isIOS ? share : 'Tap <b>⋮</b> at the top right, then <b>Add to Home screen</b> (or <b>Install app</b>).');
+      steps.push('Open SplitBot from the new icon. It works with no internet.');
+      go.textContent = isIOS ? 'Open in Safari' : 'Open in browser';
+      go.hidden = false;
+      go.onclick = () => {
+        if (tg && typeof tg.openLink === 'function') tg.openLink(homeUrl() + '#install', { try_instant_view: false });
+        else window.open(homeUrl() + '#install', '_blank');
+      };
+      copy.hidden = false;
+      steps.push('Opens inside Telegram instead? Tap <b>Copy link</b> and paste it into ' + (isIOS ? 'Safari' : 'Chrome') + '.');
+    } else if (isIOS) {
+      if (isIOSSafari) steps.push(share);
+      else {
+        steps.push('Tap <b>Share</b>, then <b>Add to Home Screen</b>.');
+        steps.push("Don't see it? Tap <b>Copy link</b>, open Safari and paste it there.");
+        copy.hidden = false;
+      }
+      steps.push('Open SplitBot from the new icon. It works with no internet.');
+    } else if (isAndroid) {
+      if (installEvt) {
+        steps.push('Tap <b>Add to home screen</b> below.');
+        go.textContent = 'Add to home screen';
+        go.hidden = false;
+        go.onclick = () => {
+          const e = installEvt;
+          installEvt = null;
+          e.prompt();
+          if (e.userChoice) e.userChoice.then((c) => { if (c && c.outcome === 'accepted') closeLayer($('sheet-install')); }).catch(() => {});
+        };
+      } else {
+        steps.push('Tap <b>⋮</b> at the top right, then <b>Add to Home screen</b> (or <b>Install app</b>).');
+      }
+      steps.push('Open SplitBot from the new icon. It works with no internet.');
+    } else {
+      steps.push('In Chrome or Edge, click the install icon at the right of the address bar (or <b>⋮</b> → <b>Install SplitBot</b>). In Safari on a Mac, choose <b>File → Add to Dock</b>.');
+      steps.push('On your phone it works best: open SplitBot there from your Telegram group and tap <b>Add to home screen</b>.');
+    }
+    $('install-steps').innerHTML = steps.map((t) => `<li>${t}</li>`).join('');
+    $('install-note').hidden = copy.hidden;
+    openLayer($('sheet-install'));
+  }
+
+  async function copyHomeLink() {
+    const url = homeUrl();
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(url);
+      ok = true;
+    } catch (err) { /* no clipboard access here */ }
+    if (ok) return toast('Link copied. Paste it into ' + (isIOS ? 'Safari' : 'your browser') + '.');
+    // No clipboard: show the link to copy by hand.
+    const li = document.createElement('li');
+    li.innerHTML = '<input class="install-link" readonly aria-label="Your SplitBot link">';
+    $('install-steps').appendChild(li);
+    const box = li.querySelector('input');
+    box.value = url;
+    box.focus();
+    box.select();
+    toast('Press and hold the link to copy it.');
+  }
+
+  function renderPhoneStatus() {
+    const el = $('settings-sync');
+    if (!el) return;
+    const n = waitingOps().length;
+    const failed = ops.filter((o) => o.failed).length;
+    let t = standalone ? 'This is the home-screen app. It opens with no internet.' : 'Add SplitBot to your home screen to open it with no internet.';
+    if (n) t += ` ${plural(n, 'change')} ${n === 1 ? 'is' : 'are'} waiting to be sent.`;
+    else if (apiUrl && !failed) t += ' Everything you added has been sent.';
+    if (failed) t += ` ${plural(failed, 'change')} couldn't be saved: see the top of the home screen.`;
+    el.textContent = t;
+    $('install-btn').hidden = standalone || !apiUrl;
+  }
+
   function wire() {
     // iOS only shows :active press states when a touch listener exists.
     document.addEventListener('touchstart', () => {}, { passive: true });
@@ -2547,7 +3018,7 @@
     document.addEventListener('click', (e) => {
       const t = e.target;
       const ext = t.closest('a[data-external]');
-      if (ext && inTelegram && typeof tg.openLink === 'function') {
+      if (ext && inTelegram && tg && typeof tg.openLink === 'function') {
         e.preventDefault();
         tg.openLink(ext.href);
         return;
@@ -2558,6 +3029,20 @@
         if (d) closeLayer(d);
         return;
       }
+      const fix = t.closest('[data-op-fix]');
+      if (fix) return fixOp(Number(fix.dataset.opFix));
+      const drop = t.closest('[data-op-drop]');
+      if (drop) return discardOp(Number(drop.dataset.opDrop));
+      if (t.closest('[data-sync-now]')) {
+        if (!pumping) {
+          retryDelay = 0;
+          if (navigator.onLine === false) toast("You're offline. It's sent by itself once you're back online.");
+          else pump();
+        }
+        return;
+      }
+      if (t.closest('[data-install-hide]')) return hideInstallTip();
+      if (t.closest('[data-install]')) return openInstall();
       const opener = t.closest('[data-open]');
       if (opener) {
         const what = opener.dataset.open;
@@ -2998,18 +3483,32 @@
     });
     window.addEventListener('online', () => {
       if (!apiUrl || !groupId) return;
+      retryDelay = 0;
       if (!server) {
         if (loadError) retryBoot();
       } else {
+        pump();
         refresh();
       }
     });
     window.addEventListener('offline', () => {
-      if (server && apiUrl) showBanner(`You're offline. Changes can't be saved until you're back online.`, { warn: true });
+      if (server && apiUrl) showBanner(offlineText(timeFmt.format(new Date(lastSync))), { warn: true });
+      if (state) renderNotes();
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && server && apiUrl && Date.now() - lastSync > 30000) refresh();
+      if (!apiUrl || !server) return;
+      if (document.visibilityState === 'hidden') return askBgSync();
+      if (ops.some((o) => !o.failed && o.oid)) pump();
+      if (Date.now() - lastSync > 30000) refresh();
     });
+    $('install-btn').addEventListener('click', openInstall);
+    $('install-copy').addEventListener('click', copyHomeLink);
+    if ('serviceWorker' in navigator) {
+      // The background sender hands over to the open app instead of sending twice.
+      navigator.serviceWorker.addEventListener('message', (e) => {
+        if (e.data && e.data.type === 'splitbot-sync' && server) pump();
+      });
+    }
     const schemeMQ = window.matchMedia('(prefers-color-scheme: dark)');
     if (schemeMQ.addEventListener) schemeMQ.addEventListener('change', () => { if (!telegramThemed()) applyScheme(); });
   }
@@ -3021,9 +3520,17 @@
   }
 
   function boot() {
+    // Telegram's loading screen goes away now, not when telegram.org's script finally arrives.
+    if (inTelegram) {
+      tgPost('web_app_ready');
+      tgPost('web_app_expand');
+    }
     setupTelegram();
     if (telegramThemed()) applyScheme();
     wire();
+    if (document.readyState === 'complete') loadTelegramScript();
+    else window.addEventListener('load', loadTelegramScript);
+    registerWorker();
     if (!apiUrl && inTelegram && !isDemoQuery) {
       return showGate('Almost set up',
         'This app link is missing its server address. Open your Google Sheet → Split → Check Bot Status and set the Mini App link it shows in @BotFather (Bot Settings → Configure Mini App).');
@@ -3033,14 +3540,32 @@
       setServer(clone(loadDemoStore()));
       return;
     }
+    loadOutbox();
     const cached = readCache();
     if (cached) setServer(cached.s, { cached: true, time: cached.t });
+    if (location.hash === '#install' && !standalone) {
+      // Opened from "Add to home screen" in Telegram: keep the link clean for the home screen.
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (err) { /* ignore */ }
+      openInstall();
+    }
     if (!navigator.onLine && cached) {
-      showBanner(`You're offline. Showing what you saw at ${timeFmt.format(new Date(cached.t))}.`, { retry: true, warn: true });
+      showBanner(offlineText(timeFmt.format(new Date(cached.t))), { retry: true, warn: true });
       loadError = new ApiError('offline', 0);
+      if (ops.length) pump();
       return;
     }
     refresh();
+    // Kept changes go first: each answer brings the whole group back anyway.
+    if (ops.some((o) => !o.failed)) pump();
+  }
+
+  // The service worker keeps a copy of the app on this phone so it opens with no internet,
+  // and checks for a new version in the background.
+  function registerWorker() {
+    if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol) || params.get('nosw') === '1') return;
+    const go = () => navigator.serviceWorker.register('sw.js').catch(() => { /* private mode etc.: works online only */ });
+    if (document.readyState === 'complete') go();
+    else window.addEventListener('load', go);
   }
 
   boot();

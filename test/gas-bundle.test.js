@@ -20,8 +20,18 @@ function tripGroup(opts) {
   const riya = w.user(222, 'Riya');
   const amit = w.user(333, 'Amit', 'K');
   const welcome = w.addBotToGroup(GROUP, arjun, [111, 222, 333], { admins: [arjun, riya, amit] });
-  assert.equal(welcome.length, 1, 'one welcome message');
+  assert.equal(welcome.length, 2, 'a welcome, then the Open button for the top of the chat');
+  assertOpenPin(welcome[1], false);
   return { w, arjun, riya, amit, welcome: welcome[0] };
+}
+
+// "📊 Open SplitBot": pinned when the bot may pin, otherwise it asks people to pin it.
+function assertOpenPin(msg, pinned) {
+  assert.match(msg.text, /^📊 Tap Open for balances/);
+  assert.equal(/Long-press this message and tap Pin/.test(msg.text), !pinned, msg.text);
+  const btn = allButtons(msg);
+  assert.equal(btn.length, 1);
+  assert.match(btn[0].text, /Open SplitBot/);
 }
 
 function texts(r) { return r.replies.map((m) => m.text).join(' || '); }
@@ -89,9 +99,10 @@ test('connect greets groups the bot was added to before it was connected', () =>
   const res = w.ctx.connectBotConfig({ bot_token: w.telegram.token, webapp_url: w.EXEC_URL });
   assert.equal(res.ok, true);
   const msgs = w.telegram.chats[GROUP.id].messages;
-  assert.equal(msgs.length, 1);
+  assert.equal(msgs.length, 2);
   assert.match(msgs[0].text, /Everyone's in the splits: Arjun\./);
   assert.equal(allButtons(msgs[0]).length, 0, 'nothing to tap');
+  assertOpenPin(msgs[1], false);
 });
 
 test('adding the bot puts everyone it can see in the splits at once, with nothing to tap', () => {
@@ -99,13 +110,31 @@ test('adding the bot puts everyone it can see in the splits at once, with nothin
   assert.match(welcome.text, /Everyone's in the splits: Arjun Kapoor, Riya and Amit K\./);
   assert.doesNotMatch(welcome.text, /I'm in|tap/i);
   assert.equal(allButtons(welcome).length, 0);
-  assert.equal(w.telegram.chats[GROUP.id].messages.length, 1, 'one message');
+  assert.equal(w.telegram.chats[GROUP.id].messages.length, 2, 'the welcome and the Open button, nothing else');
   const r = arjun.say(GROUP, '@SplitDemoBot dinner 3000 I paid');
   assert.match(texts(r), /₹1,000/, 'split three ways without anyone tapping anything');
   assert.doesNotMatch(texts(r), /haven't seen/);
   // An "I'm in" button on a welcome from an older version still answers.
   const old = w.user(222, 'Riya').press(welcome, 'join');
   assert.equal(old.answered, true);
+  assertHealthy(w);
+});
+
+test('added as an admin, the bot pins 📊 Open at the top of the group, and /open brings a fresh one down', () => {
+  const { w } = connected();
+  const arjun = w.user(111, 'Arjun');
+  const msgs = w.addBotToGroup(GROUP, arjun, [111], { asAdmin: true });
+  assert.equal(msgs.length, 2);
+  assertOpenPin(msgs[1], true);
+  const chat = w.telegram.chats[GROUP.id];
+  assert.deepEqual(chat.pinned, [msgs[1].message_id]);
+  // The first expense doesn't post it again.
+  arjun.say(GROUP, '@SplitDemoBot chai 120 I paid');
+  assert.equal(chat.messages.filter((m) => /^📊 Tap Open/.test(m.text)).length, 1);
+  const r = arjun.say(GROUP, '/open');
+  const fresh = r.replies.find((m) => /^📊 Tap Open/.test(m.text));
+  assertOpenPin(fresh, true);
+  assert.deepEqual(chat.pinned, [fresh.message_id], 'the old one is unpinned');
   assertHealthy(w);
 });
 
@@ -1161,8 +1190,9 @@ test('groups already in use keep working, and groups the owner adds need no appr
 
   const owner = w.user(500, 'Arjun', 'Kapoor', 'arjun_kapoor');
   const mine = w.addBotToGroup(TRIP, owner, [500, 222]);
-  assert.equal(mine.length, 1);
+  assert.equal(mine.length, 2);
   assert.match(mine[0].text, /In the splits so far: Arjun Kapoor\./);
+  assertOpenPin(mine[1], false);
   assert.equal(w.scriptProps.getProperty('OWNER_ID'), '500', 'owner learned from the group add');
   assertHealthy(w);
 });

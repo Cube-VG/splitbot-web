@@ -5,6 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>SplitBot</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="SplitBot">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#17191e" media="(prefers-color-scheme: dark)">
   <link rel="preconnect" href="https://script.google.com" crossorigin>
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
   <script>
@@ -14,8 +24,13 @@
       var d = document.documentElement, scheme = 'light';
       try {
         var m = /[#&]tgWebAppThemeParams=([^&]*)/.exec(location.hash);
-        if (m) {
-          var t = JSON.parse(decodeURIComponent(m[1]));
+        var raw = m ? decodeURIComponent(m[1]) : '';
+        if (!raw) {
+          // Reopened, or the app changed the URL: Telegram's launch data is kept here.
+          try { raw = (JSON.parse(sessionStorage.getItem('__telegram__initParams') || 'null') || {}).tgWebAppThemeParams || ''; } catch (e) {}
+        }
+        if (raw) {
+          var t = typeof raw === 'string' ? JSON.parse(raw) : raw;
           for (var k in t) d.style.setProperty('--tg-theme-' + k.replace(/_/g, '-'), t[k]);
           var n = /^#[0-9a-f]{6}$/i.test(t.bg_color || '') ? parseInt(t.bg_color.slice(1), 16) : 0xffffff;
           scheme = ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 < 128 ? 'dark' : 'light';
@@ -27,7 +42,6 @@
     })();
   </script>
   <link rel="stylesheet" href="styles.css">
-  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body class="miniapp">
@@ -64,6 +78,9 @@
     <symbol id="i-user-plus" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.5"/><path d="M3.5 20a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6"/></symbol>
     <symbol id="i-checkc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.7 2.7L16 9.6"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.8 19.5h18.4zM12 10v4.5M12 17.2v.01"/></symbol>
     <symbol id="i-logo" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M11 4.6a7.4 7.4 0 0 0 0 14.8zM13 4.6a7.4 7.4 0 0 1 0 14.8z"/></symbol>
   </svg>
 
@@ -307,6 +324,30 @@
     </div>
   </dialog>
 
+  <!-- ADD TO HOME SCREEN -->
+  <dialog id="sheet-install" class="sheet" aria-labelledby="install-title">
+    <div class="scrim" data-close></div>
+    <div class="panel">
+      <div class="drag-zone"><div class="grab" aria-hidden="true"></div>
+      <header class="sheet-head">
+      <h2 id="install-title" tabindex="-1" autofocus>Add to home screen</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header></div>
+      <div class="panel-body">
+    <div class="sheet-body">
+      <div class="install-hero">
+        <img src="icons/icon-192.png" width="64" height="64" alt="">
+        <p>It opens like an app, even with no internet. Expenses you add offline are sent by themselves once you're back online.</p>
+      </div>
+      <ol id="install-steps" class="install-steps"></ol>
+      <button id="install-go" type="button" class="btn primary block" hidden></button>
+      <button id="install-copy" type="button" class="btn tonal block" hidden>Copy link</button>
+      <p id="install-note" class="hint" hidden>This link signs you in as you. Don't share it.</p>
+    </div>
+      </div>
+    </div>
+  </dialog>
+
   <!-- BALANCES -->
   <dialog id="sheet-balances" class="screen alt" aria-labelledby="balances-title">
     <header class="sheet-head">
@@ -456,6 +497,14 @@
             <button id="import-csv-btn" type="button" class="btn primary"><svg class="ic sm"><use href="#i-upload"/></svg>Import CSV</button>
             <button id="export-csv-btn" type="button" class="btn"><svg class="ic sm"><use href="#i-download"/></svg>Export CSV</button>
           </div>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-phone-h">
+        <h3 id="set-phone-h" class="section-title">On this phone</h3>
+        <div class="list pad">
+          <p id="settings-sync" class="hint"></p>
+          <button id="install-btn" type="button" class="btn tonal block"><svg class="ic sm"><use href="#i-phone"/></svg>Add to home screen</button>
         </div>
       </section>
 

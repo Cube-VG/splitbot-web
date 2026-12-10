@@ -133,6 +133,16 @@ function stampVersion(code, hash) {
   return code.replace(re, (_m, v) => `var LIB_VERSION = '${v}-${hash}';`);
 }
 
+// Fingerprint of the web app's files: the service worker on people's phones fetches a new
+// copy of the app when it changes (the Apps Script version alone misses app-only releases).
+function appHash() {
+  const h = require('crypto').createHash('sha1');
+  const files = ['app.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'sw.js']
+    .concat(fs.readdirSync(path.join(DOCS_DIR, 'icons')).sort().map((f) => 'icons/' + f));
+  files.forEach((f) => h.update(f + '\0').update(fs.readFileSync(path.join(DOCS_DIR, f))));
+  return h.digest('hex').slice(0, 10);
+}
+
 function main() {
   fs.mkdirSync(DIST_DIR, { recursive: true });
   const rawLib = buildLibraryCode();
@@ -146,7 +156,7 @@ function main() {
   fs.writeFileSync(sheetOut, sheetBundle, 'utf8');
   // Published with the site, so every SplitBot can tell its organiser when a newer one is out.
   const version = libBundle.match(/var LIB_VERSION = '([^']+)';/)[1];
-  fs.writeFileSync(path.join(DOCS_DIR, 'version.json'), JSON.stringify({ version }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(DOCS_DIR, 'version.json'), JSON.stringify({ version, app: appHash() }) + '\n', 'utf8');
 
   console.log('Built single-file Apps Script bundles:');
   console.log(' -', path.relative(ROOT, sheetOut), `(${Math.round(Buffer.byteLength(sheetBundle) / 1024)} KB)`);

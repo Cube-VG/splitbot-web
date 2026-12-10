@@ -56,6 +56,8 @@ function createHarness() {
       }
       if (url.endsWith('/getChatMember')) {
         const uid = String(body.user_id);
+        // The bot itself (999) is an admin that may pin, unless a test says otherwise.
+        if (uid === '999') return { ok: true, result: { status: http.botCanPin === false ? 'member' : 'administrator', can_pin_messages: true } };
         return { ok: true, result: { status: uid === '9999' ? 'left' : 'member' } };
       }
       return { ok: true, result: { message_id: calls.length } };
@@ -84,12 +86,20 @@ test('End-to-end Goa trip through Telegram webhook, callbacks, daily trigger, an
   ];
 
   // 1. Rahul adds the bot: he and Riya (the admins) are in at once, with nothing to tap
+  const beforeJoin = calls.length;
   Bot.handleWebhook({
     update_id: upd++,
     my_chat_member: { chat: { id: gid, title: 'Goa 🌴', type: 'supergroup' }, from: users[0], new_chat_member: { status: 'member' } }
   }, { k: 'sec123' }, store, http);
-  assert.match(calls.at(-1).body.text, /in the splits: Rahul and Riya/);
-  assert.equal(calls.at(-1).body.reply_markup, undefined);
+  const joinCalls = calls.slice(beforeJoin);
+  const welcome = joinCalls.find((c) => c.url.endsWith('/sendMessage') && /in the splits/.test(c.body.text));
+  assert.match(welcome.body.text, /in the splits: Rahul and Riya/);
+  assert.equal(welcome.body.reply_markup, undefined);
+  // ...followed by an Open button pinned at the top of the chat
+  const openMsg = joinCalls.find((c) => c.url.endsWith('/sendMessage') && /Tap Open/.test(c.body.text));
+  assert.match(openMsg.body.reply_markup.inline_keyboard[0][0].url, /^https:\/\/t\.me\//);
+  assert.equal(calls.at(-1).url.split('/').pop(), 'pinChatMessage');
+  assert.equal(calls.at(-1).body.disable_notification, true);
 
   // Deduplicate repeated update_id (Apps Script 302 retry guard)
   const dup = Bot.handleWebhook({ update_id: 1, message: { chat: { id: gid, type: 'supergroup' }, from: { id: 1, first_name: 'X' }, text: '@splitbot help' } }, { k: 'sec123' }, store, http);
@@ -194,4 +204,59 @@ test('End-to-end Goa trip through Telegram webhook, callbacks, daily trigger, an
   const kickedInit = Telegram.signInitData({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 9999, first_name: 'Outsider' }) }, '999:TEST_BOT_TOKEN');
   const apiKicked = Api.handleGet({ action: 'state', group: String(gid), initData: kickedInit }, store, http);
   assert.equal(apiKicked.status, 403);
+});
+
+test('the Open button is pinned once in a group the bot was already in, asks to be pinned when it cannot, and pins when made admin', () => {
+  const { store, calls, http } = createHarness();
+  http.botCanPin = false;
+  const gid = -100555;
+  const rahul = { id: 101, first_name: 'Rahul' };
+  let upd = 500;
+  const say = (text) => Bot.handleWebhook({ update_id: upd++, message: { chat: { id: gid, type: 'supergroup', title: 'Trip' }, from: rahul, text } }, { k: 'sec123' }, store, http);
+  const sent = (from) => calls.slice(from).filter((c) => /\/(sendMessage|editMessageText|pinChatMessage|unpinChatMessage)$/.test(c.url));
+
+  // A group from before 4.5: no welcome happened, the first expense brings the Open button.
+  let mark = calls.length;
+  say('@splitbot dinner 1000 I paid');
+  let out = sent(mark);
+  const confirm = out.findIndex((c) => /^✅/.test(c.body.text || ''));
+  const openMsg = out.findIndex((c) => /Tap Open/.test(c.body.text || ''));
+  assert.ok(confirm !== -1 && openMsg > confirm, 'the Open message comes after the expense reply');
+  assert.ok(!out.some((c) => c.url.endsWith('/pinChatMessage')), 'no pin attempt without the right to pin');
+  const edited = out.find((c) => c.url.endsWith('/editMessageText'));
+  const openId = edited.body.message_id;
+  assert.match(edited.body.text, /Long-press this message and tap Pin/, 'when the bot cannot pin, it asks people to');
+  assert.equal(edited.body.reply_markup.inline_keyboard[0][0].text, '📊 Open SplitBot');
+
+  // Only once: the next expense does not post it again.
+  mark = calls.length;
+  say('@splitbot taxi 300 I paid');
+  assert.ok(!sent(mark).some((c) => /Tap Open/.test(c.body.text || '')));
+
+  // Made an admin: the same message is pinned and the request to pin it is removed.
+  http.botCanPin = true;
+  mark = calls.length;
+  Bot.handleWebhook({
+    update_id: upd++,
+    my_chat_member: { chat: { id: gid, title: 'Trip', type: 'supergroup' }, from: rahul, old_chat_member: { status: 'member' }, new_chat_member: { status: 'administrator', can_pin_messages: true } }
+  }, { k: 'sec123' }, store, http);
+  out = sent(mark);
+  const pin = out.find((c) => c.url.endsWith('/pinChatMessage'));
+  assert.equal(pin.body.message_id, openId);
+  const cleaned = out.find((c) => c.url.endsWith('/editMessageText') && c.body.message_id === openId);
+  assert.ok(cleaned && !/Long-press/.test(cleaned.body.text));
+
+  // /open posts a fresh one at the bottom, pins it and unpins the old one.
+  mark = calls.length;
+  say('/open');
+  out = sent(mark);
+  const fresh = out.find((c) => c.url.endsWith('/pinChatMessage'));
+  assert.notEqual(fresh.body.message_id, openId);
+  assert.equal(out.find((c) => c.url.endsWith('/unpinChatMessage')).body.message_id, openId);
+
+  // Help carries the button too.
+  mark = calls.length;
+  say('@splitbot help');
+  const help = sent(mark).find((c) => /Add an expense/.test(c.body.text || ''));
+  assert.equal(help.body.reply_markup.inline_keyboard[0][0].text, '📊 Open SplitBot');
 });

@@ -308,6 +308,18 @@ class FakeTelegram {
       case 'sendChatAction':
         if (!chatRec && Number(body.chat_id) > 0) return this.fail(403, "Forbidden: bot can't initiate conversation with a user");
         return { ok: true, result: true };
+      case 'pinChatMessage':
+      case 'unpinChatMessage': {
+        if (!chatRec) return this.fail(400, 'Bad Request: chat not found');
+        const isAdmin = (chatRec.admins || []).some((u) => String(u.id) === String(this.bot.id));
+        if (!isAdmin) return this.fail(400, 'Bad Request: not enough rights to manage pinned messages in the chat');
+        const m = chatRec.messages.find((x) => x.message_id === Number(body.message_id));
+        if (!m) return this.fail(400, 'Bad Request: message to pin not found');
+        chatRec.pinned = chatRec.pinned || [];
+        if (method === 'pinChatMessage') chatRec.pinned.push(m.message_id);
+        else chatRec.pinned = chatRec.pinned.filter((id) => id !== m.message_id);
+        return { ok: true, result: true };
+      }
       case 'leaveChat':
         if (!chatRec || !chatRec.members.has(this.bot.id)) return this.fail(400, 'Bad Request: chat not found');
         chatRec.members.delete(this.bot.id);

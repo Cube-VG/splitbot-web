@@ -41,6 +41,8 @@ Stuck? **Split → Check Bot Status** in the Sheet fixes what it can and tells y
 
 **With a free AI key** ([Groq](https://console.groq.com/keys) for speed, [Gemini](https://aistudio.google.com/apikey) for bill photos): voice notes in any language (Hinglish too), bill photos with "tap your items", forwarded UPI screenshots, everyday sentences, questions ("how much on food?"), and prices looked up online. A looked-up price is saved only after someone taps ✅ Save.
 
+**Works with no internet.** In the Mini App, tap **Add to home screen** once. SplitBot then opens from its own icon even offline, and expenses you add are kept on your phone and sent by themselves when you're back online. Each one is saved exactly once, however many times it's retried. The bot pins an **📊 Open SplitBot** message at the top of the group (make it an admin with *Pin messages*), and `/open` posts a fresh one.
+
 Everything is free. There is no Pro tier.
 
 ## Your data and your costs
@@ -74,7 +76,7 @@ No dependencies: plain Node 18+ and Apps Script V8.
 | `gas-lib/` | The bot: money maths (`01_Money`), ledger (`02_Ledger`), debt simplifying (`03_Simplify`), message parser (`04_Parser`), Splitwise import/export, AI (Groq, Gemini, Claude), storage, Telegram, bot logic, Mini App API, entry points |
 | `gas-sheet/` | Sheet menu and the **Connect** dialog |
 | `dist/SplitBot.gs` | The generated single file people paste. Don't edit it by hand; run `npm run build:gas` |
-| `docs/` | The website on GitHub Pages: overview, setup guide, Telegram Mini App, UPI pay page |
+| `docs/` | The website on GitHub Pages: overview, setup guide, Telegram Mini App (with `sw.js`, which keeps it working offline), UPI pay page |
 | `test/` | Node tests, a simulated Apps Script world (`gas-sim.js`) and a Playwright UI check |
 
 **Hosting the web pages yourself:** fork this repo, turn on GitHub Pages for `docs/`, and enter your `app.html` and `pay.html` addresses in **Connect → Advanced options**.

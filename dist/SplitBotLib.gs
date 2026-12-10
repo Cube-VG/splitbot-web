@@ -3535,6 +3535,9 @@ var Storage = (function () {
         remove: function (k) { delete cacheMap[k]; }
       },
       appendEvent: function (ev) {
+        if (ev.unique && ev.event_id && events.some(function (e) { return e.event_id === ev.event_id; })) {
+          return { event_id: ev.event_id, duplicate: true };
+        }
         var record = {
           event_id: ev.event_id || makeId('ev'),
           ts: ev.ts || Date.now(),
@@ -3663,6 +3666,14 @@ var Storage = (function () {
       return cachedEvents;
     }
 
+    // Looks in the sheet itself, not this run's copy: another run may have just written it.
+    function hasEventRow(eventId) {
+      var sheet = getEventsSheet();
+      var lastRow = sheet.getLastRow();
+      if (lastRow <= 1) return false;
+      return Boolean(sheet.getRange(2, 1, lastRow - 1, 1).createTextFinder(String(eventId)).matchEntireCell(true).findNext());
+    }
+
     function rebuildTabs() {
       var events = loadAllEvents();
       var groupIds = {};
@@ -3735,6 +3746,8 @@ var Storage = (function () {
         var lock = LockService.getScriptLock();
         lock.waitLock(10000);
         try {
+          // A retried save (same client id) must never become a second row.
+          if (ev.unique && ev.event_id && hasEventRow(ev.event_id)) return { event_id: ev.event_id, duplicate: true };
           var record = {
             event_id: ev.event_id || makeId('ev'),
             ts: ev.ts || Date.now(),
@@ -4414,6 +4427,70 @@ var Bot = (function () {
     return { text: text, url: 'https://t.me/' + bot + '?' + (inGroup ? 'startapp' : 'start') + '=' + appStartPayload(groupId, extraHash, inGroup ? 512 : 64) };
   }
 
+  // ---- "📊 Open SplitBot", pinned at the top of the group
+  // The app should be one tap away without scrolling up to an old expense. Telegram shows
+  // no bot menu button in groups, so a pinned message carries the button. Pinning needs the
+  // bot to be an admin; if it isn't, the message asks people to pin it themselves, and the
+  // bot pins it as soon as it is made an admin.
+  var OPEN_PIN_TEXT = '📊 Tap Open for balances, expenses and settle-up.\n' +
+    '📲 In the app, tap "Add to home screen" to add expenses even with no internet.';
+  var OPEN_PIN_HINT = '\n📌 Long-press this message and tap Pin so Open stays at the top of the chat ' +
+    '(or make me an admin and I\'ll pin it).';
+
+  function openPinMarkup(props, chatId) {
+    var btn = appButton(props, chatId, chatId, '📊 Open SplitBot');
+    return btn ? { inline_keyboard: [[btn]] } : null;
+  }
+
+  // Asks first, so a bot that isn't an admin never makes a failing call (and the group gets the hint).
+  function canPin(token, chatId, http) {
+    var botId = Number(String(token || '').split(':')[0]);
+    if (!botId) return false;
+    var res = Telegram.apiCall(token, 'getChatMember', { chat_id: chatId, user_id: botId }, http);
+    var m = res && res.ok && res.result;
+    return Boolean(m && (m.status === 'creator' || (m.status === 'administrator' && m.can_pin_messages !== false)));
+  }
+
+  function pinMessage(token, chatId, messageId, http) {
+    if (!canPin(token, chatId, http)) return false;
+    var res = Telegram.apiCall(token, 'pinChatMessage', { chat_id: chatId, message_id: Number(messageId), disable_notification: true }, http);
+    return Boolean(res && res.ok);
+  }
+
+  function postOpenPin(store, chatId, token, http) {
+    var markup = /^\d+$/.test(String(chatId)) ? null : openPinMarkup(store.props, chatId);
+    if (!markup) return false;
+    var key = 'OPEN_PIN_' + chatId;
+    var prev = String(store.props.get(key) || '').split(':')[0];
+    var sent = Telegram.sendMessage(token, chatId, OPEN_PIN_TEXT, { reply_markup: markup, disable_notification: true }, http);
+    var mid = sent && sent.ok && sent.result && sent.result.message_id;
+    if (!mid) return false;
+    var pinned = pinMessage(token, chatId, mid, http);
+    if (pinned && /^\d+$/.test(prev) && prev !== String(mid)) {
+      Telegram.apiCall(token, 'unpinChatMessage', { chat_id: chatId, message_id: Number(prev) }, http);
+    }
+    if (!pinned) Telegram.editMessageText(token, chatId, mid, OPEN_PIN_TEXT + OPEN_PIN_HINT, { reply_markup: markup }, http);
+    store.props.set(key, mid + (pinned ? '' : ':unpinned'));
+    return true;
+  }
+
+  // Groups that started before this existed get the pinned button once, after their next expense.
+  function ensureOpenPin(store, chatId, token, http) {
+    if (/^\d+$/.test(String(chatId)) || store.props.get('OPEN_PIN_' + chatId)) return;
+    postOpenPin(store, chatId, token, http);
+  }
+
+  // Made an admin after asking people to pin it: pin it now and drop the request.
+  function pinOpenNow(store, chatId, token, http) {
+    var key = 'OPEN_PIN_' + chatId;
+    var m = /^(\d+):unpinned$/.exec(String(store.props.get(key) || ''));
+    if (!m || !pinMessage(token, chatId, m[1], http)) return false;
+    store.props.set(key, m[1]);
+    var markup = openPinMarkup(store.props, chatId);
+    if (markup) Telegram.editMessageText(token, chatId, Number(m[1]), OPEN_PIN_TEXT, { reply_markup: markup }, http);
+    return true;
+  }
+
   // Notices within half an hour when the organiser switches on the Main Mini App in @BotFather.
   function refreshMainApp(store, token, http) {
     if (!token || store.props.get('MAIN_APP_ON') === '1' || store.cache.get('main_app_chk')) return;
@@ -4745,6 +4822,7 @@ var Bot = (function () {
       reply_markup: { inline_keyboard: keyboard }
     }, http);
     checkBudgetAlerts(store, state, parsed.amount_paise, chatId, token, http);
+    ensureOpenPin(store, chatId, token, http);
     store.rebuildTabs();
     return ev;
   }
@@ -5105,6 +5183,11 @@ var Bot = (function () {
     return false;
   }
 
+  function helpMarkup(props, chatId) {
+    var open = appButton(props, chatId, chatId, '📊 Open SplitBot');
+    return open && !/^\d+$/.test(String(chatId)) ? { reply_markup: { inline_keyboard: [[open]] } } : {};
+  }
+
   function handleCommand(store, state, actorId, cleanText, chatId, token, http, rawMsg) {
     var low = cleanText.toLowerCase().trim();
     var cur = state.settings.base_currency || 'INR';
@@ -5156,8 +5239,16 @@ var Bot = (function () {
         'Put people in: ' + tag + ' add @Riya @Amit (type @ and pick them)',
         'Friend without Telegram: ' + tag + ' add Mom',
         'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
-        'Your UPI for pay links: ' + tag + ' upi yourid@okbank'
-      ].concat(helpAiLines(store.props, tag)).join('\n'), {}, http);
+        'Your UPI for pay links: ' + tag + ' upi yourid@okbank',
+        'Open the app: /open (puts the Open button at the top of the chat)'
+      ].concat(helpAiLines(store.props, tag)).join('\n'), helpMarkup(store.props, chatId), http);
+      return true;
+    }
+
+    if (/^\/?(open|app)$/.test(low) && rawMsg.chat.type !== 'private') {
+      if (!postOpenPin(store, chatId, token, http)) {
+        Telegram.sendMessage(token, chatId, "The app isn't set up yet. In the Google Sheet, click Split → Check Bot Status.", {}, http);
+      }
       return true;
     }
 
@@ -6074,9 +6165,11 @@ var Bot = (function () {
       if (!wasOut && isAdmin && oldSt === 'member' && !privacyOff(store, token, http)) {
         Telegram.sendMessage(token, chat.id, "👍 Thanks! Now I'll add people to the splits the moment they write here.", {}, http);
       }
+      if (!wasOut && isAdmin) pinOpenNow(store, cgid, token, http);
       // Greet only when newly added, not when promoted to admin.
       if (wasOut) {
         sendWelcome(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
+        postOpenPin(store, cgid, token, http);
       }
       return { ok: true };
     }
@@ -6420,8 +6513,8 @@ var Bot = (function () {
 
 // === 11_Api.js ===
 /**
- * Mini App JSON API handler. Validates Telegram initData HMAC + getChatMember
- * before reading or mutating any group state.
+ * Mini App JSON API handler. Checks who is asking (Telegram initData, or the device key a
+ * home-screen install keeps) and getChatMember before reading or mutating any group state.
  *
  * Transport contract (Apps Script Web App):
  * - GET  <exec>?action=state|export_csv&group=..&initData=..       -> e.parameter
@@ -6438,6 +6531,52 @@ var Api = (function () {
     budget_paise: 'number'
   };
 
+  // ---- Device keys
+  // Telegram's sign-in (initData) is only good for a day and only exists inside Telegram.
+  // The home-screen app, and expenses saved offline that reach the server days later, sign
+  // in with a device key instead: "<user id>.<issued, base36 seconds>.<HMAC>", signed with a
+  // secret derived from the bot token. Membership is still checked with Telegram every time.
+  var DEVICE_KEY_MAX_AGE = 365 * 86400;
+  var DEVICE_KEY_RENEW_AGE = 7 * 86400;
+  var DEVICE_KEY_RE = /^(\d{1,20})\.([0-9a-z]{1,10})\.([0-9a-f]{32})$/;
+
+  function deviceKeySig(userId, t36, botToken) {
+    var secret = Hmac.hmacSha256Bytes(Hmac.utf8Bytes('SplitBotDeviceKey'), Hmac.utf8Bytes(botToken));
+    return Hmac.bytesToHex(Hmac.hmacSha256Bytes(secret, Hmac.utf8Bytes('device|' + userId + '|' + t36))).slice(0, 32);
+  }
+
+  function signDeviceKey(userId, issuedSec, botToken) {
+    var t36 = Math.floor(issuedSec).toString(36);
+    return String(userId) + '.' + t36 + '.' + deviceKeySig(String(userId), t36, botToken);
+  }
+
+  function verifyDeviceKey(key, botToken) {
+    var m = DEVICE_KEY_RE.exec(String(key || ''));
+    if (!m || !botToken || deviceKeySig(m[1], m[2], botToken) !== m[3]) {
+      return { ok: false, reason: 'This phone is not signed in any more. Open SplitBot from your Telegram group once to sign in again.' };
+    }
+    var issued = parseInt(m[2], 36);
+    var age = Date.now() / 1000 - issued;
+    if (age > DEVICE_KEY_MAX_AGE || age < -600) {
+      return { ok: false, reason: 'This phone has not been used for a year, so it was signed out. Open SplitBot from your Telegram group once to sign in again.' };
+    }
+    return { ok: true, user: { id: Number(m[1]) }, issued: issued };
+  }
+
+  // Sent back with the group so the app always holds a fresh key.
+  function deviceKeyFor(auth, botToken) {
+    if (!botToken || !auth || !auth.via || !/^\d+$/.test(String(auth.user && auth.user.id))) return '';
+    var now = Date.now() / 1000;
+    if (auth.via === 'key' && now - auth.keyIssued < DEVICE_KEY_RENEW_AGE) return '';
+    return signDeviceKey(auth.user.id, now, botToken);
+  }
+
+  function withDeviceKey(body, auth, store) {
+    var k = deviceKeyFor(auth, store.props.get('BOT_TOKEN'));
+    if (k) body.device_key = k;
+    return body;
+  }
+
   function authenticate(params, store, http) {
     var botToken = store.props.get('BOT_TOKEN');
     var groupId = String((params && params.group) || '');
@@ -6448,25 +6587,35 @@ var Api = (function () {
     }
 
     var initData = params.initData || '';
-    if (!initData) {
-      return { ok: false, status: 401, error: 'Open SplitBot from Telegram so it can check who you are (no Telegram login data was sent).' };
+    var verified = initData ? Telegram.verifyInitData(initData, botToken, 86400) : null;
+    var via = 'tg';
+    if (!verified || !verified.ok || !verified.user) {
+      // Telegram's sign-in is missing or a day old: a device key from this phone still works.
+      if (params.key) {
+        verified = verifyDeviceKey(params.key, botToken);
+        via = 'key';
+      }
+      if (!verified) {
+        return { ok: false, status: 401, error: 'Open SplitBot from Telegram so it can check who you are (no Telegram login data was sent).' };
+      }
+      if (!verified.ok || !verified.user) {
+        return { ok: false, status: 401, error: verified.reason || 'Unauthorized' };
+      }
     }
-    var verified = Telegram.verifyInitData(initData, botToken, 86400);
-    if (!verified.ok || !verified.user) {
-      return { ok: false, status: 401, error: verified.reason || 'Unauthorized' };
-    }
+    var who = { ok: true, groupId: groupId, user: verified.user, via: via, keyIssued: verified.issued || 0 };
 
     // Asking Telegram costs a round trip on every load, so a "yes" is remembered for 6 hours.
     var memberKey = 'mbr_' + groupId + '_' + verified.user.id;
-    if (store.cache && store.cache.get(memberKey)) return { ok: true, groupId: groupId, user: verified.user };
+    if (store.cache && store.cache.get(memberKey)) return who;
     var memberCheck = Telegram.getChatMember(botToken, groupId, verified.user.id, http);
     var status = memberCheck && memberCheck.ok && memberCheck.result && memberCheck.result.status;
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
-    joinOnOpen(store, groupId, verified.user, { token: botToken, http: http });
+    // A device key carries no name, and its owner was put in the splits when it was issued.
+    if (via === 'tg') joinOnOpen(store, groupId, verified.user, { token: botToken, http: http });
     if (store.cache) store.cache.put(memberKey, '1', 21600);
-    return { ok: true, groupId: groupId, user: verified.user };
+    return who;
   }
 
   // Opening the app from the group puts the person in its splits, like writing there does
@@ -6526,8 +6675,11 @@ var Api = (function () {
       return { status: 200, body: { ok: true, csv: ImportExport.exportGroupCsv(st) } };
     }
     if (action !== 'state') return fail('Unknown action');
-    return { status: 200, body: buildGroupPayload(store, auth.groupId, auth.user.id) };
+    return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id), auth, store) };
   }
+
+  var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true };
+  var OP_ID_RE = /^[A-Za-z0-9_-]{8,40}$/;
 
   function fail(msg, status) {
     return { status: status || 400, body: { ok: false, error: msg } };
@@ -6594,13 +6746,29 @@ var Api = (function () {
     var gid = auth.groupId;
     var actorId = String(auth.user.id);
     var action = data.action;
-    var state = Ledger.reduceGroup(store.listEvents(gid), gid);
+    var groupEvents = store.listEvents(gid);
+    var state = Ledger.reduceGroup(groupEvents, gid);
     var cur = state.settings.base_currency || 'INR';
+
+    // Changes the app may send again (saved offline, or a reply lost on a weak connection)
+    // carry the app's own id, which becomes the event id: the second copy is skipped, even
+    // if the group changed since and the change would no longer pass the checks below.
+    var opId = OP_ACTIONS[action] && OP_ID_RE.test(String(data.op_id || '')) ? 'op_' + data.op_id : '';
+    if (opId && groupEvents.some(function (e) { return e.event_id === opId; })) {
+      return { status: 200, body: withDeviceKey(Object.assign(buildGroupPayload(store, gid, actorId), { duplicate: true }), auth, store) };
+    }
+    function append(ev) {
+      if (opId) {
+        ev.event_id = opId;
+        ev.unique = true;
+      }
+      return store.appendEvent(ev);
+    }
 
     if (action === 'add_expense') {
       var add = resolveExpenseInput(data, state, cur, actorId);
       if (add.error) return fail(add.error);
-      store.appendEvent({
+      append({
         group_id: gid,
         type: 'expense',
         actor_id: actorId,
@@ -6634,9 +6802,9 @@ var Api = (function () {
       if (data.desc !== undefined && String(data.desc).trim()) editPayload.desc = String(data.desc).trim();
       if (data.category !== undefined && String(data.category).trim()) editPayload.category = String(data.category).toLowerCase();
       if (!target.from_kitty) editPayload.payer_id = ed.payerId;
-      store.appendEvent({ group_id: gid, type: 'edit', actor_id: actorId, ref_event_id: data.event_id, payload: editPayload });
+      append({ group_id: gid, type: 'edit', actor_id: actorId, ref_event_id: data.event_id, payload: editPayload });
     } else if (action === 'undo' && data.event_id) {
-      store.appendEvent({ group_id: gid, type: 'undo', actor_id: actorId, ref_event_id: data.event_id, payload: {} });
+      append({ group_id: gid, type: 'undo', actor_id: actorId, ref_event_id: data.event_id, payload: {} });
     } else if (action === 'bill_claim' && data.bill_id && data.item_id) {
       var claimer = String(data.member_id || actorId);
       if (!state.billsById[data.bill_id]) return fail('Unknown bill', 404);
@@ -6678,7 +6846,7 @@ var Api = (function () {
       if (!(payPaise > 0)) return fail('Invalid amount');
       // Same rule as the bot's 👍 button: the person who paid cannot confirm their own payment.
       if (actorId === fromId) return fail('Only the receiver can confirm this payment', 403);
-      store.appendEvent({
+      append({
         group_id: gid,
         type: 'payment',
         actor_id: actorId,
@@ -6743,14 +6911,16 @@ var Api = (function () {
     // Rewriting the Expenses/Balances tabs takes a second or more; the app should not wait.
     // They are rebuilt by the next bot message, the nightly run, or when the Sheet is opened.
     store.props.set('TABS_DIRTY', '1');
-    return { status: 200, body: buildGroupPayload(store, gid, actorId) };
+    return { status: 200, body: withDeviceKey(buildGroupPayload(store, gid, actorId), auth, store) };
   }
 
   return {
     authenticate: authenticate,
     buildGroupPayload: buildGroupPayload,
     handleGet: handleGet,
-    handlePost: handlePost
+    handlePost: handlePost,
+    signDeviceKey: signDeviceKey,
+    verifyDeviceKey: verifyDeviceKey
   };
 })();
 
@@ -6759,7 +6929,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.4.0-a4fdcc5';
+var LIB_VERSION = '4.5.0-ad456ec';
 
 function getVersion() {
   return LIB_VERSION;

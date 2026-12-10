@@ -261,3 +261,80 @@ test('a group member who opens the app is in its splits; someone who left is out
   const ex = res.body.expenses.find((e) => e.desc === 'Chai');
   assert.ok(ex && !('777' in ex.shares), 'left members are not in a split by default');
 });
+
+test('a home-screen device key signs in without Telegram, renews itself, and can be refused', () => {
+  const store = makeStore();
+  const viaTg = Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101) }, store, http);
+  assert.equal(viaTg.status, 200);
+  const key = viaTg.body.device_key;
+  assert.match(key, /^101\.[0-9a-z]+\.[0-9a-f]{32}$/, 'opening in Telegram hands the app a device key');
+
+  const viaKey = Api.handleGet({ action: 'state', group: GID, key }, store, http);
+  assert.equal(viaKey.status, 200);
+  assert.equal(viaKey.body.actor_id, '101');
+  assert.equal(viaKey.body.device_key, undefined, 'a fresh key is not re-issued on every call');
+
+  // An expired Telegram sign-in falls back to the key the phone holds.
+  const stale = initDataFor(101, { authDate: Math.floor(Date.now() / 1000) - 3 * 86400 });
+  assert.equal(Api.handleGet({ action: 'state', group: GID, initData: stale }, store, http).status, 401);
+  assert.equal(Api.handleGet({ action: 'state', group: GID, initData: stale, key }, store, http).status, 200);
+
+  const tampered = key.replace(/^101\./, '102.');
+  assert.equal(Api.handleGet({ action: 'state', group: GID, key: tampered }, store, http).status, 401);
+  const otherBot = Api.signDeviceKey(101, Date.now() / 1000, '999:OTHER');
+  assert.equal(Api.handleGet({ action: 'state', group: GID, key: otherBot }, store, http).status, 401);
+  const old = Api.signDeviceKey(101, Date.now() / 1000 - 400 * 86400, TOKEN);
+  const oldRes = Api.handleGet({ action: 'state', group: GID, key: old }, store, http);
+  assert.equal(oldRes.status, 401);
+  assert.match(oldRes.body.error, /Open SplitBot from your Telegram group/);
+
+  const weekOld = Api.signDeviceKey(101, Date.now() / 1000 - 8 * 86400, TOKEN);
+  const renewed = Api.handleGet({ action: 'state', group: GID, key: weekOld }, store, http);
+  assert.equal(renewed.status, 200);
+  assert.match(renewed.body.device_key, /^101\./, 'a key older than a week comes back renewed');
+
+  // Someone who left the Telegram group is refused even with a valid key.
+  const leftKey = Api.signDeviceKey(555, Date.now() / 1000, TOKEN);
+  assert.equal(Api.handleGet({ action: 'state', group: GID, key: leftKey }, store, http).status, 403);
+  assert.equal(Api.handlePost(JSON.stringify({ action: 'add_expense', group: GID, key: leftKey, desc: 'x', amount: 10 }), store, http).status, 403);
+});
+
+test('a change sent twice with the same op_id is saved once, even if it would fail the checks now', () => {
+  const store = makeStore();
+  const count = () => store.listEvents(GID).length;
+  const key = Api.signDeviceKey(101, Date.now() / 1000, TOKEN);
+  const send = (action, fields) => Api.handlePost(JSON.stringify(Object.assign({ action, group: GID, key }, fields)), store, http);
+
+  const first = send('add_expense', { op_id: 'k3j9x2abcd01', desc: 'Offline dinner', amount: 900, payer_id: '101', split_ids: ['101', '102', '103'] });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const ex = first.body.expenses.find((e) => e.desc === 'Offline dinner');
+  assert.equal(ex.event_id, 'op_k3j9x2abcd01', 'the app knows the id before the server answers');
+  const n = count();
+
+  const again = send('add_expense', { op_id: 'k3j9x2abcd01', desc: 'Offline dinner', amount: 900, payer_id: '101', split_ids: ['101', '102', '103'] });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.duplicate, true);
+  assert.equal(count(), n, 'no second row');
+  assert.equal(again.body.expenses.filter((e) => e.desc === 'Offline dinner').length, 1);
+
+  // Even a retry that would now be refused (unknown person in the split) reports success.
+  const changed = send('add_expense', { op_id: 'k3j9x2abcd01', desc: 'Offline dinner', amount: 900, split_ids: ['ghost'] });
+  assert.equal(changed.status, 200);
+  assert.equal(count(), n);
+
+  // Edit, undo and settle-up queued behind it reference the known id and are deduplicated too.
+  assert.equal(send('edit_expense', { op_id: 'edit00000001', event_id: ex.event_id, amount: 1200, split_ids: ['101', '102'] }).status, 200);
+  assert.equal(send('edit_expense', { op_id: 'edit00000001', event_id: ex.event_id, amount: 1200, split_ids: ['101', '102'] }).body.duplicate, true);
+  assert.equal(count(), n + 1);
+  const pay = { op_id: 'pay000000001', from_id: '102', to_id: '101', amount: 50 };
+  assert.equal(send('confirm_payment', pay).status, 200);
+  assert.equal(send('confirm_payment', pay).body.duplicate, true);
+  assert.equal(send('undo', { op_id: 'undo00000001', event_id: ex.event_id }).status, 200);
+  assert.equal(send('undo', { op_id: 'undo00000001', event_id: ex.event_id }).body.duplicate, true);
+  assert.equal(count(), n + 3);
+  assert.ok(!send('add_expense', { desc: 'probe', amount: 1, op_id: 'bad id!' }).body.expenses.some((e) => e.event_id === 'op_bad id!'), 'malformed op ids are ignored');
+
+  // The store itself refuses a second row with the same id (two requests racing).
+  const dup = store.appendEvent({ event_id: 'op_k3j9x2abcd01', unique: true, group_id: GID, type: 'expense', payload: {} });
+  assert.equal(dup.duplicate, true);
+});

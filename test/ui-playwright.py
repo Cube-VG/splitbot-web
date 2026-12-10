@@ -165,7 +165,8 @@ def feed_row(page, needle):
 
 def wait_row_saved(page, needle):
     page.wait_for_function(
-        "(n) => { const r = [...document.querySelectorAll('.feed-row')].find((b) => b.textContent.includes(n)); return r && !r.hasAttribute('aria-disabled'); }",
+        "(n) => { const r = [...document.querySelectorAll('.feed-row')].find((b) => b.textContent.includes(n));"
+        " return r && !r.hasAttribute('aria-disabled') && !/Saving…|Not sent yet/.test(r.textContent); }",
         arg=needle,
     )
 
@@ -270,9 +271,17 @@ def main():
         with sync_playwright() as p:
             browser = p.chromium.launch()
 
-            def new_context(tg_cfg=None, viewport=MOBILE, motion="reduce"):
-                ctx = browser.new_context(viewport=viewport, permissions=["clipboard-read", "clipboard-write"], reduced_motion=motion)
+            def new_context(tg_cfg=None, viewport=MOBILE, motion="reduce", sw=False):
+                # Service workers stay off except in the offline tests: requests they answer
+                # skip page.route, which the other tests rely on.
+                ctx = browser.new_context(viewport=viewport, permissions=["clipboard-read", "clipboard-write"], reduced_motion=motion,
+                                          service_workers="allow" if sw else "block")
                 ctx.add_init_script(f"window.__TG_CFG = {json.dumps(tg_cfg or {})};")
+                # Telegram's launch data, as Telegram leaves it for the app (and its script) to read.
+                ctx.add_init_script("""(() => { const c = window.__TG_CFG || {}; if (!c.initData) return;
+                  try { sessionStorage.setItem('__telegram__initParams', JSON.stringify({ tgWebAppData: c.initData,
+                    tgWebAppVersion: c.version || '8.0', tgWebAppPlatform: c.platform || 'unknown',
+                    tgWebAppThemeParams: c.theme ? JSON.stringify(c.theme) : undefined })); } catch (e) {} })();""")
                 ctx.route("https://telegram.org/js/telegram-web-app.js",
                           lambda route: route.fulfill(status=200, content_type="application/javascript", body=TG_STUB))
                 return ctx
@@ -293,14 +302,14 @@ def main():
 
             def api_state(page, gid=GID):
                 return page.evaluate(
-                    "([api, gid]) => fetch(api + '?' + new URLSearchParams({ action: 'state', group: gid, initData: Telegram.WebApp.initData })).then((r) => r.json())",
+                    "([api, gid]) => fetch(api + '?' + new URLSearchParams({ action: 'state', group: gid, initData: window.__TG_CFG.initData })).then((r) => r.json())",
                     [api, gid],
                 )
 
             def api_post(page, body, gid=GID):
                 return page.evaluate(
                     """([api, gid, body]) => fetch(api + '?api=1', { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                         body: JSON.stringify(Object.assign({ group: gid, initData: Telegram.WebApp.initData }, body)) }).then((r) => r.json())""",
+                         body: JSON.stringify(Object.assign({ group: gid, initData: window.__TG_CFG.initData }, body)) }).then((r) => r.json())""",
                     [api, gid, body],
                 )
 
@@ -681,7 +690,7 @@ def main():
             page.wait_for_load_state("networkidle")
             assert not any(e["desc"] == "Scooter rental" for e in api_state(page)["expenses"])
 
-            # Optimistic add rolled back when the server fails, form comes back with the reason.
+            # Optimistic add the server refuses: rolled back, the form comes back with the reason.
             held = hold(page, is_post)
             page.click("#fab-add")
             wait_open(page, "#sheet-expense")
@@ -690,19 +699,34 @@ def main():
             tg_main(page)
             poll(page, lambda: len(held) > 0)
             row = feed_row(page, "Parasailing")
-            assert row.get_attribute("aria-disabled") == "true" and "Saving…" in row.text_content()
+            assert "Saving…" in row.text_content()
+            assert row.get_attribute("aria-disabled") is None, "a row being saved can already be opened"
             page.screenshot(path=str(STATES / "saving-pending.png"))
-            held[0].fulfill(status=200, headers={"Access-Control-Allow-Origin": "*", "Content-Type": "application/json"},
-                            body=json.dumps({"ok": False, "error": "The sheet is busy. Try again in a moment.", "_status": 503}))
+            answer = {"Access-Control-Allow-Origin": "*", "Content-Type": "application/json"}
+            held[0].fulfill(status=200, headers=answer,
+                            body=json.dumps({"ok": False, "error": "Shares must add up to the amount", "_status": 400}))
             page.unroute(is_post)
             wait_open(page, "#sheet-expense")
-            wait_text(page, "#exp-form-error", "The sheet is busy")
-            assert feed_row(page, "Parasailing").count() == 0, "failed add must roll back"
+            wait_text(page, "#exp-form-error", "Shares must add up")
+            assert feed_row(page, "Parasailing").count() == 0, "refused add must roll back"
             assert page.input_value("#exp-desc") == "Parasailing" and page.input_value("#exp-amount") == "3000"
             assert "notify:error" in tg(page)["haptics"]
             page.screenshot(path=str(STATES / "save-failed-rolled-back.png"))
-            tg_main(page)  # retry works
+            # Try again; this time the server is busy (503): the change waits on the phone, then goes.
+            held = hold(page, is_post)
+            tg_main(page)
+            poll(page, lambda: len(held) > 0)
+            held[0].fulfill(status=200, headers=answer,
+                            body=json.dumps({"ok": False, "error": "The sheet is busy. Try again in a moment.", "_status": 503}))
+            page.unroute(is_post)
+            wait_text(page, "#toast", "Saved on this phone")
+            wait_text(page, "#bill-banners", "1 change on this phone, not sent yet")
+            assert "Not sent yet" in feed_row(page, "Parasailing").text_content()
+            assert not is_open(page, "#sheet-expense")
+            page.screenshot(path=str(STATES / "kept-after-hiccup.png"))
+            page.click("[data-sync-now]")
             wait_row_saved(page, "Parasailing")
+            assert len([e for e in api_state(page)["expenses"] if e["desc"] == "Parasailing"]) == 1
 
             # Foreign currency keeps the original amount visible.
             page.click("#fab-add")
@@ -852,7 +876,7 @@ def main():
             page.route(is_state_get, lambda route: route.abort())
             page.reload()
             page.wait_for_selector("#app-error:not([hidden])")
-            assert "Couldn't reach SplitBot. Showing what you saw at" in text(page, "#app-error-text")
+            assert "Couldn't reach SplitBot, showing what you saw at" in text(page, "#app-error-text")
             assert page.is_visible("#app-error-retry") and "overall" in text(page, "#summary")
             page.screenshot(path=str(STATES / "refresh-failed-cached.png"))
             page.unroute(is_state_get)
@@ -867,13 +891,32 @@ def main():
             page.fill("#exp-desc", "Offline coffee")
             page.fill("#exp-amount", "120")
             tg_main(page)
-            wait_text(page, "#exp-form-error", "You're offline")
-            assert is_open(page, "#sheet-expense"), "nothing typed is lost offline"
+            # Kept on the phone: the sheet closes, the row says it isn't sent yet, nothing reaches the server.
+            wait_closed(page, "#sheet-expense")
+            wait_text(page, "#toast", "Saved on this phone")
+            wait_text(page, "#bill-banners", "1 change on this phone, not sent yet")
+            assert "Not sent yet" in feed_row(page, "Offline coffee").text_content()
+            stored = page.evaluate("Object.entries(localStorage).filter(([k]) => k.startsWith('splitbot_outbox_v1:')).map(([, v]) => JSON.parse(v))")
+            assert len(stored) == 1 and stored[0][0]["action"] == "add_expense" and stored[0][0]["payload"]["desc"] == "Offline coffee", stored
             page.screenshot(path=str(STATES / "offline-save.png"))
-            tg_back(page)
+            # Edit it while still offline: the edit queues behind the add.
+            feed_row(page, "Offline coffee").click()
+            wait_open(page, "#sheet-detail")
+            page.click("#detail-edit")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-amount", "150")
+            tg_main(page)
+            wait_closed(page, "#sheet-expense")
+            wait_text(page, "#bill-banners", "2 changes on this phone, not sent yet")
             page.screenshot(path=str(STATES / "offline-cached.png"))
             ctx.set_offline(False)
             page.wait_for_selector("#app-error", state="hidden")
+            wait_row_saved(page, "Offline coffee")
+            wait_text(page, "#toast", "Your 2 waiting changes were sent")
+            assert page.locator("#bill-banners .note-wait").count() == 0
+            coffee = [e for e in api_state(page)["expenses"] if e["desc"] == "Offline coffee"]
+            assert len(coffee) == 1 and coffee[0]["amount_paise"] == 15000 and coffee[0]["event_id"].startswith("op_"), coffee
+            assert page.evaluate("Object.keys(localStorage).filter((k) => k.startsWith('splitbot_outbox_v1:')).length") == 0
             ctx.close()
 
             # No cache + server unreachable -> full screen with retry.
@@ -1101,6 +1144,92 @@ def main():
             assert is_open(page, "#sheet-settle"), "only the sheet closes"
             tg_back(page)
             wait_closed(page, "#sheet-settle")
+            ctx.close()
+
+            # ---------------- 12. Offline app: opens with no internet, sends what waited ----------------
+            def shell_cached(page):
+                return page.evaluate("caches.keys().then((k) => k.some((n) => n.startsWith('splitbot-shell-')))") and \
+                    page.evaluate("Boolean(navigator.serviceWorker.controller)")
+
+            ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME, "platform": "ios"}, sw=True)
+            page = track(ctx.new_page(), "offline-app", expect_fail=True)
+            page.goto(app_url)
+            wait_text(page, "#summary", "overall")
+            poll(page, lambda: shell_cached(page), timeout=15)
+            ctx.set_offline(True)
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Ferry tickets")
+            page.fill("#exp-amount", "450")
+            tg_main(page)
+            wait_closed(page, "#sheet-expense")
+            wait_text(page, "#bill-banners", "1 change on this phone, not sent yet")
+            # Closed and opened again with no internet: the page comes from the phone, the expense is still there.
+            page.reload()
+            wait_text(page, "#group-title", "Goa")
+            wait_text(page, "#app-error-text", "You're offline")
+            assert "Not sent yet" in feed_row(page, "Ferry tickets").text_content()
+            assert not any(e["desc"] == "Ferry tickets" for e in json.loads(urllib.request.urlopen(
+                api + "?" + urllib.parse.urlencode({"action": "state", "group": GID, "initData": init_riya})).read())["expenses"])
+            page.screenshot(path=str(STATES / "offline-reopened.png"))
+            ctx.set_offline(False)
+            wait_row_saved(page, "Ferry tickets")
+            ferry = [e for e in api_state(page)["expenses"] if e["desc"] == "Ferry tickets"]
+            assert len(ferry) == 1, ferry
+            # The same change sent again (a lost answer, or the background sender) is saved once.
+            again = api_post(page, {"action": "add_expense", "desc": "Ferry tickets", "amount": 450, "op_id": ferry[0]["event_id"][3:]})
+            assert again["ok"] is True and again.get("duplicate") is True, again
+            assert len([e for e in api_state(page)["expenses"] if e["desc"] == "Ferry tickets"]) == 1
+
+            # Home-screen tip (phone, inside Telegram): the link it opens carries this person's key.
+            wait_text(page, "#bill-banners", "Add SplitBot to your home screen")
+            page.click("[data-install]")
+            wait_open(page, "#sheet-install")
+            assert "Open in Safari" in text(page, "#install-steps")
+            page.screenshot(path=str(STATES / "install-sheet-telegram.png"))
+            page.click("#install-go")
+            home = tg(page)["opened"][-1]
+            assert "k=102." in home and home.endswith("#install") and f"group={GID}" in home, home
+            tg_back(page)
+            wait_closed(page, "#sheet-install")
+            page.click("[data-install-hide]")
+            wait_text(page, "#toast", "from Settings")
+            assert page.locator("[data-install]").count() == 0
+            ctx.close()
+
+            # The home-screen app: no Telegram at all, signed in by the key in its link.
+            ctx = new_context()
+            page = track(ctx.new_page(), "home-screen")
+            page.goto(home)
+            wait_open(page, "#sheet-install")
+            assert "#install" not in page.url and "k=102." in page.url, page.url
+            page.keyboard.press("Escape")
+            wait_closed(page, "#sheet-install")
+            wait_text(page, "#summary", "overall")
+            assert feed_row(page, "Ferry tickets").count() == 1
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Bus to Panjim")
+            page.fill("#exp-amount", "90")
+            page.click("#exp-save")
+            wait_row_saved(page, "Bus to Panjim")
+            st = json.loads(urllib.request.urlopen(api + "?" + urllib.parse.urlencode({"action": "state", "group": GID, "initData": init_riya})).read())
+            bus = [e for e in st["expenses"] if e["desc"] == "Bus to Panjim"]
+            assert len(bus) == 1 and bus[0]["actor_id"] == "102", bus
+            page.screenshot(path=str(STATES / "home-screen-app.png"))
+            ctx.close()
+
+            # telegram.org never answers: the app still opens (it no longer waits for that script).
+            ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME})
+            ctx.unroute("https://telegram.org/js/telegram-web-app.js")
+            stuck = []
+            ctx.route("https://telegram.org/js/telegram-web-app.js", lambda route: stuck.append(route))
+            page = track(ctx.new_page(), "slow-telegram", expect_fail=True)
+            page.goto(app_url, wait_until="domcontentloaded")
+            wait_text(page, "#summary", "overall")
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            assert page.is_visible("#exp-save"), "own Save button when Telegram's MainButton isn't there"
             ctx.close()
 
             browser.close()

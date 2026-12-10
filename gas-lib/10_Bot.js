@@ -444,6 +444,70 @@ var Bot = (function () {
     return { text: text, url: 'https://t.me/' + bot + '?' + (inGroup ? 'startapp' : 'start') + '=' + appStartPayload(groupId, extraHash, inGroup ? 512 : 64) };
   }
 
+  // ---- "📊 Open SplitBot", pinned at the top of the group
+  // The app should be one tap away without scrolling up to an old expense. Telegram shows
+  // no bot menu button in groups, so a pinned message carries the button. Pinning needs the
+  // bot to be an admin; if it isn't, the message asks people to pin it themselves, and the
+  // bot pins it as soon as it is made an admin.
+  var OPEN_PIN_TEXT = '📊 Tap Open for balances, expenses and settle-up.\n' +
+    '📲 In the app, tap "Add to home screen" to add expenses even with no internet.';
+  var OPEN_PIN_HINT = '\n📌 Long-press this message and tap Pin so Open stays at the top of the chat ' +
+    '(or make me an admin and I\'ll pin it).';
+
+  function openPinMarkup(props, chatId) {
+    var btn = appButton(props, chatId, chatId, '📊 Open SplitBot');
+    return btn ? { inline_keyboard: [[btn]] } : null;
+  }
+
+  // Asks first, so a bot that isn't an admin never makes a failing call (and the group gets the hint).
+  function canPin(token, chatId, http) {
+    var botId = Number(String(token || '').split(':')[0]);
+    if (!botId) return false;
+    var res = Telegram.apiCall(token, 'getChatMember', { chat_id: chatId, user_id: botId }, http);
+    var m = res && res.ok && res.result;
+    return Boolean(m && (m.status === 'creator' || (m.status === 'administrator' && m.can_pin_messages !== false)));
+  }
+
+  function pinMessage(token, chatId, messageId, http) {
+    if (!canPin(token, chatId, http)) return false;
+    var res = Telegram.apiCall(token, 'pinChatMessage', { chat_id: chatId, message_id: Number(messageId), disable_notification: true }, http);
+    return Boolean(res && res.ok);
+  }
+
+  function postOpenPin(store, chatId, token, http) {
+    var markup = /^\d+$/.test(String(chatId)) ? null : openPinMarkup(store.props, chatId);
+    if (!markup) return false;
+    var key = 'OPEN_PIN_' + chatId;
+    var prev = String(store.props.get(key) || '').split(':')[0];
+    var sent = Telegram.sendMessage(token, chatId, OPEN_PIN_TEXT, { reply_markup: markup, disable_notification: true }, http);
+    var mid = sent && sent.ok && sent.result && sent.result.message_id;
+    if (!mid) return false;
+    var pinned = pinMessage(token, chatId, mid, http);
+    if (pinned && /^\d+$/.test(prev) && prev !== String(mid)) {
+      Telegram.apiCall(token, 'unpinChatMessage', { chat_id: chatId, message_id: Number(prev) }, http);
+    }
+    if (!pinned) Telegram.editMessageText(token, chatId, mid, OPEN_PIN_TEXT + OPEN_PIN_HINT, { reply_markup: markup }, http);
+    store.props.set(key, mid + (pinned ? '' : ':unpinned'));
+    return true;
+  }
+
+  // Groups that started before this existed get the pinned button once, after their next expense.
+  function ensureOpenPin(store, chatId, token, http) {
+    if (/^\d+$/.test(String(chatId)) || store.props.get('OPEN_PIN_' + chatId)) return;
+    postOpenPin(store, chatId, token, http);
+  }
+
+  // Made an admin after asking people to pin it: pin it now and drop the request.
+  function pinOpenNow(store, chatId, token, http) {
+    var key = 'OPEN_PIN_' + chatId;
+    var m = /^(\d+):unpinned$/.exec(String(store.props.get(key) || ''));
+    if (!m || !pinMessage(token, chatId, m[1], http)) return false;
+    store.props.set(key, m[1]);
+    var markup = openPinMarkup(store.props, chatId);
+    if (markup) Telegram.editMessageText(token, chatId, Number(m[1]), OPEN_PIN_TEXT, { reply_markup: markup }, http);
+    return true;
+  }
+
   // Notices within half an hour when the organiser switches on the Main Mini App in @BotFather.
   function refreshMainApp(store, token, http) {
     if (!token || store.props.get('MAIN_APP_ON') === '1' || store.cache.get('main_app_chk')) return;
@@ -775,6 +839,7 @@ var Bot = (function () {
       reply_markup: { inline_keyboard: keyboard }
     }, http);
     checkBudgetAlerts(store, state, parsed.amount_paise, chatId, token, http);
+    ensureOpenPin(store, chatId, token, http);
     store.rebuildTabs();
     return ev;
   }
@@ -1135,6 +1200,11 @@ var Bot = (function () {
     return false;
   }
 
+  function helpMarkup(props, chatId) {
+    var open = appButton(props, chatId, chatId, '📊 Open SplitBot');
+    return open && !/^\d+$/.test(String(chatId)) ? { reply_markup: { inline_keyboard: [[open]] } } : {};
+  }
+
   function handleCommand(store, state, actorId, cleanText, chatId, token, http, rawMsg) {
     var low = cleanText.toLowerCase().trim();
     var cur = state.settings.base_currency || 'INR';
@@ -1186,8 +1256,16 @@ var Bot = (function () {
         'Put people in: ' + tag + ' add @Riya @Amit (type @ and pick them)',
         'Friend without Telegram: ' + tag + ' add Mom',
         'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
-        'Your UPI for pay links: ' + tag + ' upi yourid@okbank'
-      ].concat(helpAiLines(store.props, tag)).join('\n'), {}, http);
+        'Your UPI for pay links: ' + tag + ' upi yourid@okbank',
+        'Open the app: /open (puts the Open button at the top of the chat)'
+      ].concat(helpAiLines(store.props, tag)).join('\n'), helpMarkup(store.props, chatId), http);
+      return true;
+    }
+
+    if (/^\/?(open|app)$/.test(low) && rawMsg.chat.type !== 'private') {
+      if (!postOpenPin(store, chatId, token, http)) {
+        Telegram.sendMessage(token, chatId, "The app isn't set up yet. In the Google Sheet, click Split → Check Bot Status.", {}, http);
+      }
       return true;
     }
 
@@ -2104,9 +2182,11 @@ var Bot = (function () {
       if (!wasOut && isAdmin && oldSt === 'member' && !privacyOff(store, token, http)) {
         Telegram.sendMessage(token, chat.id, "👍 Thanks! Now I'll add people to the splits the moment they write here.", {}, http);
       }
+      if (!wasOut && isAdmin) pinOpenNow(store, cgid, token, http);
       // Greet only when newly added, not when promoted to admin.
       if (wasOut) {
         sendWelcome(store, Ledger.reduceGroup(store.listEvents(cgid), cgid), cgid, token, http);
+        postOpenPin(store, cgid, token, http);
       }
       return { ok: true };
     }
