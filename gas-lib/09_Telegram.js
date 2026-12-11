@@ -39,6 +39,14 @@ var Telegram = (function () {
     return apiCall(token, 'getChatMember', { chat_id: chatId, user_id: userId }, http);
   }
 
+  function getChat(token, chatId, http) {
+    return apiCall(token, 'getChat', { chat_id: chatId }, http);
+  }
+
+  function createChatInviteLink(token, chatId, name, http) {
+    return apiCall(token, 'createChatInviteLink', { chat_id: chatId, name: name }, http);
+  }
+
   function leaveChat(token, chatId, http) {
     return apiCall(token, 'leaveChat', { chat_id: chatId }, http);
   }
@@ -113,6 +121,8 @@ var Telegram = (function () {
     answerCallback: answerCallback,
     getChatMember: getChatMember,
     leaveChat: leaveChat,
+    getChat: getChat,
+    createChatInviteLink: createChatInviteLink,
     downloadFileBase64: downloadFileBase64,
     verifyInitData: verifyInitData,
     signInitData: signInitData

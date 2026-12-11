@@ -1042,3 +1042,11 @@ html.fresh .app, html.fresh .composer { visibility: hidden; }
 @media (min-width: 768px) {
   .p-card { inline-size: 200px; }
 }
+
+/* Invite with a link */
+.invite-panel { display: grid; gap: 10px; align-items: stretch; padding-block: 12px 14px; }
+.invite-panel .install-link { margin: 0; }
+.invite-panel p { margin: 0; }
+.invite-panel .steps { margin: 0; padding-inline-start: 20px; display: grid; gap: 6px; }
+.row-icon.teal { background: var(--teal-soft); color: var(--teal); }
+#invite-btn[aria-expanded="true"] .row-chev { transform: rotate(90deg); }

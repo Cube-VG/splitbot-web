@@ -113,6 +113,7 @@ function createLocalApp(opts) {
       if (/\/getChatMember$/.test(targetUrl)) {
         return { ok: true, result: { status: nonMembers.has(String(body.user_id)) ? 'left' : 'member' } };
       }
+      if (/\/createChatInviteLink$/.test(targetUrl)) return { ok: true, result: { invite_link: 'https://t.me/+LocalInvite' } };
       return { ok: true, result: { message_id: sentTelegram.length, status: 'member' } };
     },
     getJson: () => ({ ok: true }),

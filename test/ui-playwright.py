@@ -64,6 +64,7 @@ TG_STUB = r"""
     setHeaderColor: function (c) { log.header.push(c); },
     onEvent: function (name, fn) { (log.handlers[name] = log.handlers[name] || []).push(fn); },
     openLink: function (u) { log.opened.push(u); },
+    openTelegramLink: function (u) { log.opened.push(u); },
     MainButton: {
       setParams: function (o) { if ('text' in o) log.main.text = o.text; if ('is_visible' in o) log.main.visible = o.is_visible; return this; },
       hide: function () { log.main.visible = false; return this; },
@@ -1381,6 +1382,28 @@ def main():
             assert text(page, "#photo-btn-title") == "Change group photo"
             assert page.is_visible("#photo-remove")
             page.screenshot(path=str(STATES / "settings-photo.png"))
+
+            # Invite with a link: one tap shows the group's link, Share opens Telegram's share list.
+            # Not an admin yet: the steps to fix it, not an error.
+            def no_admin(route):
+                if route.request.method == "POST" and "invite_link" in (route.request.post_data or ""):
+                    return route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": False, "needs_admin": True, "_status": 409, "error": "SplitBot has to be an admin"}))
+                return route.continue_()
+            page.route(api + "*", no_admin)
+            page.click("#invite-btn")
+            poll(page, lambda: page.is_visible("#invite-admin"), timeout=10)
+            assert page.is_hidden("#invite-panel") and page.is_hidden("#settings-error")
+            page.unroute(api + "*", no_admin)
+            page.click("#invite-btn")
+            assert page.is_hidden("#invite-admin")
+            page.click("#invite-btn")
+            poll(page, lambda: page.input_value("#invite-link") == "https://t.me/+LocalInvite", timeout=10)
+            assert page.is_visible("#invite-share") and page.is_hidden("#invite-admin")
+            page.screenshot(path=str(STATES / "invite-link.png"))
+            page.click("#invite-share")
+            poll(page, lambda: any("t.me/share/url" in u and "LocalInvite" in u for u in tg(page)["opened"] + tg(page).get("tgLinks", [])))
+            page.click("#invite-btn")
+            assert page.is_hidden("#invite-panel")
 
             # Group fund: put money in, change it, remove it, and pay an expense from it.
             page.locator("#set-kitty-h").scroll_into_view_if_needed()

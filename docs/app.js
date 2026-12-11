@@ -775,6 +775,7 @@
     return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' }, 25000);
   }
   async function apiPost(actionName, payload, gid) {
+    if (!apiUrl && actionName === 'invite_link') return { ok: true, link: 'https://t.me/+SplitBotDemoInvite' };
     if (!apiUrl) return mutateDemoStore(actionName, payload || {});
     const body = Object.assign({}, payload || {}, { action: actionName }, authFields(gid));
     return send(apiUrlWith('api=1'), {
@@ -3663,6 +3664,74 @@
     openLayer($('sheet-install'));
   }
 
+  // ---- Invite with a link: joining the Telegram group with it puts someone in the splits.
+  const inviteLinks = {};
+  async function toggleInvite() {
+    const btn = $('invite-btn');
+    const open = btn.getAttribute('aria-expanded') === 'true';
+    if (open) {
+      btn.setAttribute('aria-expanded', 'false');
+      $('invite-panel').hidden = true;
+      $('invite-admin').hidden = true;
+      return;
+    }
+    clearSheetError('settings-error');
+    const gid = state.group_id || groupId;
+    if (!inviteLinks[gid]) {
+      if (apiUrl && navigator.onLine === false) return sheetError('settings-error', 'Connect to the internet to get the invite link.');
+      setBusy(btn, true);
+      try {
+        const r = await apiPost('invite_link', {});
+        inviteLinks[gid] = r.link;
+      } catch (err) {
+        if (err.status === 409) {
+          btn.setAttribute('aria-expanded', 'true');
+          $('invite-admin').hidden = false;
+        } else {
+          sheetError('settings-error', err.status === 0 ? "Couldn't reach SplitBot. Try again." : err.message);
+        }
+        return;
+      } finally {
+        setBusy(btn, false);
+      }
+    }
+    $('invite-link').value = inviteLinks[gid];
+    btn.setAttribute('aria-expanded', 'true');
+    $('invite-admin').hidden = true;
+    $('invite-panel').hidden = false;
+    haptic('light');
+  }
+  function inviteText() {
+    return `Join “${state.settings.title || 'our group'}” on Telegram so SplitBot can split our expenses with you:`;
+  }
+  async function shareInvite() {
+    const link = $('invite-link').value;
+    if (!link) return;
+    // In Telegram, its own share list (any chat or contact); elsewhere the phone's share sheet.
+    if (inTelegram && tg && typeof tg.openTelegramLink === 'function') {
+      return tg.openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent(inviteText()));
+    }
+    if (navigator.share) {
+      try {
+        return await navigator.share({ text: inviteText() + ' ' + link });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    copyInvite();
+  }
+  async function copyInvite() {
+    const box = $('invite-link');
+    try {
+      await navigator.clipboard.writeText(box.value);
+      haptic('light');
+      return toast('Invite link copied');
+    } catch (err) { /* no clipboard access here */ }
+    box.focus();
+    box.select();
+    toast('Press and hold the link to copy it.');
+  }
+
   async function copyHomeLink() {
     const url = homeUrl();
     let ok = false;
@@ -4058,6 +4127,9 @@
       $('budget-input').blur();
       mutate('update_settings', { settings: { budget_paise: paise } }, { optimistic: true, success: paise ? `Budget set to ${fmt(paise)}` : 'Budget cleared', toast: true });
     });
+    $('invite-btn').addEventListener('click', toggleInvite);
+    $('invite-share').addEventListener('click', shareInvite);
+    $('invite-copy').addEventListener('click', copyInvite);
     $('photo-btn').addEventListener('click', () => $('photo-input').click());
     $('photo-input').addEventListener('change', async (e) => {
       const file = e.target.files && e.target.files[0];

@@ -294,6 +294,29 @@ var Api = (function () {
     return null;
   }
 
+  // A link that puts someone in the Telegram group; joining it adds them to the splits (the bot
+  // sees the join). A public group's own @link needs nothing; otherwise the bot makes one
+  // link once, which needs it to be an admin allowed to invite.
+  function inviteLink(gid, store, http) {
+    var key = 'INVITE_' + gid;
+    var saved = store.props.get(key);
+    if (saved) return { status: 200, body: { ok: true, link: saved } };
+    var token = store.props.get('BOT_TOKEN');
+    var chat = Telegram.getChat(token, gid, http);
+    var c = (chat && chat.ok && chat.result) || {};
+    var link = c.username ? 'https://t.me/' + c.username : c.invite_link || '';
+    if (!link) {
+      var made = Telegram.createChatInviteLink(token, gid, 'SplitBot', http);
+      link = (made && made.ok && made.result && made.result.invite_link) || '';
+      if (!link) {
+        var why = String((made && made.description) || '');
+        return { status: 409, body: { ok: false, needs_admin: true, error: 'SplitBot has to be an admin of this Telegram group to make an invite link.' + (why ? ' (Telegram: ' + why + ')' : '') } };
+      }
+    }
+    store.props.set(key, link);
+    return { status: 200, body: { ok: true, link: link } };
+  }
+
   function handlePost(body, store, http) {
     var data;
     try {
@@ -328,6 +351,8 @@ var Api = (function () {
 
     // A deleted group takes nothing more, not even changes that waited offline on a phone.
     if (state.deleted) return fail('This group was deleted, so nothing more can be saved in it.', 410);
+
+    if (action === 'invite_link') return inviteLink(gid, store, http);
 
     if (action === 'leave_group' || action === 'rejoin_group' || action === 'delete_group') {
       var lr = groupMembership(action, state, gid, actorId, auth, store, http);

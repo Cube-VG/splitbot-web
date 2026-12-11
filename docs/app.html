@@ -506,10 +506,35 @@
       <section class="group-section" aria-labelledby="set-members-h">
         <h3 id="set-members-h" class="section-title">Members</h3>
         <div id="member-list" class="list"></div>
+        <div class="list">
+          <button id="invite-btn" type="button" class="list-row tap" aria-expanded="false" aria-controls="invite-panel">
+            <span class="row-icon teal"><svg class="ic"><use href="#i-share"/></svg></span>
+            <span class="row-main"><span class="row-title">Invite with a link</span><span class="row-sub">Whoever joins the Telegram group with it is in the splits</span></span>
+            <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+          </button>
+          <div id="invite-panel" class="list-row invite-panel" hidden>
+            <label for="invite-link" class="visually-hidden">Invite link</label>
+            <input id="invite-link" class="install-link" readonly>
+            <div class="row gap">
+              <button id="invite-share" type="button" class="btn sm primary"><svg class="ic sm"><use href="#i-send"/></svg>Share</button>
+              <button id="invite-copy" type="button" class="btn sm">Copy</button>
+            </div>
+            <p class="hint">They join the Telegram group and SplitBot adds them at once: nobody has to tag them. Expenses from before they joined stay as they are.</p>
+          </div>
+          <div id="invite-admin" class="list-row invite-panel" hidden>
+            <p class="row-title">SplitBot needs to be an admin to make a link</p>
+            <ol class="hint steps">
+              <li>In Telegram, open this group and tap its name at the top.</li>
+              <li>Tap <b>Edit</b> (✏️) → <b>Administrators</b> → <b>Add Admin</b> and pick SplitBot.</li>
+              <li>Keep <b>Invite users via link</b> on and tap <b>Save</b>. Then tap Invite with a link again.</li>
+            </ol>
+            <p class="hint">Or share the group’s own link: tap the group’s name → <b>Add Members</b> → <b>Invite to Group via Link</b>. People who join that way are added too.</p>
+          </div>
+        </div>
         <form id="member-form" class="list inline-form" novalidate>
           <svg class="ic lead" aria-hidden="true"><use href="#i-user-plus"/></svg>
           <label for="new-member-name" class="visually-hidden">Name of person to add</label>
-          <input id="new-member-name" type="text" maxlength="40" required placeholder="Add someone by name" autocomplete="off">
+          <input id="new-member-name" type="text" maxlength="40" required placeholder="Add someone not on Telegram" autocomplete="off">
           <button type="submit" class="btn sm">Add</button>
         </form>
       </section>

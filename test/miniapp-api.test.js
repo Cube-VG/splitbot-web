@@ -121,7 +121,7 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
   // The edit/add submit picks the action with a ternary: mutate(id ? 'edit_expense' : 'add_expense', ...)
   for (const m of APP_JS.matchAll(/mutate\([a-z]+(?: === '[a-z]+')? \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
   // Leaving needs a zero balance and deleting needs the chat's owner: both have their own tests below.
-  const ownTests = ['leave_group', 'delete_group'];
+  const ownTests = ['leave_group', 'delete_group', 'invite_link'];
 
   const store = makeStore();
   const st = Api.buildGroupPayload(store, GID, '101');
@@ -522,4 +522,41 @@ test('group fund: a top-up can be changed or removed, and an expense can move to
   const again = post(store, '101', 'edit_expense', { event_id: snack.event_id, desc: 'Snacks', amount: 300, from_kitty: true, split_ids: ['101', '102', '103'] });
   assert.equal(again.body.expenses.find((e) => e.event_id === snack.event_id).from_kitty, true);
   assert.equal(sum(again.body), 0);
+});
+
+test('invite link: a public group shares its @link, a private one gets one link from the bot, kept for next time', () => {
+  const calls = [];
+  const mock = (chat, made) => ({
+    postJson: (url, _h, body) => {
+      const m = url.split('/').pop();
+      calls.push(m);
+      if (m === 'getChatMember') return { ok: true, result: { status: 'member' } };
+      if (m === 'getChat') return { ok: true, result: chat };
+      if (m === 'createChatInviteLink') return made;
+      return { ok: true, result: {} };
+    }
+  });
+  const ask = (store, h) => Api.handlePost(JSON.stringify({ action: 'invite_link', group: GID, initData: initDataFor(101) }), store, h);
+
+  const pub = ask(makeStore(), mock({ id: GID, username: 'goa_trip' }));
+  assert.deepEqual([pub.status, pub.body.link], [200, 'https://t.me/goa_trip']);
+
+  const store = makeStore();
+  calls.length = 0;
+  const made = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+AbC123' } }));
+  assert.deepEqual([made.status, made.body.link], [200, 'https://t.me/+AbC123']);
+  assert.ok(calls.includes('createChatInviteLink'));
+  calls.length = 0;
+  const again = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Other' } }));
+  assert.equal(again.body.link, 'https://t.me/+AbC123', 'the same link every time, not a new one per tap');
+  assert.ok(!calls.includes('createChatInviteLink') && !calls.includes('getChat'));
+
+  const noAdmin = ask(makeStore(), mock({ id: GID }, { ok: false, description: 'Bad Request: not enough rights to manage chat invite links' }));
+  assert.equal(noAdmin.status, 409);
+  assert.equal(noAdmin.body.needs_admin, true);
+  assert.match(noAdmin.body.error, /admin/);
+
+  // Someone outside the Telegram group gets no link.
+  const outsider = Api.handlePost(JSON.stringify({ action: 'invite_link', group: GID, initData: initDataFor(555) }), makeStore(), http);
+  assert.equal(outsider.status, 403);
 });
