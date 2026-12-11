@@ -233,7 +233,7 @@ test('explainPayment and describeExpense read like Splitwise', () => {
   assert.equal(Simplify.describeExpense({ desc: 'Taxi', amount_paise: 60000, payer_id: 'a', shares: { a: 30000, b: 30000, c: 0 } }, nameOf, 'INR'),
     'Taxi ₹600, paid by A, split by A and B (₹300 each)');
   assert.equal(Simplify.describeExpense({ desc: 'Beer', amount_paise: 50000, from_kitty: true, shares: { b: 50000 }, orig_currency: 'THB', orig_amount_paise: 20400 }, nameOf, 'INR'),
-    'Beer ₹500 [฿204], paid by the shared kitty, for B');
+    'Beer ₹500 [฿204], paid by the group fund, for B');
   const plan = Simplify.settlePlan(st, true);
   const why = Simplify.explainPayment(plan[0], st);
   assert.match(why, /^Why B → A ₹33\?/);

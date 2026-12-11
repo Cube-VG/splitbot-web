@@ -426,8 +426,8 @@
         <div id="category-bars" class="list pad"></div>
       </section>
       <section id="kitty-section" class="group-section" aria-labelledby="kitty-h">
-        <h3 id="kitty-h" class="section-title">Shared kitty</h3>
-        <div class="list pad"><p id="kitty-summary"></p></div>
+        <h3 id="kitty-h" class="section-title">Group fund</h3>
+        <button id="kitty-open" type="button" class="list list-row tap"><span class="av sm fund" aria-hidden="true"><svg class="ic"><use href="#i-wallet"/></svg></span><span class="row-main"><span id="kitty-summary" class="row-title"></span><span id="kitty-sub" class="row-sub"></span></span><svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       </section>
       <section class="group-section" aria-labelledby="card-h">
         <h3 id="card-h" class="section-title">Summary card</h3>
@@ -483,7 +483,19 @@
       <p id="settings-error" class="form-error sheet-error" role="alert" hidden></p>
 
       <section class="group-section" aria-labelledby="set-group-h">
-        <h3 id="set-group-h" class="section-title">Group name</h3>
+        <h3 id="set-group-h" class="section-title">Group photo &amp; name</h3>
+        <div class="list photo-pick">
+          <button id="photo-btn" type="button" class="list-row tap">
+            <span id="settings-photo" class="group-tile lg" aria-hidden="true"></span>
+            <span class="row-main"><span id="photo-btn-title" class="row-title">Add a group photo</span><span class="row-sub">Everyone in the group sees it</span></span>
+            <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+          </button>
+          <button id="photo-remove" type="button" class="list-row tap danger-row" hidden>
+            <span class="row-icon"><svg class="ic"><use href="#i-trash"/></svg></span>
+            <span class="row-main"><span class="row-title">Remove photo</span></span>
+          </button>
+        </div>
+        <input id="photo-input" type="file" accept="image/*" hidden>
         <form id="title-form" class="list inline-form" novalidate>
           <label for="title-input" class="visually-hidden">Group name</label>
           <input id="title-input" type="text" maxlength="60" required autocomplete="off">
@@ -530,17 +542,19 @@
       </section>
 
       <section class="group-section" aria-labelledby="set-kitty-h">
-        <h3 id="set-kitty-h" class="section-title">Shared kitty</h3>
+        <h3 id="set-kitty-h" class="section-title">Group fund</h3>
         <div class="list">
           <p id="settings-kitty" class="list-row row-sub-only"></p>
+          <div id="kitty-list"></div>
           <form id="kitty-form" class="list-row inline-form" novalidate>
-            <label for="kitty-member" class="visually-hidden">Who is adding money</label>
+            <label for="kitty-member" class="visually-hidden">Who put money in</label>
             <select id="kitty-member"></select>
-            <label for="kitty-amt" class="visually-hidden">Amount to add</label>
-            <input id="kitty-amt" type="text" inputmode="decimal" placeholder="Amount" autocomplete="off">
+            <label for="kitty-amt" class="visually-hidden">Amount they put in</label>
+            <input id="kitty-amt" type="text" inputmode="decimal" placeholder="Amount put in" autocomplete="off">
             <button type="submit" class="btn sm">Add</button>
           </form>
         </div>
+        <p class="section-foot">Money people put in up front, kept by one person, to pay shared costs. Pick <strong>Group fund</strong> under “Paid by” when you add an expense. Tap an amount to change or remove it.</p>
       </section>
 
       <section class="group-section" aria-labelledby="set-bills-h">

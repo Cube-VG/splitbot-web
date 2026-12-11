@@ -505,6 +505,14 @@ var Ledger = (function () {
           note(ev, evId, 'kitty_add', { member_id: mid, amount_paise: state.kitty.contributions[evId].amount_paise });
           break;
         }
+        case 'kitty_edit': {
+          var kt = state.kitty.contributions[ev.ref_event_id];
+          var kAmt = Math.round(Number(p.amount_paise) || 0);
+          if (!kt || !(kAmt > 0) || kAmt === kt.amount_paise) break;
+          note(ev, evId, 'kitty_edit', { member_id: kt.member_id, from: kt.amount_paise, amount_paise: kAmt });
+          kt.amount_paise = kAmt;
+          break;
+        }
         case 'bill_session': {
           var bill = {
             bill_id: evId,
@@ -855,6 +863,7 @@ var Ledger = (function () {
       out.push({
         group_id: gid,
         title: st.settings.title || '',
+        photo: st.settings.photo || '',
         currency: st.settings.base_currency || 'INR',
         net_paise: net,
         people: people,

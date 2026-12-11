@@ -294,7 +294,7 @@ var Simplify = (function () {
     var who = ids.length === 1 ? 'for ' + nameOf(ids[0])
       : even ? 'split by ' + listNames(ids.map(nameOf))
         : 'split ' + listNames(ids.map(function (id) { return nameOf(id) + ' ' + Money.formatPaise(exp.shares[id], cur); }));
-    var payerLabel = exp.from_kitty ? 'the shared kitty' : nameOf(exp.payer_id);
+    var payerLabel = exp.from_kitty ? 'the group fund' : nameOf(exp.payer_id);
     var origNote = (exp.orig_currency && exp.orig_currency !== cur)
       ? ' [' + Money.formatPaise(exp.orig_amount_paise, exp.orig_currency) + ']'
       : '';
@@ -309,8 +309,8 @@ var Simplify = (function () {
     function line(id) {
       var p = t[id] || { paid: 0, share: 0, sent: 0, received: 0, kitty_in: 0, kitty_held_unspent: 0, net: 0 };
       var parts = [nameOf(id) + ' paid ' + Money.formatPaise(p.paid, cur) + ' for the group'];
-      if (p.kitty_in) parts.push('put ' + Money.formatPaise(p.kitty_in, cur) + ' into the kitty');
-      if (p.kitty_held_unspent) parts.push('holds ' + Money.formatPaise(p.kitty_held_unspent, cur) + ' unspent kitty cash');
+      if (p.kitty_in) parts.push('put ' + Money.formatPaise(p.kitty_in, cur) + ' into the group fund');
+      if (p.kitty_held_unspent) parts.push('holds ' + Money.formatPaise(p.kitty_held_unspent, cur) + ' of group fund cash not spent yet');
       parts.push('their share is ' + Money.formatPaise(p.share, cur));
       if (p.sent) parts.push('already sent ' + Money.formatPaise(p.sent, cur));
       if (p.received) parts.push('already got back ' + Money.formatPaise(p.received, cur));

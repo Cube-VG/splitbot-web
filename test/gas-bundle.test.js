@@ -650,12 +650,16 @@ test('kitty: everyone chips in, spending from it settles back to the holder', ()
   const { w, arjun } = tripGroup();
   assert.match(texts(arjun.say(GROUP, '@SplitDemoBot kitty 2000 each')), /₹2,000 from each of 3 people/);
   assert.match(texts(arjun.say(GROUP, '@SplitDemoBot kitty add 500 from Rahul')), /don't see "Rahul"/);
-  assert.match(texts(arjun.say(GROUP, '@SplitDemoBot dinner 1200 from kitty')), /paid by the shared kitty/);
+  assert.match(texts(arjun.say(GROUP, '@SplitDemoBot dinner 1200 from kitty')), /paid by the group fund/);
   assert.match(texts(arjun.say(GROUP, '@SplitDemoBot kitty')), /left ₹4,800/);
   const bal = texts(arjun.say(GROUP, '/balances'));
   assert.match(bal, /Arjun Kapoor → Riya  ₹1,600/);
   assert.match(bal, /Arjun Kapoor → Amit K  ₹1,600/);
   assert.doesNotMatch(texts(arjun.say(GROUP, '/report')), /\*/);
+  // The same money can be called the group fund.
+  assert.match(texts(arjun.say(GROUP, '@SplitDemoBot fund 300')), /₹300 from Arjun Kapoor to the group fund/);
+  assert.match(texts(arjun.say(GROUP, '@SplitDemoBot snacks 300 from fund')), /paid by the group fund/);
+  assert.match(texts(arjun.say(GROUP, '@SplitDemoBot fund')), /Group fund: collected ₹6,300, spent ₹1,500, left ₹4,800/);
   assertHealthy(w);
 });
 

@@ -24,8 +24,12 @@ var Api = (function () {
     simplify: 'boolean',
     nightly_summary: 'boolean',
     trip_mode: 'boolean',
-    budget_paise: 'number'
+    budget_paise: 'number',
+    photo: 'string'
   };
+  // A group photo is a small square JPEG/WebP/PNG the app has already shrunk (about 10 KB).
+  var PHOTO_RE = /^data:image\/(?:jpeg|webp|png);base64,[A-Za-z0-9+\/]+=*$/;
+  var PHOTO_MAX = 40000;
 
   // ---- Device keys
   // Telegram's sign-in (initData) is only good for a day and only exists inside Telegram.
@@ -203,7 +207,7 @@ var Api = (function () {
     return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id, auth), auth, store) };
   }
 
-  var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true };
+  var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true, kitty_edit: true };
   var OP_ID_RE = /^[A-Za-z0-9_-]{8,40}$/;
 
   function fail(msg, status) {
@@ -352,7 +356,8 @@ var Api = (function () {
     } else if (action === 'edit_expense' && data.event_id) {
       var target = state.expensesById[data.event_id];
       if (!target || target.undone) return fail('That expense no longer exists', 404);
-      var ed = resolveExpenseInput(Object.assign({ from_kitty: target.from_kitty }, data), state, cur, actorId);
+      var editFund = typeof data.from_kitty === 'boolean' ? data.from_kitty : target.from_kitty;
+      var ed = resolveExpenseInput(Object.assign({}, data, { from_kitty: editFund }), state, cur, actorId);
       if (ed.error) return fail(ed.error);
       var editPayload = {
         amount_paise: ed.basePaise,
@@ -364,7 +369,8 @@ var Api = (function () {
       };
       if (data.desc !== undefined && String(data.desc).trim()) editPayload.desc = String(data.desc).trim();
       if (data.category !== undefined && String(data.category).trim()) editPayload.category = String(data.category).toLowerCase();
-      if (!target.from_kitty) editPayload.payer_id = ed.payerId;
+      if (editFund !== target.from_kitty) editPayload.from_kitty = editFund;
+      if (!editFund) editPayload.payer_id = ed.payerId;
       append({ group_id: gid, type: 'edit', actor_id: actorId, ref_event_id: data.event_id, payload: editPayload });
     } else if (action === 'undo' && data.event_id) {
       append({ group_id: gid, type: 'undo', actor_id: actorId, ref_event_id: data.event_id, payload: {} });
@@ -445,6 +451,9 @@ var Api = (function () {
         clean.budget_alert_80_sent = false;
         clean.budget_alert_100_sent = false;
       }
+      if (clean.photo !== undefined && clean.photo !== '' && (clean.photo.length > PHOTO_MAX || !PHOTO_RE.test(clean.photo))) {
+        return fail('That photo could not be used. Try another one.');
+      }
       if (!Object.keys(clean).length) return fail('No editable settings in request');
       store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: actorId, payload: clean });
     } else if (action === 'kitty_add') {
@@ -458,6 +467,12 @@ var Api = (function () {
         actor_id: actorId,
         payload: { member_id: kittyMember, amount_paise: kittyPaise }
       });
+    } else if (action === 'kitty_edit' && data.event_id) {
+      var top = state.kitty.contributions[data.event_id];
+      if (!top || top.undone) return fail('That top-up no longer exists', 404);
+      var newPaise = toPaise(data.amount);
+      if (!(newPaise > 0)) return fail('Invalid amount');
+      append({ group_id: gid, type: 'kitty_edit', actor_id: actorId, ref_event_id: data.event_id, payload: { amount_paise: newPaise } });
     } else if (action === 'import_csv' && data.csv) {
       var imp = ImportExport.parseSplitwiseCsv(data.csv, state, cur);
       if (imp.error) return fail(imp.error);

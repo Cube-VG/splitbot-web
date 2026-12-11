@@ -98,6 +98,16 @@ LIGHT_THEME = {
 }
 
 
+def wide_png(w, h):
+    """A plain landscape PNG, standing in for a phone photo."""
+    import struct
+    import zlib
+    rows = b"".join(b"\x00" + bytes(v for x in range(w) for v in (x * 255 // w, y * 255 // h, 140)) for y in range(h))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1352,6 +1362,78 @@ def main():
             page.click(f'#groups-list .g-row[data-group="{FLAT_GID}"]')
             wait_row_saved(page, "Milk")
             assert len([e for e in flat_state()["expenses"] if e["desc"] == "Milk"]) == 1
+            ctx.close()
+
+            # Group photo: a phone photo becomes a small square that everyone sees, here and on Groups.
+            ctx = new_context({"initData": init_riya, "theme": DARK_THEME, "dark": True})
+            page = track(ctx.new_page(), "photo-fund")
+            page.goto(app_url)
+            wait_text(page, "#summary", "Overall")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            assert text(page, "#photo-btn-title") == "Add a group photo"
+            page.set_input_files("#photo-input", files=[{"name": "trip.png", "mimeType": "image/png", "buffer": wide_png(900, 600)}])
+            wait_text(page, "#toast", "Group photo updated")
+            poll(page, lambda: (api_state(page)["settings"].get("photo") or "").startswith("data:image/jpeg;base64,"), timeout=10)
+            photo = api_state(page)["settings"]["photo"]
+            assert len(photo) < 40000, len(photo)
+            assert page.evaluate("() => { const i = document.querySelector('#group-tile img'); return i && i.naturalWidth === 192 && i.naturalHeight === 192; }"), "square 192px photo in the top bar"
+            assert text(page, "#photo-btn-title") == "Change group photo"
+            assert page.is_visible("#photo-remove")
+            page.screenshot(path=str(STATES / "settings-photo.png"))
+
+            # Group fund: put money in, change it, remove it, and pay an expense from it.
+            page.locator("#set-kitty-h").scroll_into_view_if_needed()
+            page.select_option("#kitty-member", "103")
+            page.fill("#kitty-amt", "1500")
+            page.click("#kitty-form button[type=submit]")
+            wait_text(page, "#toast", "put in the group fund")
+            poll(page, lambda: page.locator('#kitty-list [data-topup]:has-text("Priya")').count() == 1, timeout=10)
+            poll(page, lambda: not page.locator('#kitty-list [data-topup]:has-text("Priya")').get_attribute("data-topup").startswith("tmp"), timeout=10)
+            page.click('#kitty-list [data-topup]:has-text("Priya")')
+            assert page.evaluate("() => document.activeElement && document.activeElement.id") == "topup-amt"
+            page.fill("#topup-amt", "900")
+            page.screenshot(path=str(STATES / "fund-edit.png"))
+            page.press("#topup-amt", "Enter")
+            wait_text(page, "#toast", "Changed to")
+            poll(page, lambda: any(c["member_id"] == "103" and c["amount_paise"] == 90000 and not c["undone"] for c in api_state(page)["kitty"]["contributions"].values()), timeout=10)
+            page.screenshot(path=str(STATES / "fund-list.png"))
+            page.click('#kitty-list [data-topup]:has-text("Priya")')
+            page.click("#kitty-list [data-topup-del]")
+            wait_text(page, "#toast", "Removed")
+            poll(page, lambda: not any(c["member_id"] == "103" and not c["undone"] for c in api_state(page)["kitty"]["contributions"].values()), timeout=10)
+            assert page.locator('#kitty-list [data-topup]:has-text("Priya")').count() == 0
+            assert_no_overflow(page, "settings with photo and fund")
+            tg_back(page)
+            wait_closed(page, "#sheet-settings")
+
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Firewood")
+            page.fill("#exp-amount", "600")
+            page.click("#exp-payer-btn")
+            wait_open(page, "#sheet-payer")
+            page.click(f'#payer-list [data-payer="__fund__"]')
+            wait_closed(page, "#sheet-payer")
+            assert text(page, "#exp-payer-btn") == "the group fund"
+            tg_main(page)
+            wait_row_saved(page, "Firewood")
+            fw = next(e for e in api_state(page)["expenses"] if e["desc"] == "Firewood")
+            assert fw["from_kitty"] is True and fw["payer_id"] == "", fw
+            assert "Group fund paid" in feed_row(page, "Firewood").text_content()
+
+            # The Groups screen shows the photo too.
+            page.click("#groups-btn")
+            wait_open(page, "#sheet-groups")
+            assert page.locator(f'#groups-list .g-row[data-group="{GID}"] .group-tile img').count() == 1
+            page.screenshot(path=str(STATES / "groups-photo.png"))
+            page.click("#groups-close")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            page.click("#photo-remove")
+            wait_text(page, "#toast", "Group photo removed")
+            poll(page, lambda: page.locator("#group-tile img").count() == 0)
+            poll(page, lambda: not api_state(page)["settings"].get("photo"), timeout=10)
             ctx.close()
 
             # telegram.org never answers: the app still opens (it no longer waits for that script).

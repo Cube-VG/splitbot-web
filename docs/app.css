@@ -263,6 +263,10 @@ a { color: inherit; }
 .group-tile.emoji { font-size: 16px; background: var(--s2); }
 .group-tile.sm { inline-size: 40px; block-size: 40px; border-radius: 10px; font-size: 15px; }
 .group-tile.sm.emoji { font-size: 22px; }
+.group-tile.lg { inline-size: 48px; block-size: 48px; border-radius: 12px; font-size: 17px; }
+.group-tile.lg.emoji { font-size: 26px; }
+.group-tile.photo { overflow: hidden; background: var(--s2); }
+.group-tile.photo img { inline-size: 100%; block-size: 100%; object-fit: cover; display: block; }
 
 /* ---------------------------------------------------------------- Hero: the balance */
 
@@ -498,6 +502,8 @@ a { color: inherit; }
 .av.sm { inline-size: 32px; block-size: 32px; font-size: 12px; }
 .av.xs { inline-size: 20px; block-size: 20px; font-size: 9px; }
 .av.more { background: var(--s2); color: var(--text2); }
+.av.fund { background: var(--teal-soft); color: var(--teal); }
+.av.fund .ic { inline-size: 18px; block-size: 18px; }
 
 /* ---------------------------------------------------------------- Composer: "Add an expense…" */
 
@@ -708,6 +714,9 @@ textarea:focus { border-color: var(--teal); box-shadow: var(--glow); }
 
 .danger-row .row-title { color: var(--danger); }
 .danger-row .row-icon { color: var(--danger); background: var(--danger-soft); }
+.photo-pick { margin-block-end: 12px; }
+.topup-edit input { font-variant-numeric: tabular-nums; font-weight: 600; }
+#kitty-open { margin: 0; }
 .confirm-box { margin-block-start: 12px; background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius: 12px; padding: 16px; display: grid; gap: 12px; font-size: 14px; }
 .confirm-box.calm { background: var(--teal-soft); border-color: color-mix(in srgb, var(--teal) 30%, var(--line)); }
 .confirm-box .row > .btn { flex: 1; }

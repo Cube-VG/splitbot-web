@@ -22,7 +22,7 @@ var Parser = (function () {
     equally: 1, evenly: 1, equal: 1, mein: 1, me: 1, ke: 1, ka: 1, ki: 1, liye: 1,
     diya: 1, di: 1, kiya: 1, was: 1, is: 1, it: 1, that: 1, ok: 1, please: 1, pls: 1,
     add: 1, expense: 1, we: 1, our: 1, total: 1, back: 1, with: 1, by: 1, paid: 1,
-    split: 1, between: 1, among: 1, amongst: 1, from: 1, kitty: 1, rs: 1, inr: 1,
+    split: 1, between: 1, among: 1, amongst: 1, from: 1, kitty: 1, fund: 1, rs: 1, inr: 1,
     rupees: 1, rupee: 1, rupaye: 1, bucks: 1, all: 1, everyone: 1, everybody: 1, group: 1,
     grp: 1, gang: 1, team: 1, crew: 1, squad: 1, guys: 1, convert: 1, converted: 1, into: 1,
     usd: 1, eur: 1, gbp: 1, aed: 1, sgd: 1, thb: 1, myr: 1, jpy: 1, aud: 1, cad: 1, chf: 1,
@@ -598,7 +598,7 @@ var Parser = (function () {
 
   function parseExpense(clean, state, actorId) {
     var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
-    var fromKitty = /\bkitty\b/i.test(clean);
+    var fromKitty = /\bkitty\b|\b(?:group|common|the) fund\b|\bfrom fund\b/i.test(clean);
 
     // Split text into main clause and split clause around explicit split markers or comma.
     // Strip a leading command verb like "split ₹3,000 among all" before locating the split marker.

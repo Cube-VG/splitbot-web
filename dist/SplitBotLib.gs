@@ -767,6 +767,14 @@ var Ledger = (function () {
           note(ev, evId, 'kitty_add', { member_id: mid, amount_paise: state.kitty.contributions[evId].amount_paise });
           break;
         }
+        case 'kitty_edit': {
+          var kt = state.kitty.contributions[ev.ref_event_id];
+          var kAmt = Math.round(Number(p.amount_paise) || 0);
+          if (!kt || !(kAmt > 0) || kAmt === kt.amount_paise) break;
+          note(ev, evId, 'kitty_edit', { member_id: kt.member_id, from: kt.amount_paise, amount_paise: kAmt });
+          kt.amount_paise = kAmt;
+          break;
+        }
         case 'bill_session': {
           var bill = {
             bill_id: evId,
@@ -1117,6 +1125,7 @@ var Ledger = (function () {
       out.push({
         group_id: gid,
         title: st.settings.title || '',
+        photo: st.settings.photo || '',
         currency: st.settings.base_currency || 'INR',
         net_paise: net,
         people: people,
@@ -1433,7 +1442,7 @@ var Simplify = (function () {
     var who = ids.length === 1 ? 'for ' + nameOf(ids[0])
       : even ? 'split by ' + listNames(ids.map(nameOf))
         : 'split ' + listNames(ids.map(function (id) { return nameOf(id) + ' ' + Money.formatPaise(exp.shares[id], cur); }));
-    var payerLabel = exp.from_kitty ? 'the shared kitty' : nameOf(exp.payer_id);
+    var payerLabel = exp.from_kitty ? 'the group fund' : nameOf(exp.payer_id);
     var origNote = (exp.orig_currency && exp.orig_currency !== cur)
       ? ' [' + Money.formatPaise(exp.orig_amount_paise, exp.orig_currency) + ']'
       : '';
@@ -1448,8 +1457,8 @@ var Simplify = (function () {
     function line(id) {
       var p = t[id] || { paid: 0, share: 0, sent: 0, received: 0, kitty_in: 0, kitty_held_unspent: 0, net: 0 };
       var parts = [nameOf(id) + ' paid ' + Money.formatPaise(p.paid, cur) + ' for the group'];
-      if (p.kitty_in) parts.push('put ' + Money.formatPaise(p.kitty_in, cur) + ' into the kitty');
-      if (p.kitty_held_unspent) parts.push('holds ' + Money.formatPaise(p.kitty_held_unspent, cur) + ' unspent kitty cash');
+      if (p.kitty_in) parts.push('put ' + Money.formatPaise(p.kitty_in, cur) + ' into the group fund');
+      if (p.kitty_held_unspent) parts.push('holds ' + Money.formatPaise(p.kitty_held_unspent, cur) + ' of group fund cash not spent yet');
       parts.push('their share is ' + Money.formatPaise(p.share, cur));
       if (p.sent) parts.push('already sent ' + Money.formatPaise(p.sent, cur));
       if (p.received) parts.push('already got back ' + Money.formatPaise(p.received, cur));
@@ -1508,7 +1517,7 @@ var Parser = (function () {
     equally: 1, evenly: 1, equal: 1, mein: 1, me: 1, ke: 1, ka: 1, ki: 1, liye: 1,
     diya: 1, di: 1, kiya: 1, was: 1, is: 1, it: 1, that: 1, ok: 1, please: 1, pls: 1,
     add: 1, expense: 1, we: 1, our: 1, total: 1, back: 1, with: 1, by: 1, paid: 1,
-    split: 1, between: 1, among: 1, amongst: 1, from: 1, kitty: 1, rs: 1, inr: 1,
+    split: 1, between: 1, among: 1, amongst: 1, from: 1, kitty: 1, fund: 1, rs: 1, inr: 1,
     rupees: 1, rupee: 1, rupaye: 1, bucks: 1, all: 1, everyone: 1, everybody: 1, group: 1,
     grp: 1, gang: 1, team: 1, crew: 1, squad: 1, guys: 1, convert: 1, converted: 1, into: 1,
     usd: 1, eur: 1, gbp: 1, aed: 1, sgd: 1, thb: 1, myr: 1, jpy: 1, aud: 1, cad: 1, chf: 1,
@@ -2084,7 +2093,7 @@ var Parser = (function () {
 
   function parseExpense(clean, state, actorId) {
     var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
-    var fromKitty = /\bkitty\b/i.test(clean);
+    var fromKitty = /\bkitty\b|\b(?:group|common|the) fund\b|\bfrom fund\b/i.test(clean);
 
     // Split text into main clause and split clause around explicit split markers or comma.
     // Strip a leading command verb like "split ₹3,000 among all" before locating the split marker.
@@ -5165,7 +5174,7 @@ var Bot = (function () {
   function splitWords(state, outcome) {
     var ids = Object.keys(outcome.weights || outcome.shares || {}).filter(function (id) { return (outcome.weights || outcome.shares)[id] > 0; });
     var names = ids.map(function (id) { return memberName(state, id); });
-    var payer = outcome.from_kitty ? 'the shared kitty' : memberName(state, outcome.payer_id);
+    var payer = outcome.from_kitty ? 'the group fund' : memberName(state, outcome.payer_id);
     return 'paid by ' + payer + ', ' + (ids.length === 1 ? 'for ' + names[0] : 'split by ' + listNames(names));
   }
 
@@ -5411,7 +5420,7 @@ var Bot = (function () {
         'Fix: /undo  |  Settle: /settle  |  Simplify: ' + tag + ' simplify off',
         'Put people in: ' + tag + ' add @Riya @Amit (type @ and pick them)',
         'Friend without Telegram: ' + tag + ' add Mom',
-        'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
+        'Group fund (money everyone puts in first): ' + tag + ' fund 2000 each, then ' + tag + ' dinner 1200 from fund',
         'Your UPI for pay links: ' + tag + ' upi yourid@okbank',
         'Open the app: /open (puts the Open button at the top of the chat)'
       ].concat(helpAiLines(store.props, tag)).join('\n'), helpMarkup(store.props, chatId), http);
@@ -5548,8 +5557,8 @@ var Bot = (function () {
     }
 
     // "kitty add 2000 [from Rahul]", "kitty 2000 each", "put 500 in the kitty" | "kitty" for status
-    var kittyAdd = cleanText.match(/^\/?kitty\s+(?:add\s+)?(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?(?:\s+(?:from|by)\s+(.+?))?\.?$/i) ||
-      cleanText.match(/^(?:add|put|added)\s+(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?\s+(?:to|in|into)\s+(?:the\s+)?kitty(?:\s+(?:from|by)\s+(.+?))?\.?$/i);
+    var kittyAdd = cleanText.match(/^\/?(?:kitty|fund|group fund)\s+(?:add\s+)?(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?(?:\s+(?:from|by)\s+(.+?))?\.?$/i) ||
+      cleanText.match(/^(?:add|put|added)\s+(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?\s+(?:to|in|into)\s+(?:the\s+)?(?:kitty|group fund|fund)(?:\s+(?:from|by)\s+(.+?))?\.?$/i);
     if (kittyAdd) {
       var kAmt = Money.parseAmount(kittyAdd[1]);
       var kMemIds = [String(actorId)];
@@ -5573,12 +5582,12 @@ var Bot = (function () {
         });
       });
       var who = kMemIds.length > 1 ? 'each of ' + kMemIds.length + ' people' : memberName(state, kMemIds[0]);
-      Telegram.sendMessage(token, chatId, '💰 Added ' + Money.formatPaise(kAmt, cur) + ' from ' + who + ' to the shared kitty, held by ' + memberName(state, holderId) + '. Pay from it with: ' + botTag(store.props) + ' dinner 1200 from kitty', {}, http);
+      Telegram.sendMessage(token, chatId, '💰 Added ' + Money.formatPaise(kAmt, cur) + ' from ' + who + ' to the group fund, held by ' + memberName(state, holderId) + '. Pay from it with: ' + botTag(store.props) + ' dinner 1200 from fund', {}, http);
       store.rebuildTabs();
       return true;
     }
-    if (/^\/?kitty$/i.test(low)) {
-      Telegram.sendMessage(token, chatId, '💰 Kitty: collected ' + Money.formatPaise(state.kitty.total_in_paise, cur) +
+    if (/^\/?(?:kitty|fund|group fund)$/i.test(low)) {
+      Telegram.sendMessage(token, chatId, '💰 Group fund: collected ' + Money.formatPaise(state.kitty.total_in_paise, cur) +
         ', spent ' + Money.formatPaise(state.kitty.total_spent_paise, cur) +
         ', left ' + Money.formatPaise(state.kitty.balance_paise, cur) + '.', {}, http);
       return true;
@@ -6702,8 +6711,12 @@ var Api = (function () {
     simplify: 'boolean',
     nightly_summary: 'boolean',
     trip_mode: 'boolean',
-    budget_paise: 'number'
+    budget_paise: 'number',
+    photo: 'string'
   };
+  // A group photo is a small square JPEG/WebP/PNG the app has already shrunk (about 10 KB).
+  var PHOTO_RE = /^data:image\/(?:jpeg|webp|png);base64,[A-Za-z0-9+\/]+=*$/;
+  var PHOTO_MAX = 40000;
 
   // ---- Device keys
   // Telegram's sign-in (initData) is only good for a day and only exists inside Telegram.
@@ -6881,7 +6894,7 @@ var Api = (function () {
     return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id, auth), auth, store) };
   }
 
-  var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true };
+  var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true, kitty_edit: true };
   var OP_ID_RE = /^[A-Za-z0-9_-]{8,40}$/;
 
   function fail(msg, status) {
@@ -7030,7 +7043,8 @@ var Api = (function () {
     } else if (action === 'edit_expense' && data.event_id) {
       var target = state.expensesById[data.event_id];
       if (!target || target.undone) return fail('That expense no longer exists', 404);
-      var ed = resolveExpenseInput(Object.assign({ from_kitty: target.from_kitty }, data), state, cur, actorId);
+      var editFund = typeof data.from_kitty === 'boolean' ? data.from_kitty : target.from_kitty;
+      var ed = resolveExpenseInput(Object.assign({}, data, { from_kitty: editFund }), state, cur, actorId);
       if (ed.error) return fail(ed.error);
       var editPayload = {
         amount_paise: ed.basePaise,
@@ -7042,7 +7056,8 @@ var Api = (function () {
       };
       if (data.desc !== undefined && String(data.desc).trim()) editPayload.desc = String(data.desc).trim();
       if (data.category !== undefined && String(data.category).trim()) editPayload.category = String(data.category).toLowerCase();
-      if (!target.from_kitty) editPayload.payer_id = ed.payerId;
+      if (editFund !== target.from_kitty) editPayload.from_kitty = editFund;
+      if (!editFund) editPayload.payer_id = ed.payerId;
       append({ group_id: gid, type: 'edit', actor_id: actorId, ref_event_id: data.event_id, payload: editPayload });
     } else if (action === 'undo' && data.event_id) {
       append({ group_id: gid, type: 'undo', actor_id: actorId, ref_event_id: data.event_id, payload: {} });
@@ -7123,6 +7138,9 @@ var Api = (function () {
         clean.budget_alert_80_sent = false;
         clean.budget_alert_100_sent = false;
       }
+      if (clean.photo !== undefined && clean.photo !== '' && (clean.photo.length > PHOTO_MAX || !PHOTO_RE.test(clean.photo))) {
+        return fail('That photo could not be used. Try another one.');
+      }
       if (!Object.keys(clean).length) return fail('No editable settings in request');
       store.appendEvent({ group_id: gid, type: 'group_settings', actor_id: actorId, payload: clean });
     } else if (action === 'kitty_add') {
@@ -7136,6 +7154,12 @@ var Api = (function () {
         actor_id: actorId,
         payload: { member_id: kittyMember, amount_paise: kittyPaise }
       });
+    } else if (action === 'kitty_edit' && data.event_id) {
+      var top = state.kitty.contributions[data.event_id];
+      if (!top || top.undone) return fail('That top-up no longer exists', 404);
+      var newPaise = toPaise(data.amount);
+      if (!(newPaise > 0)) return fail('Invalid amount');
+      append({ group_id: gid, type: 'kitty_edit', actor_id: actorId, ref_event_id: data.event_id, payload: { amount_paise: newPaise } });
     } else if (action === 'import_csv' && data.csv) {
       var imp = ImportExport.parseSplitwiseCsv(data.csv, state, cur);
       if (imp.error) return fail(imp.error);
@@ -7170,7 +7194,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.8.1-aaa541c';
+var LIB_VERSION = '4.9.0-370ccb9';
 
 function getVersion() {
   return LIB_VERSION;

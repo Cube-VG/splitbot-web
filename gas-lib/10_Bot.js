@@ -1009,7 +1009,7 @@ var Bot = (function () {
   function splitWords(state, outcome) {
     var ids = Object.keys(outcome.weights || outcome.shares || {}).filter(function (id) { return (outcome.weights || outcome.shares)[id] > 0; });
     var names = ids.map(function (id) { return memberName(state, id); });
-    var payer = outcome.from_kitty ? 'the shared kitty' : memberName(state, outcome.payer_id);
+    var payer = outcome.from_kitty ? 'the group fund' : memberName(state, outcome.payer_id);
     return 'paid by ' + payer + ', ' + (ids.length === 1 ? 'for ' + names[0] : 'split by ' + listNames(names));
   }
 
@@ -1255,7 +1255,7 @@ var Bot = (function () {
         'Fix: /undo  |  Settle: /settle  |  Simplify: ' + tag + ' simplify off',
         'Put people in: ' + tag + ' add @Riya @Amit (type @ and pick them)',
         'Friend without Telegram: ' + tag + ' add Mom',
-        'Shared kitty: ' + tag + ' kitty 2000 each, then ' + tag + ' dinner 1200 from kitty',
+        'Group fund (money everyone puts in first): ' + tag + ' fund 2000 each, then ' + tag + ' dinner 1200 from fund',
         'Your UPI for pay links: ' + tag + ' upi yourid@okbank',
         'Open the app: /open (puts the Open button at the top of the chat)'
       ].concat(helpAiLines(store.props, tag)).join('\n'), helpMarkup(store.props, chatId), http);
@@ -1392,8 +1392,8 @@ var Bot = (function () {
     }
 
     // "kitty add 2000 [from Rahul]", "kitty 2000 each", "put 500 in the kitty" | "kitty" for status
-    var kittyAdd = cleanText.match(/^\/?kitty\s+(?:add\s+)?(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?(?:\s+(?:from|by)\s+(.+?))?\.?$/i) ||
-      cleanText.match(/^(?:add|put|added)\s+(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?\s+(?:to|in|into)\s+(?:the\s+)?kitty(?:\s+(?:from|by)\s+(.+?))?\.?$/i);
+    var kittyAdd = cleanText.match(/^\/?(?:kitty|fund|group fund)\s+(?:add\s+)?(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?(?:\s+(?:from|by)\s+(.+?))?\.?$/i) ||
+      cleanText.match(/^(?:add|put|added)\s+(\d[\d,]*(?:\.\d{1,2})?)(\s+each)?\s+(?:to|in|into)\s+(?:the\s+)?(?:kitty|group fund|fund)(?:\s+(?:from|by)\s+(.+?))?\.?$/i);
     if (kittyAdd) {
       var kAmt = Money.parseAmount(kittyAdd[1]);
       var kMemIds = [String(actorId)];
@@ -1417,12 +1417,12 @@ var Bot = (function () {
         });
       });
       var who = kMemIds.length > 1 ? 'each of ' + kMemIds.length + ' people' : memberName(state, kMemIds[0]);
-      Telegram.sendMessage(token, chatId, '💰 Added ' + Money.formatPaise(kAmt, cur) + ' from ' + who + ' to the shared kitty, held by ' + memberName(state, holderId) + '. Pay from it with: ' + botTag(store.props) + ' dinner 1200 from kitty', {}, http);
+      Telegram.sendMessage(token, chatId, '💰 Added ' + Money.formatPaise(kAmt, cur) + ' from ' + who + ' to the group fund, held by ' + memberName(state, holderId) + '. Pay from it with: ' + botTag(store.props) + ' dinner 1200 from fund', {}, http);
       store.rebuildTabs();
       return true;
     }
-    if (/^\/?kitty$/i.test(low)) {
-      Telegram.sendMessage(token, chatId, '💰 Kitty: collected ' + Money.formatPaise(state.kitty.total_in_paise, cur) +
+    if (/^\/?(?:kitty|fund|group fund)$/i.test(low)) {
+      Telegram.sendMessage(token, chatId, '💰 Group fund: collected ' + Money.formatPaise(state.kitty.total_in_paise, cur) +
         ', spent ' + Money.formatPaise(state.kitty.total_spent_paise, cur) +
         ', left ' + Money.formatPaise(state.kitty.balance_paise, cur) + '.', {}, http);
       return true;

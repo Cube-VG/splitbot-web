@@ -232,3 +232,14 @@ test('Activity keeps every change on record, deletes included, with who did it a
   assert.equal(Ledger.activeExpenses(st)[0].payer_id, '1');
   assert.equal(Ledger.activePayments(st).length, 0);
 });
+
+test('"from fund" / "from group fund" pays from the group fund, like "from kitty"', () => {
+  const st = seedState();
+  for (const msg of ['dinner 1200 from fund', 'dinner 1200 from the group fund', 'dinner 1200 from kitty']) {
+    const p = Parser.parseMessage(msg, st, '1', 'splitbot');
+    assert.equal(p.status, 'ok', msg);
+    assert.equal(p.from_kitty, true, msg);
+    assert.equal(p.desc.toLowerCase(), 'dinner', msg);
+  }
+  assert.equal(Parser.parseMessage('dinner 1200', st, '1', 'splitbot').from_kitty, false);
+});

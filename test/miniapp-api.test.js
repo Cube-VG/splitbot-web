@@ -127,6 +127,7 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
   const st = Api.buildGroupPayload(store, GID, '101');
   const billId = st.bills[0].bill_id;
   const expId = st.expenses[0].event_id;
+  const top = store.appendEvent({ group_id: GID, type: 'kitty_add', actor_id: '101', payload: { member_id: '102', amount_paise: 30000 } });
   const samples = {
     add_expense: { desc: 'Tea', amount: 40, payer_id: '101', split_ids: ['101', '102'] },
     edit_expense: { event_id: expId, desc: 'Tea', amount: 50, payer_id: '101', split_ids: ['101', '102'] },
@@ -135,6 +136,7 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
     bill_claim: { bill_id: billId, item_id: 'i3', member_id: '101', claimed: true },
     bill_finalize: { bill_id: billId },
     kitty_add: { member_id: '101', amount: 500 },
+    kitty_edit: { event_id: top.event_id, amount: 250 },
     add_member: { name: 'Mom' },
     update_member: { member_id: '104', rules: ['no drinks', 'veg'] },
     import_csv: { csv: 'Date,Description,Category,Cost,Currency,Rahul,Riya\n2026-11-01,Snacks,Food,200,INR,100,-100' },
@@ -176,7 +178,7 @@ test('my_groups lists every group the caller is in with only their own balance',
   assert.deepEqual(mine.map((g) => g.group_id).sort(), ['-200', '-400', GID].sort());
   assert.equal(mine[0].group_id, '-200', 'newest activity first');
   const flat = mine.find((g) => g.group_id === '-200');
-  assert.deepEqual(flat, { group_id: '-200', title: 'Flat 4B', currency: 'INR', net_paise: -50000, people: 2, last_ts: flat.last_ts, rev: flat.rev });
+  assert.deepEqual(flat, { group_id: '-200', title: 'Flat 4B', photo: '', currency: 'INR', net_paise: -50000, people: 2, last_ts: flat.last_ts, rev: flat.rev });
   // rev moves only for the group that got a new row.
   const goaRev = mine.find((g) => g.group_id === GID).rev;
   store.appendEvent({ group_id: '-200', type: 'expense', actor_id: '900', payload: { desc: 'Wifi', amount_paise: 60000, payer_id: '900', shares: { 900: 30000, 101: 30000 } } });
@@ -466,4 +468,58 @@ test('delete group: only the chat owner; wiped for everyone, the bot leaves, re-
   assert.equal(fresh.deleted, null);
   assert.equal(fresh.expenses.length, 0);
   assert.deepEqual(fresh.members.map((m) => m.id), ['102']);
+});
+
+test('group photo: a small image is saved for everyone and listed in my_groups; anything else is refused', () => {
+  const store = makeStore();
+  const photo = 'data:image/jpeg;base64,' + 'A'.repeat(12000);
+  const ok = post(store, '101', 'update_settings', { settings: { photo } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body.error));
+  assert.equal(ok.body.settings.photo, photo);
+  assert.equal(ok.body.my_groups.find((g) => g.group_id === GID).photo, photo);
+  assert.equal(ok.body.activity[0].act, 'settings');
+  assert.deepEqual(ok.body.activity[0].keys, ['photo']);
+  for (const bad of ['data:text/html;base64,PHNjcmlwdD4=', 'javascript:alert(1)', 'data:image/jpeg;base64,' + 'A'.repeat(41000), 'data:image/jpeg;base64,"><img onerror=x>']) {
+    const r = post(store, '101', 'update_settings', { settings: { photo: bad } });
+    assert.equal(r.status, 400, bad.slice(0, 30));
+  }
+  const gone = post(store, '101', 'update_settings', { settings: { photo: '' } });
+  assert.equal(gone.status, 200);
+  assert.equal(gone.body.settings.photo, '');
+});
+
+test('group fund: a top-up can be changed or removed, and an expense can move to or from the fund', () => {
+  const store = makeStore();
+  const before = Api.buildGroupPayload(store, GID, '101').kitty;
+  const add = post(store, '101', 'kitty_add', { member_id: '102', amount: 1000 });
+  const id = Object.keys(add.body.kitty.contributions).find((k) => !before.contributions[k]);
+  assert.equal(add.body.kitty.total_in_paise, before.total_in_paise + 100000);
+
+  const edit = post(store, '101', 'kitty_edit', { event_id: id, amount: 400 });
+  assert.equal(edit.status, 200);
+  assert.equal(edit.body.kitty.total_in_paise, before.total_in_paise + 40000);
+  const line = edit.body.activity[0];
+  assert.deepEqual([line.act, line.member_id, line.from, line.amount_paise], ['kitty_edit', '102', 100000, 40000]);
+  assert.equal(post(store, '101', 'kitty_edit', { event_id: id, amount: 0 }).status, 400);
+  assert.equal(post(store, '101', 'kitty_edit', { event_id: 'nope', amount: 5 }).status, 404);
+
+  const del = post(store, '101', 'undo', { event_id: id });
+  assert.equal(del.body.kitty.total_in_paise, before.total_in_paise);
+  assert.equal(del.body.activity[0].act, 'kitty_delete');
+  assert.equal(post(store, '101', 'kitty_edit', { event_id: id, amount: 5 }).status, 404, 'a removed top-up cannot be edited');
+
+  // Nets still add up to zero after every change.
+  const sum = (b) => Object.values(b.totals).reduce((a, t) => a + Math.round(t.net), 0);
+  assert.equal(sum(del.body), 0);
+
+  const exp = post(store, '101', 'add_expense', { desc: 'Snacks', amount: 300, from_kitty: true, split_ids: ['101', '102', '103'] });
+  const snack = exp.body.expenses.find((e) => e.desc === 'Snacks');
+  assert.equal(snack.from_kitty, true);
+  assert.equal(snack.payer_id, '');
+  const back = post(store, '101', 'edit_expense', { event_id: snack.event_id, desc: 'Snacks', amount: 300, from_kitty: false, payer_id: '103', split_ids: ['101', '102', '103'] });
+  const snack2 = back.body.expenses.find((e) => e.event_id === snack.event_id);
+  assert.deepEqual([snack2.from_kitty, snack2.payer_id], [false, '103']);
+  const again = post(store, '101', 'edit_expense', { event_id: snack.event_id, desc: 'Snacks', amount: 300, from_kitty: true, split_ids: ['101', '102', '103'] });
+  assert.equal(again.body.expenses.find((e) => e.event_id === snack.event_id).from_kitty, true);
+  assert.equal(sum(again.body), 0);
 });

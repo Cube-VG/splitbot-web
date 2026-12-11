@@ -153,6 +153,9 @@
   // ---------------------------------------------------------------- Ledger maths (mirrors gas-lib 02_Ledger / 03_Simplify)
 
   const DUST_PAISE = 100;
+  const PHOTO_MAX = 40000; // same limit as the server (gas-lib/11_Api.js)
+  const FUND_ID = '__fund__';
+  const FUND_AV = '<span class="av sm fund" aria-hidden="true"><svg class="ic"><use href="#i-wallet"/></svg></span>';
   const MAX_EXACT_MEMBERS = 12;
   const FX_INR = { INR: 1, USD: 84.5, EUR: 91.2, GBP: 107.4, THB: 2.45, AED: 23.0 };
 
@@ -377,6 +380,13 @@
   // Rebuilds every derived field (totals, plans, report) from members/expenses/payments/kitty.
   function recompute(st) {
     const k = st.kitty || (st.kitty = {});
+    if (k.contributions) {
+      k.perMember = {};
+      Object.keys(k.contributions).forEach((id) => {
+        const c = k.contributions[id];
+        if (!c.undone) k.perMember[c.member_id] = (k.perMember[c.member_id] || 0) + c.amount_paise;
+      });
+    }
     k.perMember = k.perMember || {};
     k.total_in_paise = Object.keys(k.perMember).reduce((a, id) => a + k.perMember[id], 0);
     k.total_spent_paise = st.expenses.reduce((a, e) => a + (e.from_kitty ? e.amount_paise : 0), 0);
@@ -467,23 +477,35 @@
     };
 
     if (action === 'add_expense') {
-      const r = resolve(false);
+      const fund = Boolean(p.from_kitty);
+      const r = resolve(fund);
+      if (fund) delete r.payer_id;
       st.expenses.unshift(Object.assign({
         event_id: tmpId || newId('e_'), ts: Date.now(), actor_id: actor,
         desc: String(p.desc || '').trim() || 'Expense', category: String(p.category || 'general').toLowerCase(),
-        source: 'miniapp', from_kitty: false
+        source: 'miniapp', from_kitty: fund, payer_id: ''
       }, r));
     } else if (action === 'edit_expense') {
       const ex = st.expenses.find((e) => e.event_id === p.event_id);
       if (!ex) throw new ApiError('That expense no longer exists', 404);
-      const r = resolve(ex.from_kitty);
-      if (ex.from_kitty) delete r.payer_id;
+      const fund = typeof p.from_kitty === 'boolean' ? p.from_kitty : Boolean(ex.from_kitty);
+      const r = resolve(fund);
+      if (fund) r.payer_id = '';
+      ex.from_kitty = fund;
       Object.assign(ex, r);
       if (p.desc !== undefined && String(p.desc).trim()) ex.desc = String(p.desc).trim();
       if (p.category) ex.category = String(p.category).toLowerCase();
     } else if (action === 'undo') {
       st.expenses = st.expenses.filter((e) => e.event_id !== p.event_id);
       st.payments = st.payments.filter((x) => x.event_id !== p.event_id);
+      const top = st.kitty && st.kitty.contributions && st.kitty.contributions[p.event_id];
+      if (top) top.undone = true;
+    } else if (action === 'kitty_edit') {
+      const top = st.kitty && st.kitty.contributions && st.kitty.contributions[p.event_id];
+      const amt = Math.round(Number(p.amount) * 100);
+      if (!top || top.undone) throw new ApiError('That top-up no longer exists', 404);
+      if (!(amt > 0)) throw new ApiError('Invalid amount', 400);
+      top.amount_paise = amt;
     } else if (action === 'confirm_payment') {
       const amt = Math.round(Number(p.amount) * 100);
       if (!isMem(p.from_id) || !isMem(p.to_id) || String(p.from_id) === String(p.to_id)) throw new ApiError('Unknown payer or receiver', 400);
@@ -491,6 +513,8 @@
       if (String(p.from_id) === String(actor)) throw new ApiError('Only the receiver can confirm this payment', 403);
       st.payments.unshift({ event_id: tmpId || newId('p_'), ts: Date.now(), from_id: String(p.from_id), to_id: String(p.to_id), amount_paise: amt, status: 'confirmed', confirmed_by: String(actor), method: 'miniapp' });
     } else if (action === 'update_settings') {
+      const ph = p.settings && p.settings.photo;
+      if (ph && (ph.length > PHOTO_MAX || !/^data:image\/(?:jpeg|webp|png);base64,/.test(ph))) throw new ApiError('That photo could not be used. Try another one.', 400);
       Object.assign(st.settings, p.settings || {});
     } else if (action === 'update_member') {
       const m = st.members.find((x) => x.id === String(p.member_id));
@@ -506,7 +530,9 @@
       const amt = Math.round(Number(p.amount) * 100);
       if (!isMem(mid)) throw new ApiError('Unknown member', 400);
       if (!(amt > 0)) throw new ApiError('Invalid amount', 400);
-      st.kitty.perMember[mid] = (st.kitty.perMember[mid] || 0) + amt;
+      const kid = tmpId || newId('k_');
+      if (!st.kitty.contributions) st.kitty.perMember[mid] = (st.kitty.perMember[mid] || 0) + amt;
+      else st.kitty.contributions[kid] = { event_id: kid, ts: Date.now(), member_id: mid, amount_paise: amt, undone: false };
       if (!st.kitty.holder_id) st.kitty.holder_id = mid;
     } else if (action === 'bill_claim') {
       const b = st.bills.find((x) => x.bill_id === p.bill_id);
@@ -554,7 +580,7 @@
       if (!st.can_delete) throw new ApiError('Only the person who created this Telegram group can delete it.', 403);
       const m = st.members.find((x) => x.id === String(actor));
       ['members', 'expenses', 'payments', 'bills', 'activity'].forEach((k) => { st[k] = []; });
-      st.kitty = { perMember: {}, holder_id: '' };
+      st.kitty = { contributions: {}, perMember: {}, holder_id: '' };
       st.deleted = { ts: Date.now(), by: String(actor), by_name: m ? m.name : '' };
     } else if (action === 'import_csv') {
       importCsvInto(st, String(p.csv || ''));
@@ -622,7 +648,7 @@
         { event_id: 'f1', ts: now - 9 * 86400000, desc: 'Wifi', category: 'bills', amount_paise: 120000, payer_id: 'u_neha', shares: each(40000) }
       ].map(demoExpense),
       payments: [],
-      kitty: { perMember: {}, holder_id: '' },
+      kitty: { contributions: {}, perMember: {}, holder_id: '' },
       bills: [],
       recurring: []
     };
@@ -652,7 +678,7 @@
       payments: [
         { event_id: 'p1', ts: now - 30000000, from_id: 'u_amit', to_id: 'u_rahul', amount_paise: 100000, status: 'confirmed', confirmed_by: 'u_rahul', method: 'upi' }
       ],
-      kitty: { perMember: { u_riya: 200000 }, holder_id: 'u_riya' },
+      kitty: { contributions: { k1: { event_id: 'k1', ts: now - 90000000, member_id: 'u_riya', amount_paise: 200000, undone: false } }, holder_id: 'u_riya' },
       bills: [{
         bill_id: 'bill_1', ts: now - 7200000, merchant: "Fisherman's Wharf", total_paise: 315000, tax_paise: 15000, payer_id: 'u_amit', finalized_event_id: null,
         items: [
@@ -1243,7 +1269,7 @@
   // ---- Outbox: new expenses, edits, deletes and payments stay on this phone until the server
   // has them, so they survive no signal, a closed app or a flat battery. Each carries an id the
   // server remembers, so a change sent twice is still saved once.
-  const OUTBOX_ACTIONS = { add_expense: 1, edit_expense: 1, undo: 1, confirm_payment: 1 };
+  const OUTBOX_ACTIONS = { add_expense: 1, edit_expense: 1, undo: 1, confirm_payment: 1, kitty_edit: 1 };
   const OUTBOX_PRE = 'splitbot_outbox_v1:' + apiUrl + '|';
   const outboxKey = (gid) => OUTBOX_PRE + gid + '|' + tgUserId;
   const OUTBOX_KEY = outboxKey(groupId);
@@ -1343,7 +1369,7 @@
     o = o || {};
     if (!s.settings) s.settings = {};
     ['members', 'expenses', 'payments', 'bills'].forEach((k) => { if (!Array.isArray(s[k])) s[k] = []; });
-    if (!s.kitty) s.kitty = { perMember: {}, holder_id: '', total_in_paise: 0, total_spent_paise: 0, balance_paise: 0 };
+    if (!s.kitty) s.kitty = { contributions: {}, perMember: {}, holder_id: '', total_in_paise: 0, total_spent_paise: 0, balance_paise: 0 };
     if (!s.totals || !s.simplified_debts || !s.direct_debts || !s.report) recompute(s);
     if (s.device_key) saveDeviceKey(s.device_key);
     delete s.device_key;
@@ -1507,6 +1533,22 @@
     const emoji = (title.match(/\p{Extended_Pictographic}/u) || [])[0];
     return { emoji, color: AV_COLORS[hashStr(gid) % AV_COLORS.length], text: emoji || initials(title.replace(/\p{Extended_Pictographic}/gu, '')) };
   }
+  // A group's square: its photo when it has one, else its emoji or initials on a colour.
+  function paintTile(el, gid, title, photo, size) {
+    const look = groupTile(gid, title);
+    const key = photo || look.text + look.color;
+    el.className = 'group-tile' + (size ? ' ' + size : '') + (photo ? ' photo' : look.emoji ? ' emoji' : '');
+    el.style.setProperty('--tile', look.color);
+    if (el._key === key) return;
+    el._key = key;
+    if (photo) el.innerHTML = `<img src="${esc(photo)}" alt="">`;
+    else el.textContent = look.text;
+  }
+  function tileHtml(gid, title, photo, size) {
+    const look = groupTile(gid, title);
+    const cls = 'group-tile' + (size ? ' ' + size : '') + (photo ? ' photo' : look.emoji ? ' emoji' : '');
+    return `<span class="${cls}" style="--tile:${look.color}" aria-hidden="true">${photo ? `<img src="${esc(photo)}" alt="">` : esc(look.text)}</span>`;
+  }
   function agoText(ts) {
     if (!ts) return '';
     const mins = Math.floor((Date.now() - ts) / 60000);
@@ -1525,7 +1567,7 @@
     let last = 0;
     st.expenses.concat(st.payments).forEach((x) => { last = Math.max(last, tsOf(x.ts)); });
     return {
-      group_id: String(st.group_id || groupId), title: st.settings.title || '', currency: st.settings.base_currency || 'INR',
+      group_id: String(st.group_id || groupId), title: st.settings.title || '', photo: st.settings.photo || '', currency: st.settings.base_currency || 'INR',
       net_paise: t ? Math.round(t.net) : 0, people: st.members.filter((m) => !m.left).length, last_ts: last
     };
   }
@@ -1579,7 +1621,6 @@
   }
   function groupRowHtml(r) {
     const title = r.title || 'Group';
-    const tile = groupTile(r.group_id, title);
     const net = Number(r.net_paise) || 0;
     const notSent = r.stuck ? `${plural(r.stuck, 'change')} couldn't be saved` : r.waiting ? `${r.waiting} not sent yet` : '';
     const sub = notSent
@@ -1589,7 +1630,7 @@
       ? '<span class="lbl">settled up</span>'
       : `<span class="lbl">${net > 0 ? 'you are owed' : 'you owe'}</span><span class="amt ${net > 0 ? 'pos' : 'neg'}">${fmt(net, r.currency)}</span>`;
     return `<button type="button" class="g-row" data-group="${esc(r.group_id)}">
-      <span class="group-tile sm${tile.emoji ? ' emoji' : ''}" style="--tile:${tile.color}" aria-hidden="true">${esc(tile.text)}</span>
+      ${tileHtml(r.group_id, title, r.photo || '', 'sm')}
       <span class="row-main"><span class="row-title">${esc(title)}</span><span class="row-sub">${sub}</span></span>
       <span class="row-end">${end}</span>
     </button>`;
@@ -1988,11 +2029,7 @@
     document.title = title + ' · SplitBot';
     const h = $('group-title');
     if (h.textContent !== title) h.textContent = title;
-    const tile = $('group-tile');
-    const look = groupTile(state.group_id || groupId, title);
-    tile.className = 'group-tile' + (look.emoji ? ' emoji' : '');
-    tile.style.setProperty('--tile', look.color);
-    tile.textContent = look.text;
+    paintTile($('group-tile'), state.group_id || groupId, title, state.settings.photo || '');
     const members = state.members;
     const shown = members.slice(0, 4).map((m) => avatar(m.id, 'xs')).join('');
     $('member-stack').innerHTML = shown + (members.length > 4 ? `<span class="av xs more" aria-hidden="true">+${members.length - 4}</span>` : '');
@@ -2135,7 +2172,7 @@
       const pending = rowState(e.event_id);
       const foreign = e.orig_currency && e.orig_currency !== baseCur();
       const paidAmt = foreign ? fmt(e.orig_amount_paise, e.orig_currency) : fmt(e.amount_paise);
-      const who = e.from_kitty ? 'The kitty' : shortName(e.payer_id);
+      const who = e.from_kitty ? 'Group fund' : shortName(e.payer_id);
       const paid = `${esc(who)} paid ${paidAmt}`;
       const sub = pending === 'waiting' ? WAITING_HTML + ' · ' + paid : pending ? SAVING_HTML + paid : paid;
       const myShare = (e.shares && e.shares[mine]) || 0;
@@ -2328,7 +2365,7 @@
       $('detail-meta').textContent = (foreign ? `≈ ${fmt(e.amount_paise)} at ${Number(e.fx_rate || 0).toFixed(2)} · ` : '') +
         `Added${by} on ${when}${SOURCE_LABEL[e.source] ? ' from ' + SOURCE_LABEL[e.source] : ''} · ${catLabel(e.category)}`;
       const payerId = e.from_kitty ? '' : e.payer_id;
-      body.push(`<div class="detail-section"><p class="hint">Paid by</p><div class="person-line">${e.from_kitty ? '<span class="av sm" aria-hidden="true">K</span>' : avatar(payerId, 'sm')}<span class="t"><strong>${esc(e.from_kitty ? 'The shared kitty' : nameOf(payerId))}</strong> paid ${fmt(e.amount_paise)}</span></div></div>`);
+      body.push(`<div class="detail-section"><p class="hint">Paid by</p><div class="person-line">${e.from_kitty ? FUND_AV : avatar(payerId, 'sm')}<span class="t"><strong>${esc(e.from_kitty ? 'The group fund' : nameOf(payerId))}</strong> paid ${fmt(e.amount_paise)}</span></div></div>`);
       const ids = Object.keys(e.shares || {}).filter((id) => e.shares[id] > 0);
       const amounts = ids.map((id) => e.shares[id]);
       const even = amounts.length && Math.max.apply(null, amounts) - Math.min.apply(null, amounts) <= 1;
@@ -2566,8 +2603,8 @@
     cat.innerHTML = `<svg class="ic"><use href="#${CATS[catOf(d.category)].icon}"/></svg>`;
     cat.setAttribute('aria-label', 'Category: ' + catLabel(d.category) + '. Change');
     const payerBtn = $('exp-payer-btn');
-    payerBtn.textContent = d.fromKitty ? 'the kitty' : d.payer === mine ? 'you' : rawName(d.payer) || 'someone';
-    payerBtn.disabled = d.fromKitty || ids.length === 0;
+    payerBtn.textContent = d.fromKitty ? 'the group fund' : d.payer === mine ? 'you' : rawName(d.payer) || 'someone';
+    payerBtn.disabled = ids.length === 0;
     $('exp-split-btn').textContent = d.mode === 'equal' || d.currency !== baseCur() ? 'equally' : d.mode === 'exact' ? 'by exact amounts' : d.mode === 'percent' ? 'by percentages' : 'by shares';
     const r = splitResult(d);
     const sum = $('exp-split-summary');
@@ -2624,6 +2661,7 @@
     const d = draft;
     const id = d.id;
     const payload = { desc: d.desc.trim(), category: d.category, amount: v.amt.paise / 100, currency: d.currency };
+    payload.from_kitty = d.fromKitty;
     if (!d.fromKitty) payload.payer_id = d.payer;
     if (d.mode === 'equal' || d.currency !== baseCur()) payload.split_ids = v.r.ids;
     else {
@@ -2657,11 +2695,17 @@
   // ---- Payer, category and split pickers
 
   function openPayer() {
-    if (!draft || draft.fromKitty) return;
+    if (!draft) return;
     const mine = me();
-    $('payer-list').innerHTML = state.members.map((m) => `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${m.id === draft.payer}" data-payer="${esc(m.id)}">
+    const k = state.kitty || {};
+    // The group fund is offered once someone has put money in (or this expense already uses it).
+    const fund = k.total_in_paise > 0 || draft.fromKitty
+      ? `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${draft.fromKitty}" data-payer="${FUND_ID}">
+      ${FUND_AV}<span class="row-main"><span class="row-title">Group fund</span><span class="row-sub">${fmt(k.balance_paise || 0)} left${k.holder_id ? ' · ' + esc(nameOf(k.holder_id, false)) + ' holds it' : ''}</span></span>
+      <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>` : '';
+    $('payer-list').innerHTML = state.members.map((m) => `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${!draft.fromKitty && m.id === draft.payer}" data-payer="${esc(m.id)}">
       ${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span></span>
-      <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>`).join('');
+      <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>`).join('') + fund;
     openLayer($('sheet-payer'));
   }
 
@@ -2998,10 +3042,9 @@
       <div class="bar-track" aria-hidden="true"><div class="bar-fill" style="inline-size:${Math.max(3, Math.round((c.amount_paise / max) * 100))}%"></div></div></div>`).join('')
       : '<p class="hint">Categories appear once you add expenses.</p>';
     const k = state.kitty || {};
-    $('kitty-section').hidden = !(k.total_in_paise > 0);
-    if (k.total_in_paise > 0) {
-      $('kitty-summary').textContent = `${fmt(k.total_in_paise)} collected · ${fmt(k.total_spent_paise)} spent · ${fmt(k.balance_paise)} left${k.holder_id ? ' · held by ' + nameOf(k.holder_id, false) : ''}`;
-    }
+    const [fHead, fSub] = fundText(k);
+    $('kitty-summary').textContent = fHead;
+    $('kitty-sub').textContent = fSub || 'Tap to put money in';
     renderCard();
   }
 
@@ -3022,7 +3065,7 @@
     const pay = `${esc(nameOf(a.from_id))} → ${esc(nameOf(a.to_id))} · ${fmt(a.amount_paise)}`;
     const kitty = `${fmt(a.amount_paise)} from ${esc(nameOf(a.member_id, false))}`;
     switch (a.act) {
-      case 'expense_add': return [`${by} added ${q(a.desc)}`, `${fmt(a.amount_paise)} · ${a.from_kitty ? 'from the kitty' : 'paid by ' + esc(nameOf(a.payer_id, false))} · split ${plural(a.people, 'way')}`];
+      case 'expense_add': return [`${by} added ${q(a.desc)}`, `${fmt(a.amount_paise)} · ${a.from_kitty ? 'from the group fund' : 'paid by ' + esc(nameOf(a.payer_id, false))} · split ${plural(a.people, 'way')}`];
       case 'expense_edit': return [`${by} edited ${q(a.desc)}`, a.changes.map((c) => {
         if (c.f === 'amount') return `amount ${fmt(c.from)} → ${fmt(c.to)}`;
         if (c.f === 'desc') return `name → ${q(c.to)}`;
@@ -3039,12 +3082,14 @@
       case 'payment_confirm': return [`${by} confirmed a payment`, pay];
       case 'payment_delete': return [`${by} deleted a payment`, pay];
       case 'payment_restore': return [`${by} brought back a payment`, pay];
-      case 'kitty_add': return [`${by} added to the kitty`, kitty];
-      case 'kitty_delete': return [`${by} removed a kitty top-up`, kitty];
-      case 'kitty_restore': return [`${by} brought back a kitty top-up`, kitty];
+      case 'kitty_add': return [`${by} added money to the group fund`, kitty];
+      case 'kitty_edit': return [`${by} changed money put in the group fund`, `${esc(nameOf(a.member_id, false))} · ${fmt(a.from)} → ${fmt(a.amount_paise)}`];
+      case 'kitty_delete': return [`${by} removed money from the group fund`, kitty];
+      case 'kitty_restore': return [`${by} put money back in the group fund`, kitty];
       case 'member_join': return [`${esc(nameOf(a.member_id))} joined the splits`, ''];
       case 'member_leave': return [`${esc(nameOf(a.member_id))} left the group`, ''];
-      case 'settings': return [`${by} changed the group settings`, esc(a.keys.map((k) => SETTING_WORDS[k] || k.replace(/_/g, ' ')).join(', '))];
+      case 'settings': if (a.keys.length === 1 && a.keys[0] === 'photo') return [`${by} changed the group photo`, ''];
+        return [`${by} changed the group settings`, esc(a.keys.map((k) => SETTING_WORDS[k] || k.replace(/_/g, ' ')).join(', '))];
       default: return null;
     }
   }
@@ -3140,6 +3185,106 @@
     renderSettings();
     openLayer($('sheet-settings'));
   }
+  // ---- Group fund: money people put in up front, kept by one person, to pay shared costs.
+  let editTopup = '';
+  function fundText(k) {
+    const holder = k.holder_id ? nameOf(k.holder_id, false) : '';
+    if (!(k.total_in_paise > 0) && !(k.total_spent_paise > 0)) return ['Nobody has put money in yet.', ''];
+    const head = k.balance_paise < 0
+      ? `${fmt(-k.balance_paise)} spent beyond what was put in`
+      : `${fmt(k.balance_paise)} left`;
+    const sub = `${fmt(k.total_in_paise || 0)} put in · ${fmt(k.total_spent_paise || 0)} spent${holder ? (k.balance_paise < 0 ? ' · ' + holder + ' covered the rest' : ' · ' + holder + ' holds it') : ''}`;
+    return [head, sub];
+  }
+  function renderFund() {
+    const k = state.kitty || {};
+    const [head, sub] = fundText(k);
+    $('settings-kitty').textContent = sub ? head + ' · ' + sub : head;
+    const tops = Object.keys(k.contributions || {}).map((id) => k.contributions[id]).filter((c) => !c.undone)
+      .sort((a, b) => tsOf(b.ts) - tsOf(a.ts));
+    if (editTopup && !tops.some((c) => c.event_id === editTopup)) editTopup = '';
+    const html = tops.map((c) => {
+      const d = new Date(tsOf(c.ts));
+      const when = d.getDate() + ' ' + monFmt.format(d);
+      if (c.event_id === editTopup) {
+        return `<form class="list-row inline-form topup-edit" data-topup-form="${esc(c.event_id)}" novalidate>${avatar(c.member_id, 'sm')}
+          <label for="topup-amt" class="visually-hidden">New amount from ${esc(nameOf(c.member_id, false))}</label>
+          <input id="topup-amt" type="text" inputmode="decimal" value="${esc(toInput(c.amount_paise))}" autocomplete="off">
+          <button type="submit" class="btn sm primary">Save</button>
+          <button type="button" class="btn sm danger-text" data-topup-del="${esc(c.event_id)}">Remove</button></form>`;
+      }
+      return `<button type="button" class="list-row tap" data-topup="${esc(c.event_id)}">${avatar(c.member_id, 'sm')}
+        <span class="row-main"><span class="row-title">${esc(nameOf(c.member_id, false))} put in</span><span class="row-sub">${when}</span></span>
+        <span class="row-end"><span class="amt">${fmt(c.amount_paise)}</span><span class="lbl">change</span></span></button>`;
+    }).join('');
+    const list = $('kitty-list');
+    if (list._html !== html) {
+      list.innerHTML = html;
+      list._html = html;
+      const input = $('topup-amt');
+      if (input) { input.focus(); input.select(); }
+    }
+  }
+  function saveTopup(id, raw) {
+    const k = state.kitty || {};
+    const c = k.contributions && k.contributions[id];
+    if (!c) return;
+    const v = parseMoney(raw);
+    if (v.error && !v.zero) {
+      sheetError('settings-error', 'Group fund: ' + v.error.toLowerCase());
+      haptic('error');
+      return;
+    }
+    clearSheetError('settings-error');
+    editTopup = '';
+    if (!v.paise) return removeTopup(id);
+    if (v.paise === c.amount_paise) return renderFund();
+    mutate('kitty_edit', { event_id: id, amount: v.paise / 100 }, {
+      optimistic: true, success: `Changed to ${fmt(v.paise)}`, toast: true,
+      onError: (msg) => sheetError('settings-error', msg)
+    });
+  }
+  function removeTopup(id) {
+    const c = ((state.kitty || {}).contributions || {})[id];
+    if (!c) return;
+    editTopup = '';
+    haptic('medium');
+    mutate('undo', { event_id: id }, {
+      optimistic: true, success: `Removed ${fmt(c.amount_paise)} from ${nameOf(c.member_id, false)}`, toast: true,
+      onError: (msg) => sheetError('settings-error', msg)
+    });
+  }
+  // A phone photo becomes a small square JPEG (about 10 KB), so it fits in the Sheet and
+  // costs almost nothing to send.
+  const PHOTO_PX = 192;
+  function shrinkPhoto(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const w = img.naturalWidth, h = img.naturalHeight, side = Math.min(w, h);
+        if (!side) return reject(new Error('empty image'));
+        const size = Math.min(PHOTO_PX, side);
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        const g = c.getContext('2d');
+        g.imageSmoothingQuality = 'high';
+        g.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
+        for (let q = 0.85; q > 0.3; q -= 0.15) {
+          const data = c.toDataURL('image/jpeg', q);
+          if (data.length <= PHOTO_MAX) return resolve(data);
+        }
+        reject(new Error('image too big'));
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('unreadable image'));
+      };
+      img.src = url;
+    });
+  }
+
   function setIfIdle(el, value) {
     if (document.activeElement !== el && el.value !== value) el.value = value;
   }
@@ -3163,10 +3308,11 @@
     $('settings-simplify-switch').checked = s.simplify !== false;
     $('budget-input').placeholder = s.budget_paise ? toInput(s.budget_paise) : 'e.g. 40000';
     setIfIdle($('budget-input'), s.budget_paise ? toInput(s.budget_paise) : '');
-    const k = state.kitty || {};
-    $('settings-kitty').textContent = k.total_in_paise > 0
-      ? `${fmt(k.balance_paise)} left of ${fmt(k.total_in_paise)} collected${k.holder_id ? ' · held by ' + nameOf(k.holder_id, false) : ''}`
-      : 'A shared pot for group costs. Add money when someone chips in.';
+    const photo = s.photo || '';
+    paintTile($('settings-photo'), state.group_id || groupId, s.title || 'Group', photo, 'lg');
+    $('photo-btn-title').textContent = photo ? 'Change group photo' : 'Add a group photo';
+    $('photo-remove').hidden = !photo;
+    renderFund();
     const ks = $('kitty-member');
     const prev = ks.value;
     const opts = state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('');
@@ -3737,7 +3883,9 @@
     $('payer-list').addEventListener('click', (e) => {
       const b = e.target.closest('[data-payer]');
       if (!b) return;
-      draft.payer = b.dataset.payer;
+      draft.fromKitty = b.dataset.payer === FUND_ID;
+      if (!draft.fromKitty) draft.payer = b.dataset.payer;
+      else if (!memberOf(draft.payer)) draft.payer = me() || (state.members[0] || {}).id || '';
       haptic('select');
       document.querySelectorAll('#payer-list [data-payer]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
       paintEditor();
@@ -3910,18 +4058,68 @@
       $('budget-input').blur();
       mutate('update_settings', { settings: { budget_paise: paise } }, { optimistic: true, success: paise ? `Budget set to ${fmt(paise)}` : 'Budget cleared', toast: true });
     });
+    $('photo-btn').addEventListener('click', () => $('photo-input').click());
+    $('photo-input').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      let photo;
+      try {
+        photo = await shrinkPhoto(file);
+      } catch (err) {
+        sheetError('settings-error', 'That photo could not be opened. Try a different one.');
+        haptic('error');
+        return;
+      }
+      clearSheetError('settings-error');
+      mutate('update_settings', { settings: { photo } }, {
+        optimistic: true, success: 'Group photo updated', toast: true,
+        onError: (msg) => sheetError('settings-error', msg)
+      });
+    });
+    $('photo-remove').addEventListener('click', () => {
+      haptic('medium');
+      mutate('update_settings', { settings: { photo: '' } }, { optimistic: true, success: 'Group photo removed', toast: true });
+    });
+    $('kitty-open').addEventListener('click', () => {
+      openSettings();
+      requestAnimationFrame(() => $('set-kitty-h').scrollIntoView({ block: 'start' }));
+    });
+    $('kitty-list').addEventListener('click', (e) => {
+      const del = e.target.closest('[data-topup-del]');
+      if (del) return removeTopup(del.dataset.topupDel);
+      const b = e.target.closest('[data-topup]');
+      if (!b) return;
+      clearSheetError('settings-error');
+      editTopup = b.dataset.topup;
+      renderFund();
+    });
+    $('kitty-list').addEventListener('submit', (e) => {
+      const f = e.target.closest('[data-topup-form]');
+      if (!f) return;
+      e.preventDefault();
+      saveTopup(f.dataset.topupForm, $('topup-amt').value);
+    });
+    $('kitty-list').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && editTopup) {
+        e.stopPropagation();
+        e.preventDefault();
+        editTopup = '';
+        renderFund();
+      }
+    });
     $('kitty-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = parseMoney($('kitty-amt').value);
       if (v.error) {
-        sheetError('settings-error', 'Kitty: ' + v.error.toLowerCase());
+        sheetError('settings-error', 'Group fund: ' + v.error.toLowerCase());
         haptic('error');
         return $('kitty-amt').focus();
       }
       clearSheetError('settings-error');
       const mid = $('kitty-member').value;
       const ok = await mutate('kitty_add', { member_id: mid, amount: v.paise / 100 }, {
-        button: e.submitter || e.target.querySelector('button'), success: `${fmt(v.paise)} added to the kitty`, toast: true,
+        button: e.submitter || e.target.querySelector('button'), success: `${fmt(v.paise)} put in the group fund`, toast: true,
         onError: (msg) => sheetError('settings-error', msg)
       });
       if (ok) $('kitty-amt').value = '';
