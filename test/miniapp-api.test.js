@@ -373,7 +373,7 @@ test('an app that already has the latest version gets a tiny "nothing new" answe
   assert.ok(full.body.version && Array.isArray(full.body.expenses) && Array.isArray(full.body.activity));
   const same = get(full.body.version);
   // (device_key: the phone's own sign-in, renewed while Telegram's lasts.)
-  assert.deepEqual(Object.keys(same.body).filter((k) => k !== 'device_key').sort(), ['ok', 'same', 'version']);
+  assert.deepEqual(Object.keys(same.body).filter((k) => k !== 'device_key').sort(), ['can_delete', 'ok', 'same', 'version']);
   assert.ok(JSON.stringify(Object.assign({}, same.body, { device_key: '' })).length < 100);
 
   // Someone else adds an expense: the old version no longer matches, so the full group comes back.
@@ -405,6 +405,30 @@ test('leave group: only with a zero balance, and writing in the chat does not pu
   assert.equal(Bot.ensureInGroup(store, st, GID, { id: 777, first_name: 'U777' }), false);
   const back = post(store, '777', 'rejoin_group');
   assert.equal(back.body.members.find((m) => m.id === '777').left, false);
+});
+
+test('"nothing new" still says who may delete, so a copy saved before 4.8.0 gets the Delete button', () => {
+  const store = makeStore();
+  const ownerHttp = { postJson: (url, _h, body) => /getChatMember$/.test(url)
+    ? { ok: true, result: { status: String(body.user_id) === '101' ? 'creator' : 'member' } } : { ok: true, result: {} } };
+  const get = (uid, since) => Api.handleGet({ action: 'state', group: GID, initData: initDataFor(uid), since }, store, ownerHttp);
+  const v = get(101, '').body.version;
+  assert.equal(get(101, v).body.same, true);
+  assert.equal(get(101, v).body.can_delete, true);
+  assert.equal(get(102, v).body.can_delete, false);
+});
+
+test('a group Telegram upgraded (new id) sends the app on to the new id instead of "not a member"', () => {
+  const store = makeStore();
+  const NEW = '-1009999';
+  const movedHttp = { postJson: (url, _h, body) => /getChatMember$/.test(url) && String(body.chat_id) === GID
+    ? { ok: false, error_code: 400, description: 'Bad Request: group chat was upgraded to a supergroup chat', parameters: { migrate_to_chat_id: Number(NEW) } }
+    : { ok: true, result: { status: 'member' } } };
+  const res = Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101) }, store, movedHttp);
+  assert.equal(res.status, 409);
+  assert.equal(res.body.moved_to, NEW);
+  const post2 = Api.handlePost(JSON.stringify({ action: 'add_expense', group: GID, initData: initDataFor(101) }), store, movedHttp);
+  assert.equal(post2.body.moved_to, NEW);
 });
 
 test('delete group: only the chat owner; wiped for everyone, the bot leaves, re-adding starts empty', () => {

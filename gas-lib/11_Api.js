@@ -110,6 +110,12 @@ var Api = (function () {
     }
     var memberCheck = Telegram.getChatMember(botToken, groupId, verified.user.id, http);
     var status = memberCheck && memberCheck.ok && memberCheck.result && memberCheck.result.status;
+    // Telegram upgraded the group and gave it a new id (old pinned buttons and saved copies still
+    // carry the old one): send the app on to the new id instead of saying "not a member".
+    var movedTo = memberCheck && memberCheck.parameters && memberCheck.parameters.migrate_to_chat_id;
+    if (!status && movedTo) {
+      return { ok: false, status: 409, error: 'Telegram gave this group a new address.', moved_to: String(movedTo) };
+    }
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
@@ -180,7 +186,7 @@ var Api = (function () {
 
   function handleGet(queryParams, store, http) {
     var auth = authenticate(queryParams || {}, store, http);
-    if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error } };
+    if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error, moved_to: auth.moved_to } };
 
     var action = (queryParams && queryParams.action) || 'state';
     if (action === 'export_csv') {
@@ -192,7 +198,7 @@ var Api = (function () {
     // whole group (no Sheet read, no sums, no 300 KB download).
     var since = String((queryParams && queryParams.since) || '');
     if (since && store.version && since === store.version()) {
-      return { status: 200, body: withDeviceKey({ ok: true, same: true, version: since }, auth, store) };
+      return { status: 200, body: withDeviceKey({ ok: true, same: true, version: since, can_delete: Boolean(auth.tgStatus === 'creator') }, auth, store) };
     }
     return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id, auth), auth, store) };
   }
@@ -292,7 +298,7 @@ var Api = (function () {
       return fail('Request body must be JSON');
     }
     var auth = authenticate(data, store, http);
-    if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error } };
+    if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error, moved_to: auth.moved_to } };
 
     var gid = auth.groupId;
     var actorId = String(auth.user.id);

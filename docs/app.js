@@ -418,10 +418,11 @@
   // ---------------------------------------------------------------- Changes (shared by the demo store and optimistic updates)
 
   class ApiError extends Error {
-    constructor(message, status) {
+    constructor(message, status, movedTo) {
       super(message);
       this.name = 'ApiError';
       this.status = status || 0;
+      this.movedTo = movedTo || '';
     }
   }
   const newId = (prefix) => prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -739,7 +740,7 @@
         ? 'The SplitBot server sent a web page instead of data. In Apps Script, deploy it as a Web app with "Who has access: Anyone" and use the /exec URL.'
         : 'SplitBot server error (HTTP ' + res.status + ').', res.ok ? 502 : res.status);
     }
-    if (!data || data.ok === false) throw new ApiError((data && data.error) || 'Request failed', (data && data._status) || res.status || 500);
+    if (!data || data.ok === false) throw new ApiError((data && data.error) || 'Request failed', (data && data._status) || res.status || 500, data && data.moved_to);
     return data;
   }
   async function apiGet(actionName, extra, gid) {
@@ -1405,7 +1406,8 @@
   // older than the last answer (it was fetched while another group was open), but when its rev
   // still matches that answer it is current as of then, and the server can say "nothing new".
   function sinceVersion() {
-    if (!server) return '';
+    // A copy saved before 4.8.0 lacks who may delete the group: fetch it whole once.
+    if (!server || !('can_delete' in server)) return '';
     const known = groups.list.find(isHere);
     if (groups.version && known && known.rev && groups.have[groupId] === known.rev) return groups.version;
     return server.version || '';
@@ -1655,6 +1657,7 @@
           if (server && s.version === since) {
             // The copy on this phone is confirmed current: treat it like a fresh answer.
             server.version = since;
+            if (typeof s.can_delete === 'boolean') server.can_delete = s.can_delete;
             fromCache = false;
             lastSync = Date.now();
             writeCache(server);
@@ -1680,6 +1683,14 @@
   function onLoadError(err) {
     loadError = err;
     const s = err.status;
+    if (err.movedTo && err.movedTo !== groupId) {
+      // Telegram upgraded the group to a new id: forget the old copy and open the new one.
+      dropCache();
+      groups.list = groups.list.filter((g) => !isHere(g));
+      delete groups.have[groupId];
+      saveGroups();
+      return switchGroup(err.movedTo);
+    }
     if (s === 403) {
       dropCache();
       groups.list = groups.list.filter((g) => !isHere(g));
