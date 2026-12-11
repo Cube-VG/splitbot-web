@@ -119,7 +119,9 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
   const used = new Set();
   for (const m of APP_JS.matchAll(/(?:apiPost|mutate)\('([a-z_]+)'/g)) used.add(m[1]);
   // The edit/add submit picks the action with a ternary: mutate(id ? 'edit_expense' : 'add_expense', ...)
-  for (const m of APP_JS.matchAll(/mutate\([a-z]+ \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
+  for (const m of APP_JS.matchAll(/mutate\([a-z]+(?: === '[a-z]+')? \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
+  // Leaving needs a zero balance and deleting needs the chat's owner: both have their own tests below.
+  const ownTests = ['leave_group', 'delete_group'];
 
   const store = makeStore();
   const st = Api.buildGroupPayload(store, GID, '101');
@@ -136,9 +138,10 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
     add_member: { name: 'Mom' },
     update_member: { member_id: '104', rules: ['no drinks', 'veg'] },
     import_csv: { csv: 'Date,Description,Category,Cost,Currency,Rahul,Riya\n2026-11-01,Snacks,Food,200,INR,100,-100' },
-    undo: { event_id: expId }
+    undo: { event_id: expId },
+    rejoin_group: {}
   };
-  assert.deepEqual([...used].sort(), Object.keys(samples).sort(), 'app.js actions and tested API actions differ');
+  assert.deepEqual([...used].sort(), Object.keys(samples).concat(ownTests).sort(), 'app.js actions and tested API actions differ');
   for (const action of Object.keys(samples)) {
     const r = post(store, '101', action, samples[action]);
     assert.equal(r.status, 200, action + ': ' + JSON.stringify(r.body.error));
@@ -380,4 +383,63 @@ test('an app that already has the latest version gets a tiny "nothing new" answe
   assert.ok(after.body.expenses.some((e) => e.desc === 'Chai'));
   assert.equal(after.body.version, saved.body.version, 'the answer to a save carries the version that includes it');
   assert.equal(get(saved.body.version).body.same, true);
+});
+
+test('leave group: only with a zero balance, and writing in the chat does not put you back; rejoin does', () => {
+  const store = makeStore();
+  const owing = post(store, '103', 'leave_group');
+  assert.equal(owing.status, 409);
+  assert.match(owing.body.error, /Settle up first: you still owe/);
+
+  // Someone with nothing open can leave; the group drops off their Groups list.
+  Api.handleGet({ action: 'state', group: GID, initData: initDataFor('777') }, store, http);
+  const left = post(store, '777', 'leave_group');
+  assert.equal(left.status, 200, JSON.stringify(left.body));
+  assert.equal(left.body.members.find((m) => m.id === '777').left, true);
+  assert.ok(!left.body.my_groups.some((g) => g.group_id === GID));
+
+  // Opening the app again (or writing) keeps them out; only Rejoin brings them back.
+  const Bot = require('../gas-lib/10_Bot.js');
+  const Ledger = require('../gas-lib/02_Ledger.js');
+  const st = Ledger.reduceGroup(store.listEvents(GID), GID);
+  assert.equal(Bot.ensureInGroup(store, st, GID, { id: 777, first_name: 'U777' }), false);
+  const back = post(store, '777', 'rejoin_group');
+  assert.equal(back.body.members.find((m) => m.id === '777').left, false);
+});
+
+test('delete group: only the chat owner; wiped for everyone, the bot leaves, re-adding starts empty', () => {
+  const store = makeStore();
+  const calls = [];
+  const ownerHttp = {
+    postJson: (url, _h, body) => {
+      calls.push(url.split('/').pop());
+      if (/getChatMember$/.test(url)) return { ok: true, result: { status: String(body.user_id) === '101' ? 'creator' : 'member' } };
+      return { ok: true, result: {} };
+    }
+  };
+  const asUser = (uid, action) => Api.handlePost(JSON.stringify({ action, group: GID, initData: initDataFor(uid) }), store, ownerHttp);
+
+  assert.equal(Api.handleGet({ action: 'state', group: GID, initData: initDataFor(102) }, store, ownerHttp).body.can_delete, false);
+  assert.equal(Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101) }, store, ownerHttp).body.can_delete, true);
+
+  const refused = asUser(102, 'delete_group');
+  assert.equal(refused.status, 403);
+
+  const done = asUser(101, 'delete_group');
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.deleted.by_name, 'Rahul');
+  assert.equal(done.body.expenses.length, 0);
+  assert.ok(calls.includes('sendMessage') && calls.includes('leaveChat'));
+  assert.ok(!done.body.my_groups.some((g) => g.group_id === GID));
+
+  // A change that waited offline on someone's phone is refused, not saved into a dead group.
+  const late = post(store, '102', 'add_expense', { desc: 'Late', amount: 100, payer_id: '102' });
+  assert.equal(late.status, 410);
+
+  // The bot added to the chat again: a fresh, empty group.
+  store.appendEvent({ group_id: GID, type: 'member_join', actor_id: '102', payload: { id: '102', name: 'Riya' } });
+  const fresh = Api.buildGroupPayload(store, GID, '102');
+  assert.equal(fresh.deleted, null);
+  assert.equal(fresh.expenses.length, 0);
+  assert.deepEqual(fresh.members.map((m) => m.id), ['102']);
 });

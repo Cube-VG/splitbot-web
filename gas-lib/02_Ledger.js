@@ -215,6 +215,17 @@ var Ledger = (function () {
   function reduceGroup(events, groupId) {
     var gid = String(groupId);
     events = events || [];
+    // Deleting a group wipes it for everyone: only rows after its last delete count. The rows
+    // stay in the Sheet. With nothing after the delete the group is gone; adding the bot to
+    // the chat again starts it from empty.
+    var deletedEv = null;
+    for (var d = events.length - 1; d >= 0; d--) {
+      if (events[d] && events[d].type === 'group_deleted' && String(events[d].group_id) === gid) {
+        deletedEv = events[d];
+        events = events.slice(d + 1);
+        break;
+      }
+    }
     var state = {
       group_id: gid,
       members: {},
@@ -237,8 +248,13 @@ var Ledger = (function () {
       lastSettleTs: 0,
       // Who did what, in sheet order. Built from the append-only Events rows, so nothing
       // done in the app or bot (a delete included) can remove a line from it.
-      activity: []
+      activity: [],
+      deleted: null
     };
+    if (deletedEv && !events.some(function (e) { return e && String(e.group_id) === gid; })) {
+      var dp = deletedEv.payload && typeof deletedEv.payload === 'object' ? deletedEv.payload : {};
+      state.deleted = { ts: Number(deletedEv.ts) || 0, by: String(deletedEv.actor_id || ''), by_name: String(dp.by_name || '') };
+    }
 
     var undoEffects = {};
     var undoState = resolveUndoState(events, gid, undoEffects);
@@ -319,6 +335,8 @@ var Ledger = (function () {
           if (typeof p.left === 'boolean') {
             if (p.left !== target.left) note(ev, evId, p.left ? 'member_leave' : 'member_join', { member_id: target.id });
             target.left = p.left;
+            // Left from the app: writing in the chat no longer puts them back, only Rejoin does.
+            target.opted_out = p.left && p.opted_out === true;
           }
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
@@ -824,7 +842,7 @@ var Ledger = (function () {
       var gid = order[g];
       var st = current && current.group_id === gid ? current : reduceGroup(events, gid);
       var mem = st.members[pid];
-      if (!mem) continue;
+      if (!mem || st.deleted) continue;
       var t = totals(st)[pid];
       var net = t ? Math.round(t.net) : 0;
       // Someone who left stays listed only while money is still open.

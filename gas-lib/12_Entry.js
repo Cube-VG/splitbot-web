@@ -10,7 +10,7 @@ if (typeof Storage === 'undefined' && typeof require === 'function') {
   var AI = require('./07_AI.js');
 }
 
-var LIB_VERSION = '4.7.0';
+var LIB_VERSION = '4.8.0';
 
 function getVersion() {
   return LIB_VERSION;

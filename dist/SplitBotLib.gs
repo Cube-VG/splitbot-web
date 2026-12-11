@@ -477,6 +477,17 @@ var Ledger = (function () {
   function reduceGroup(events, groupId) {
     var gid = String(groupId);
     events = events || [];
+    // Deleting a group wipes it for everyone: only rows after its last delete count. The rows
+    // stay in the Sheet. With nothing after the delete the group is gone; adding the bot to
+    // the chat again starts it from empty.
+    var deletedEv = null;
+    for (var d = events.length - 1; d >= 0; d--) {
+      if (events[d] && events[d].type === 'group_deleted' && String(events[d].group_id) === gid) {
+        deletedEv = events[d];
+        events = events.slice(d + 1);
+        break;
+      }
+    }
     var state = {
       group_id: gid,
       members: {},
@@ -499,8 +510,13 @@ var Ledger = (function () {
       lastSettleTs: 0,
       // Who did what, in sheet order. Built from the append-only Events rows, so nothing
       // done in the app or bot (a delete included) can remove a line from it.
-      activity: []
+      activity: [],
+      deleted: null
     };
+    if (deletedEv && !events.some(function (e) { return e && String(e.group_id) === gid; })) {
+      var dp = deletedEv.payload && typeof deletedEv.payload === 'object' ? deletedEv.payload : {};
+      state.deleted = { ts: Number(deletedEv.ts) || 0, by: String(deletedEv.actor_id || ''), by_name: String(dp.by_name || '') };
+    }
 
     var undoEffects = {};
     var undoState = resolveUndoState(events, gid, undoEffects);
@@ -581,6 +597,8 @@ var Ledger = (function () {
           if (typeof p.left === 'boolean') {
             if (p.left !== target.left) note(ev, evId, p.left ? 'member_leave' : 'member_join', { member_id: target.id });
             target.left = p.left;
+            // Left from the app: writing in the chat no longer puts them back, only Rejoin does.
+            target.opted_out = p.left && p.opted_out === true;
           }
           if (p.upi_id !== undefined) target.upi_id = String(p.upi_id || '').trim();
           if (p.private_chat_id) target.private_chat_id = String(p.private_chat_id);
@@ -1086,7 +1104,7 @@ var Ledger = (function () {
       var gid = order[g];
       var st = current && current.group_id === gid ? current : reduceGroup(events, gid);
       var mem = st.members[pid];
-      if (!mem) continue;
+      if (!mem || st.deleted) continue;
       var t = totals(st)[pid];
       var net = t ? Math.round(t.net) : 0;
       // Someone who left stays listed only while money is still open.
@@ -4066,6 +4084,10 @@ var Telegram = (function () {
     return apiCall(token, 'getChatMember', { chat_id: chatId, user_id: userId }, http);
   }
 
+  function leaveChat(token, chatId, http) {
+    return apiCall(token, 'leaveChat', { chat_id: chatId }, http);
+  }
+
   function downloadFileBase64(token, fileId, http) {
     var info = apiCall(token, 'getFile', { file_id: fileId }, http);
     if (!info || !info.ok || !info.result || !info.result.file_path) {
@@ -4135,6 +4157,7 @@ var Telegram = (function () {
     editMessageText: editMessageText,
     answerCallback: answerCallback,
     getChatMember: getChatMember,
+    leaveChat: leaveChat,
     downloadFileBase64: downloadFileBase64,
     verifyInitData: verifyInitData,
     signInitData: signInitData
@@ -4176,7 +4199,7 @@ var Bot = (function () {
     if (!user || user.is_bot || !hasTgId(user.id)) return false;
     var id = String(user.id);
     var m = state.members[id];
-    if (m && !m.left) return false;
+    if (m && (!m.left || m.opted_out)) return false;
     if (m) {
       store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: id, payload: { id: id, left: false } });
       m.left = false;
@@ -6572,6 +6595,7 @@ var Bot = (function () {
     store.listGroupIds().forEach(function (gid) {
       var events = store.listEvents(gid);
       var state = Ledger.reduceGroup(events, gid);
+      if (state.deleted) return;
       var cur = state.settings.base_currency || 'INR';
 
       // 1. Recurring expenses (idempotent by recurring_id + todayStr).
@@ -6752,19 +6776,25 @@ var Api = (function () {
         return { ok: false, status: 401, error: verified.reason || 'Unauthorized' };
       }
     }
-    var who = { ok: true, groupId: groupId, user: verified.user, via: via, keyIssued: verified.issued || 0 };
+    var who = { ok: true, groupId: groupId, user: verified.user, via: via, keyIssued: verified.issued || 0, tgStatus: '' };
 
-    // Asking Telegram costs a round trip on every load, so a "yes" is remembered for 6 hours.
-    var memberKey = 'mbr_' + groupId + '_' + verified.user.id;
-    if (store.cache && store.cache.get(memberKey)) return who;
+    // Asking Telegram costs a round trip on every load, so the answer is remembered for 6 hours.
+    // The status says who owns the chat: only they may delete the group.
+    var memberKey = 'mbs_' + groupId + '_' + verified.user.id;
+    var cached = store.cache && store.cache.get(memberKey);
+    if (cached) {
+      who.tgStatus = cached;
+      return who;
+    }
     var memberCheck = Telegram.getChatMember(botToken, groupId, verified.user.id, http);
     var status = memberCheck && memberCheck.ok && memberCheck.result && memberCheck.result.status;
     if (!status || status === 'left' || status === 'kicked') {
       return { ok: false, status: 403, error: 'Not a member of this Telegram group' };
     }
+    who.tgStatus = status;
     // A device key carries no name, and its owner was put in the splits when it was issued.
     if (via === 'tg') joinOnOpen(store, groupId, verified.user, { token: botToken, http: http });
-    if (store.cache) store.cache.put(memberKey, '1', 21600);
+    if (store.cache) store.cache.put(memberKey, status, 21600);
     return who;
   }
 
@@ -6785,7 +6815,7 @@ var Api = (function () {
     return list;
   }
 
-  function buildGroupPayload(store, groupId, actorId) {
+  function buildGroupPayload(store, groupId, actorId, auth) {
     var allEvents = store.listEvents();
     var state = Ledger.reduceGroup(allEvents, groupId);
     var totals = Ledger.totals(state);
@@ -6817,6 +6847,10 @@ var Api = (function () {
       report: ImportExport.buildSummaryReport(state),
       // The caller's own groups and their own balance in each, nothing about other people.
       my_groups: myGroups(store, allEvents, actorKey, state),
+      // Who may leave or delete: the owner of the Telegram chat is the group's creator.
+      can_delete: Boolean(auth && auth.tgStatus === 'creator'),
+      deleted: state.deleted,
+      bot_username: store.props.get('BOT_USERNAME') || '',
       pay_page_url: store.props.get('PAY_PAGE_URL'),
       version: store.version ? store.version() : ''
     };
@@ -6838,7 +6872,7 @@ var Api = (function () {
     if (since && store.version && since === store.version()) {
       return { status: 200, body: withDeviceKey({ ok: true, same: true, version: since }, auth, store) };
     }
-    return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id), auth, store) };
+    return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id, auth), auth, store) };
   }
 
   var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true };
@@ -6896,6 +6930,38 @@ var Api = (function () {
     return { basePaise: basePaise, origPaise: origPaise, origCur: origCur, fx: fx, payerId: payerId, shares: shares };
   }
 
+  // Leave: anyone, once their balance is zero (as in Splitwise), so nobody walks off owing.
+  // Delete: only the chat's owner; the group is wiped for everyone and the bot leaves the chat.
+  // Returns an error answer, or nothing when the change was saved.
+  function groupMembership(action, state, gid, actorId, auth, store, http) {
+    var mine = state.members[actorId];
+    var token = store.props.get('BOT_TOKEN');
+    if (action === 'rejoin_group') {
+      if (mine && mine.left) store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: actorId, left: false } });
+      return null;
+    }
+    if (action === 'leave_group') {
+      if (!mine || mine.left) return null;
+      var net = Math.round((Ledger.totals(state)[actorId] || {}).net || 0);
+      if (net !== 0) {
+        var amt = Money.formatPaise(Math.abs(net), state.settings.base_currency || 'INR');
+        return fail(net < 0 ? 'Settle up first: you still owe ' + amt + ' in this group.' : 'Settle up first: you are still owed ' + amt + ' in this group.', 409);
+      }
+      store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: actorId, left: true, opted_out: true } });
+      return null;
+    }
+    if (!auth || auth.tgStatus !== 'creator') return fail("Only the person who created this Telegram group can delete it.", 403);
+    var name = mine ? mine.name : String((auth.user && auth.user.first_name) || 'The owner');
+    store.appendEvent({ group_id: gid, type: 'group_deleted', actor_id: actorId, payload: { by_name: name } });
+    if (token && /^-?\d+$/.test(gid)) {
+      try {
+        Telegram.sendMessage(token, gid, '🗑 ' + name + ' deleted this group in SplitBot, with all its expenses. Add me again to start over.', {}, http);
+        Telegram.leaveChat(token, gid, http);
+      } catch (err) { /* the group is deleted either way */ }
+    }
+    return null;
+  }
+
   function handlePost(body, store, http) {
     var data;
     try {
@@ -6918,7 +6984,7 @@ var Api = (function () {
     // if the group changed since and the change would no longer pass the checks below.
     var opId = OP_ACTIONS[action] && OP_ID_RE.test(String(data.op_id || '')) ? 'op_' + data.op_id : '';
     if (opId && groupEvents.some(function (e) { return e.event_id === opId; })) {
-      return { status: 200, body: withDeviceKey(Object.assign(buildGroupPayload(store, gid, actorId), { duplicate: true }), auth, store) };
+      return { status: 200, body: withDeviceKey(Object.assign(buildGroupPayload(store, gid, actorId, auth), { duplicate: true }), auth, store) };
     }
     function append(ev) {
       if (opId) {
@@ -6928,7 +6994,13 @@ var Api = (function () {
       return store.appendEvent(ev);
     }
 
-    if (action === 'add_expense') {
+    // A deleted group takes nothing more, not even changes that waited offline on a phone.
+    if (state.deleted) return fail('This group was deleted, so nothing more can be saved in it.', 410);
+
+    if (action === 'leave_group' || action === 'rejoin_group' || action === 'delete_group') {
+      var lr = groupMembership(action, state, gid, actorId, auth, store, http);
+      if (lr) return lr;
+    } else if (action === 'add_expense') {
       var add = resolveExpenseInput(data, state, cur, actorId);
       if (add.error) return fail(add.error);
       append({
@@ -7074,7 +7146,7 @@ var Api = (function () {
     // Rewriting the Expenses/Balances tabs takes a second or more; the app should not wait.
     // They are rebuilt by the next bot message, the nightly run, or when the Sheet is opened.
     store.props.set('TABS_DIRTY', '1');
-    return { status: 200, body: withDeviceKey(buildGroupPayload(store, gid, actorId), auth, store) };
+    return { status: 200, body: withDeviceKey(buildGroupPayload(store, gid, actorId, auth), auth, store) };
   }
 
   return {
@@ -7092,7 +7164,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.7.0-63c1129';
+var LIB_VERSION = '4.8.0-b320b4e';
 
 function getVersion() {
   return LIB_VERSION;

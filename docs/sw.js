@@ -9,7 +9,7 @@
  */
 'use strict';
 
-const SHELL = ['app.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
+const SHELL = ['app.html', 'app.js', 'app.css', 'fonts/inter-latin.woff2', 'fonts/inter-latin-ext.woff2', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'];
 const PREFIX = 'splitbot-shell-';
 const BASE = new URL('./', self.location).href;

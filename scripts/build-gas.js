@@ -141,8 +141,9 @@ function stampVersion(code, hash) {
 // copy of the app when it changes (the Apps Script version alone misses app-only releases).
 function appHash() {
   const h = require('crypto').createHash('sha1');
-  const files = ['app.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'sw.js']
-    .concat(fs.readdirSync(path.join(DOCS_DIR, 'icons')).sort().map((f) => 'icons/' + f));
+  const files = ['app.html', 'app.js', 'app.css', 'manifest.webmanifest', 'sw.js']
+    .concat(fs.readdirSync(path.join(DOCS_DIR, 'icons')).sort().map((f) => 'icons/' + f))
+    .concat(fs.readdirSync(path.join(DOCS_DIR, 'fonts')).sort().map((f) => 'fonts/' + f));
   files.forEach((f) => h.update(f + '\0').update(fs.readFileSync(path.join(DOCS_DIR, f))));
   return h.digest('hex').slice(0, 10);
 }

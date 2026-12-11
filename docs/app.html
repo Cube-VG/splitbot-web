@@ -14,7 +14,8 @@
   <meta name="apple-mobile-web-app-title" content="SplitBot">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#17191e" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+  <link rel="preload" href="fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preconnect" href="https://script.google.com" crossorigin>
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
   <script>
@@ -53,7 +54,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="app.css">
   <script src="app.js" defer></script>
 </head>
 <body class="miniapp">
@@ -93,6 +94,11 @@
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M10.5 18.5h3"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.5 2.8 19.5h18.4zM12 10v4.5M12 17.2v.01"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 13.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2zm6 0a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2zm6 0a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-leave" viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M9 16l-4-4 4-4M5 12h11"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></symbol>
     <symbol id="i-logo" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M11 4.6a7.4 7.4 0 0 0 0 14.8zM13 4.6a7.4 7.4 0 0 1 0 14.8z"/></symbol>
   </svg>
 
@@ -110,27 +116,28 @@
   </section>
 
   <main id="app" class="app" aria-busy="true">
-    <header class="hero">
-      <button id="groups-btn" type="button" class="hero-back" hidden><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg>Groups</button>
-      <div class="hero-top">
-        <div id="group-tile" class="group-tile sk" aria-hidden="true"></div>
-        <div class="hero-titles">
-          <h1 id="group-title" class="group-title"><span class="sk sk-line w60"></span></h1>
-          <div class="hero-meta">
-            <span id="member-stack" class="avatar-stack" aria-hidden="true"></span>
-            <span id="member-count"></span>
-            <span id="mode-badge" class="badge" hidden>Demo</span>
-            <span id="sync-status" class="sync" hidden><span class="spinner" aria-hidden="true"></span>Updating…</span>
-          </div>
-        </div>
-        <button id="search-btn" type="button" class="icon-btn" aria-label="Search expenses" aria-expanded="false" aria-controls="search-bar"><svg class="ic"><use href="#i-search"/></svg></button>
-        <button id="settings-btn" type="button" class="icon-btn" aria-label="Group settings"><svg class="ic"><use href="#i-gear"/></svg></button>
+    <header class="topbar">
+      <button id="groups-btn" type="button" class="icon-btn" aria-label="All groups"><svg class="ic"><use href="#i-menu"/></svg></button>
+      <div class="top-id">
+        <span id="group-tile" class="group-tile sk" aria-hidden="true"></span>
+        <h1 id="group-title" class="top-title"><span class="sk sk-line w60"></span></h1>
+      </div>
+      <button id="search-btn" type="button" class="icon-btn" aria-label="Search expenses" aria-expanded="false" aria-controls="search-bar"><svg class="ic"><use href="#i-search"/></svg></button>
+      <button id="settings-btn" type="button" class="icon-btn" aria-label="Group settings"><svg class="ic"><use href="#i-more"/></svg></button>
+    </header>
+
+    <section class="hero" aria-label="Your balance">
+      <div class="hero-label">
+        <span id="member-stack" class="avatar-stack" aria-hidden="true"></span>
+        <span id="member-count"></span>
+        <span id="mode-badge" class="badge" hidden>Demo</span>
+        <span id="sync-status" class="sync" hidden><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>Updating…</span>
       </div>
       <div id="summary" class="summary">
         <span class="sk sk-line w70 tall"></span>
         <span class="sk sk-line w50"></span>
-        <span class="sk sk-line w40"></span>
       </div>
+      <div id="people-row" class="people-row" hidden></div>
       <nav class="chips" aria-label="Group actions">
         <button id="chip-settle" type="button" class="chip primary">Settle up</button>
         <button id="chip-balances" type="button" class="chip">Balances</button>
@@ -138,7 +145,12 @@
         <button id="chip-activity" type="button" class="chip" hidden>Activity</button>
         <button id="chip-export" type="button" class="chip"><svg class="ic sm"><use href="#i-download"/></svg>Export</button>
       </nav>
-    </header>
+    </section>
+
+    <div id="left-banner" class="left-banner" hidden>
+      <p>You left this group. Expenses here no longer include you.</p>
+      <button id="rejoin-btn" type="button" class="btn sm primary">Rejoin</button>
+    </div>
 
     <div id="app-error" class="banner" role="alert" hidden>
       <p id="app-error-text"></p>
@@ -164,7 +176,11 @@
       <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w40"></span><span class="sk sk-line w30"></span></span></div>
     </section>
 
-    <button id="fab-add" type="button" class="fab" hidden><svg class="ic"><use href="#i-plus"/></svg>Add expense</button>
+    <form id="composer" class="composer" hidden novalidate>
+      <label for="quick-add" class="visually-hidden">Add an expense</label>
+      <input id="quick-add" type="text" placeholder="Add an expense…" autocomplete="off" enterkeyhint="send" maxlength="80">
+      <button id="fab-add" type="submit" class="send" aria-label="Add expense"><svg class="ic"><use href="#i-arrow-up"/></svg></button>
+    </form>
   </main>
 
   <div id="toast" class="toast" popover="manual" aria-hidden="true" hidden></div>
@@ -427,12 +443,18 @@
   </dialog>
 
   <!-- GROUPS: every group this person has; the first screen of the home-screen app -->
-  <dialog id="sheet-groups" class="screen alt" data-enter="left" aria-labelledby="groups-title">
+  <dialog id="sheet-groups" class="screen" data-enter="left" aria-labelledby="groups-title">
     <div class="sheet-body groups-body">
-      <h2 id="groups-title" class="groups-title" tabindex="-1" autofocus>Groups</h2>
+      <div class="groups-head">
+        <span class="logo-mark sm" aria-hidden="true"><svg class="ic"><use href="#i-logo"/></svg></span>
+        <h2 id="groups-title" class="groups-title" tabindex="-1" autofocus>Groups</h2>
+        <button type="button" id="groups-close" class="icon-btn groups-close" data-close aria-label="Back to the group" hidden><svg class="ic"><use href="#i-close"/></svg></button>
+      </div>
       <section id="groups-total" class="groups-total" aria-label="Your balance across all groups"></section>
+      <a id="groups-add" class="new-group" href="https://t.me/" target="_blank" rel="noopener"><svg class="ic sm" aria-hidden="true"><use href="#i-plus"/></svg>Add SplitBot to another group</a>
+      <h3 class="group-label">Your groups</h3>
       <div id="groups-list" class="groups-list"></div>
-      <p class="hint foot-note">Add SplitBot to another Telegram group and it shows up here.</p>
+      <p class="hint foot-note">A group shows up here once SplitBot is in it.</p>
     </div>
   </dialog>
 
@@ -543,6 +565,27 @@
         <div class="list pad">
           <p id="settings-sync" class="hint"></p>
           <button id="install-btn" type="button" class="btn tonal block"><svg class="ic sm"><use href="#i-phone"/></svg>Add to home screen</button>
+        </div>
+      </section>
+
+      <section class="group-section" aria-labelledby="set-danger-h">
+        <h3 id="set-danger-h" class="section-title">Leave or delete</h3>
+        <div class="list">
+          <button id="leave-btn" type="button" class="list-row tap danger-row">
+            <span class="row-icon"><svg class="ic"><use href="#i-leave"/></svg></span>
+            <span class="row-main"><span class="row-title">Leave group</span><span id="leave-sub" class="row-sub">You can leave once your balance is zero</span></span>
+          </button>
+          <button id="delete-group-btn" type="button" class="list-row tap danger-row" hidden>
+            <span class="row-icon"><svg class="ic"><use href="#i-trash"/></svg></span>
+            <span class="row-main"><span class="row-title">Delete group</span><span class="row-sub">Deletes every expense for everyone</span></span>
+          </button>
+        </div>
+        <div id="danger-confirm" class="confirm-box" hidden>
+          <p id="danger-confirm-text"></p>
+          <div class="row gap">
+            <button id="danger-cancel" type="button" class="btn">Cancel</button>
+            <button id="danger-go" type="button" class="btn danger"></button>
+          </div>
         </div>
       </section>
 

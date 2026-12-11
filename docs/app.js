@@ -540,6 +540,21 @@
         st.expenses.unshift({ event_id: eid, ts: Date.now(), actor_id: actor, desc: b.merchant, category: 'food', amount_paise: total, orig_amount_paise: total, orig_currency: cur, fx_rate: 1, payer_id: b.payer_id, shares: final, split_mode: 'items', source: 'photo', from_kitty: false });
         b.finalized_event_id = eid;
       }
+    } else if (action === 'leave_group' || action === 'rejoin_group') {
+      const m = st.members.find((x) => x.id === String(actor));
+      if (m && action === 'rejoin_group') m.left = false;
+      else if (m && !m.left) {
+        const t = computeTotals(st)[m.id];
+        const net = t ? Math.round(t.net) : 0;
+        if (Math.abs(net) >= DUST_PAISE) throw new ApiError(net < 0 ? `Settle up first: you still owe ${fmt(-net)} in this group.` : `Settle up first: you are still owed ${fmt(net)} in this group.`, 409);
+        m.left = true;
+      }
+    } else if (action === 'delete_group') {
+      if (!st.can_delete) throw new ApiError('Only the person who created this Telegram group can delete it.', 403);
+      const m = st.members.find((x) => x.id === String(actor));
+      ['members', 'expenses', 'payments', 'bills', 'activity'].forEach((k) => { st[k] = []; });
+      st.kitty = { perMember: {}, holder_id: '' };
+      st.deleted = { ts: Date.now(), by: String(actor), by_name: m ? m.name : '' };
     } else if (action === 'import_csv') {
       importCsvInto(st, String(p.csv || ''));
     } else {
@@ -592,6 +607,7 @@
       ok: true,
       group_id: 'flat_demo',
       actor_id: 'u_riya',
+      can_delete: true,
       pay_page_url: 'pay.html',
       settings: { title: 'Flat 4B', simplify: true, nightly_summary: true, base_currency: 'INR' },
       members: [
@@ -617,6 +633,7 @@
       ok: true,
       group_id: gid,
       actor_id: 'u_riya',
+      can_delete: true,
       pay_page_url: 'pay.html',
       settings: { title: 'Goa 🌴', simplify: true, nightly_summary: true, trip_mode: true, budget_paise: 4500000, base_currency: 'INR', kitty_holder_id: 'u_riya' },
       members: [
@@ -852,16 +869,21 @@
     if (hasMain && chromeNow.main !== main) {
       chromeNow.main = main;
       try {
-        if (main) tg.MainButton.setParams({ text: main, is_visible: true, is_active: true });
+        if (main) tg.MainButton.setParams({ text: main, is_visible: true, is_active: true, color: tealHex(), text_color: canvasHex() === '#0a0a0a' ? '#0a0a0a' : '#ffffff' });
         else tg.MainButton.hide();
       } catch (err) { /* ignore */ }
     }
-    const header = top && top.el.classList.contains('alt') ? 'secondary_bg_color' : 'bg_color';
+    const header = tgAt('6.9') ? canvasHex() : 'bg_color';
     if (inTelegram && tgAt('6.1') && typeof tg.setHeaderColor === 'function' && chromeNow.header !== header) {
       chromeNow.header = header;
       try { tg.setHeaderColor(header); } catch (err) { /* ignore */ }
     }
   }
+
+  // The app's own palette (app.css), not Telegram's: near-black or white canvas, one teal accent.
+  const darkNow = () => document.documentElement.getAttribute('data-scheme') === 'dark';
+  const canvasHex = () => (darkNow() ? '#0a0a0a' : '#ffffff');
+  const tealHex = () => (darkNow() ? '#20b8cd' : '#1591a3');
 
   function setupTelegram() {
     const root = document.documentElement;
@@ -872,10 +894,13 @@
     try { tg.expand(); } catch (err) { /* ignore */ }
     if (!inTelegram) return;
     try { if (tgAt('7.7') && tg.disableVerticalSwipes) tg.disableVerticalSwipes(); } catch (err) { /* ignore */ }
-    try { if (tgAt('6.1') && tg.setBackgroundColor) tg.setBackgroundColor('bg_color'); } catch (err) { /* ignore */ }
-    try { if (tgAt('7.10') && tg.setBottomBarColor) tg.setBottomBarColor('bg_color'); } catch (err) { /* ignore */ }
+    const paintTg = () => {
+      try { if (tgAt('6.1') && tg.setBackgroundColor) tg.setBackgroundColor(tgAt('6.9') ? canvasHex() : 'bg_color'); } catch (err) { /* ignore */ }
+      try { if (tgAt('7.10') && tg.setBottomBarColor) tg.setBottomBarColor(canvasHex()); } catch (err) { /* ignore */ }
+    };
+    paintTg();
     if (typeof tg.onEvent === 'function') {
-      tg.onEvent('themeChanged', () => { applyScheme(); syncChrome(); });
+      tg.onEvent('themeChanged', () => { applyScheme(); paintTg(); chromeNow.main = null; syncChrome(); });
       tg.onEvent('viewportChanged', (e) => {
         const a = document.activeElement;
         if (a && a.matches && a.matches('input, textarea') && !(e && e.isStateStable === false && motionOff())) {
@@ -1150,7 +1175,7 @@
     if (action) btn.textContent = action.label;
     $('gate').hidden = false;
     $('app').hidden = true;
-    $('fab-add').hidden = true;
+    $('composer').hidden = true;
     while (layers.length) finishClose(layers[layers.length - 1]);
     document.title = 'SplitBot';
   }
@@ -1504,6 +1529,8 @@
   }
   function groupRows() {
     const here = Object.assign(groupSummary(state), { waiting: waitingOps().length, stuck: ops.filter((o) => o.oid && o.failed).length });
+    const mineHere = memberOf(me());
+    const hereGone = state.deleted || (mineHere && mineHere.left && Math.abs(here.net_paise) < DUST_PAISE);
     let rest;
     if (apiUrl) {
       const boxes = otherOutboxes();
@@ -1515,9 +1542,9 @@
         return Object.assign({}, g, { group_id: String(g.group_id), waiting: box.length - stuck, stuck });
       });
     } else {
-      rest = DEMO_GROUPS.filter((gid) => gid !== groupId).map((gid) => groupSummary(loadDemoStore(gid)));
+      rest = DEMO_GROUPS.filter((gid) => gid !== groupId).map(loadDemoStore).filter((st) => !st.deleted).map(groupSummary);
     }
-    return [here].concat(rest).sort((a, b) => (Number(b.last_ts) || 0) - (Number(a.last_ts) || 0));
+    return (hereGone ? rest : [here].concat(rest)).sort((a, b) => (Number(b.last_ts) || 0) - (Number(a.last_ts) || 0));
   }
 
   function groupsTotalHtml(rows) {
@@ -1567,6 +1594,12 @@
   }
   function renderGroups() {
     const rows = groupRows();
+    const bot = state && state.bot_username;
+    $('groups-close').hidden = !state || !!state.deleted;
+    const add = $('groups-add');
+    add.hidden = !bot && !isDemo;
+    add.href = bot ? `https://t.me/${encodeURIComponent(bot)}?startgroup=add` : 'https://t.me/';
+    $('groups-list').classList.toggle('empty', !rows.length);
     const total = groupsTotalHtml(rows);
     const tEl = $('groups-total');
     if (tEl._html !== total) { tEl.innerHTML = total; tEl._html = total; }
@@ -1914,6 +1947,7 @@
 
   function render() {
     if (!state) return;
+    if (state.deleted) return showDeleted();
     hideGate();
     const app = $('app');
     app.setAttribute('aria-busy', 'false');
@@ -1923,10 +1957,19 @@
     renderFeed();
     // An Apps Script from before 4.6 sends no activity: the button stays hidden until it is updated.
     $('chip-activity').hidden = !Array.isArray(state.activity);
-    $('fab-add').hidden = false;
+    $('composer').hidden = false;
+    const mineNow = memberOf(me());
+    $('left-banner').hidden = !(mineNow && mineNow.left);
     renderOpenLayers();
     if (firstRender && performance.mark) performance.mark('splitbot-first-render');
     firstRender = false;
+  }
+
+  function showDeleted() {
+    const d = state.deleted || {};
+    const go = { label: 'See your groups', run: () => openGroups() };
+    showGate('This group was deleted', `${d.by_name || 'The group’s creator'} deleted ${state.settings.title ? '“' + state.settings.title + '”' : 'it'} with all its expenses.`,
+      'Add SplitBot to the Telegram group again to start over.', apiUrl || isDemo ? go : null);
   }
 
   function renderHero() {
@@ -1939,7 +1982,6 @@
     tile.className = 'group-tile' + (look.emoji ? ' emoji' : '');
     tile.style.setProperty('--tile', look.color);
     tile.textContent = look.text;
-    $('groups-btn').hidden = !hasOtherGroups();
     const members = state.members;
     const shown = members.slice(0, 4).map((m) => avatar(m.id, 'xs')).join('');
     $('member-stack').innerHTML = shown + (members.length > 4 ? `<span class="av xs more" aria-hidden="true">+${members.length - 4}</span>` : '');
@@ -1956,24 +1998,33 @@
     const lines = plan.filter((p) => p.from === mine || p.to === mine);
     let head;
     if (!state.expenses.length && !state.payments.length) {
-      head = '<p class="sum-head">No expenses yet</p>';
+      head = '<p class="sum-kicker">Nothing yet</p><p class="sum-head">No expenses yet</p>';
     } else if (net >= DUST_PAISE) {
-      head = '<p class="sum-head">You are owed <span class="pos" id="sum-amt"></span> overall</p>';
+      head = '<p class="sum-kicker">Overall, you are owed</p><p class="sum-head pos" id="sum-amt"></p>';
     } else if (net <= -DUST_PAISE) {
-      head = '<p class="sum-head">You owe <span class="neg" id="sum-amt"></span> overall</p>';
+      head = '<p class="sum-kicker">Overall, you owe</p><p class="sum-head neg" id="sum-amt"></p>';
     } else {
-      head = '<p class="sum-head">You’re all settled up \u{1F389}</p>';
+      head = '<p class="sum-kicker">Overall</p><p class="sum-head">All settled up</p>';
     }
-    const rows = lines.slice(0, 3).map((p) => p.to === mine
-      ? `<p class="sum-line">${esc(nameOf(p.from))} owes you <strong class="pos">${fmtR(p.amount)}</strong></p>`
-      : `<p class="sum-line">You owe ${esc(nameOf(p.to))} <strong class="neg">${fmtR(p.amount)}</strong></p>`);
-    if (lines.length > 3) rows.push(`<button type="button" class="sum-more" data-open="balances">+ ${plural(lines.length - 3, 'more balance')}</button>`);
     const others = plan.length - lines.length;
-    if (!lines.length && others > 0) rows.push(`<p class="sum-line">${plural(others, 'payment')} left between others</p>`);
-    el.innerHTML = head + rows.join('');
+    const sub = !lines.length && others > 0 ? `<p class="sum-line">${plural(others, 'payment')} left between others</p>` : '';
+    el.innerHTML = head + sub;
     const amt = $('sum-amt');
     if (amt) tweenMoney(amt, firstRender ? null : lastNet == null ? null : Math.abs(lastNet), Math.abs(net), (v) => fmt(v));
     lastNet = net;
+    const row = $('people-row');
+    const cards = lines.map((p, i) => {
+      const owesMe = p.to === mine;
+      const who = owesMe ? p.from : p.to;
+      return `<button type="button" class="p-card" data-open="settle">
+        <span class="p-top">${avatar(who, 'xs')}<span class="p-what">${owesMe ? 'owes you' : 'you owe'}</span><span class="p-num" aria-hidden="true">${i + 1}</span></span>
+        <span class="p-name">${esc(nameOf(who))}</span>
+        <span class="p-amt ${owesMe ? 'pos' : 'neg'}">${fmtR(p.amount)}</span>
+      </button>`;
+    }).join('');
+    const html = cards ? cards + (lines.length > 1 ? `<button type="button" class="p-card p-all" data-open="balances"><span class="p-name">All balances</span><svg class="ic sm" aria-hidden="true"><use href="#i-chev"/></svg></button>` : '') : '';
+    if (row._html !== html) { row.innerHTML = html; row._html = html; }
+    row.hidden = !html;
   }
 
   function opLabel(o) {
@@ -2439,6 +2490,22 @@
     return { shares: splitWeighted(base, w), sum: total, base, status: plural(Math.round(total * 100) / 100, 'share') };
   }
 
+  // "Dinner 2400", "₹850 cab", "rs 120.50 chai" -> a filled-in editor. Nothing is saved until Save.
+  function quickDraft(text) {
+    const t = String(text || '').trim();
+    if (!t) return null;
+    const d = newDraft(null);
+    const m = t.match(/(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(?:₹|rs\.?|inr|rupees?)?/i);
+    let desc = t;
+    if (m) {
+      d.amount = m[1].replace(/,/g, '');
+      desc = (t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length)).replace(/\s+/g, ' ').trim();
+    }
+    d.desc = desc.replace(/^./, (c) => c.toUpperCase()).slice(0, 80);
+    d.category = guessCategory(d.desc);
+    return d;
+  }
+
   function openEditor(ex, o) {
     o = o || {};
     if (!state) return;
@@ -2458,6 +2525,8 @@
     openLayer($('sheet-expense'));
     if (!draft.id && !o.draft) {
       try { $('exp-desc').focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    } else if (o.draft && !o.error && !draft.id) {
+      try { $(draft.amount ? 'exp-desc' : 'exp-amount').focus({ preventScroll: true }); } catch (e) { /* ignore */ }
     }
   }
 
@@ -3108,9 +3177,75 @@
       bl.innerHTML = bhtml;
       bl._html = bhtml;
     }
+    renderDanger();
     $('settings-about').textContent = isDemo
       ? 'Demo mode: this sample group lives only on this device.'
       : `Synced with your SplitBot server${lastSync ? ' at ' + timeFmt.format(new Date(lastSync)) : ''}.`;
+  }
+
+  // Leave: anyone, once their balance is zero. Delete: only the Telegram group's creator.
+  let dangerKind = '';
+  function myNet() {
+    const t = state.totals[me()];
+    return t ? Math.round(t.net) : 0;
+  }
+  function renderDanger() {
+    const mine = memberOf(me());
+    const net = myNet();
+    $('leave-btn').hidden = !mine || mine.left;
+    $('leave-sub').textContent = Math.abs(net) < DUST_PAISE ? 'Your balance is zero, so you can leave'
+      : net < 0 ? `Settle up first: you owe ${fmt(-net)}` : `Settle up first: you are owed ${fmt(net)}`;
+    $('delete-group-btn').hidden = !state.can_delete;
+    if (dangerKind) paintDanger(dangerKind);
+  }
+  function paintDanger(kind) {
+    dangerKind = kind;
+    const box = $('danger-confirm');
+    const go = $('danger-go');
+    const title = state.settings.title ? '“' + state.settings.title + '”' : 'this group';
+    const net = myNet();
+    box.hidden = !kind;
+    box.classList.toggle('calm', kind === 'leave' && Math.abs(net) >= DUST_PAISE);
+    if (kind === 'leave' && Math.abs(net) >= DUST_PAISE) {
+      $('danger-confirm-text').textContent = net < 0
+        ? `You still owe ${fmt(-net)} in ${title}. Settle up first, then you can leave.`
+        : `You are still owed ${fmt(net)} in ${title}. Once that is paid back, you can leave.`;
+      go.textContent = 'Settle up';
+      go.className = 'btn primary';
+    } else if (kind === 'leave') {
+      $('danger-confirm-text').textContent = `Leave ${title}? You won't be in new expenses, and it leaves your Groups list. You can rejoin from the group in Telegram.`;
+      go.textContent = 'Leave group';
+      go.className = 'btn danger';
+    } else if (kind === 'delete') {
+      const n = state.expenses.length + state.payments.length;
+      const people = state.members.filter((m) => !m.left).length;
+      $('danger-confirm-text').textContent = `Delete ${title} for everyone? ${n ? plural(n, 'expense and payment', 'expenses and payments') : 'Everything'} ${n === 1 ? 'is' : 'are'} wiped for all ${plural(people, 'person', 'people')}, and SplitBot leaves the chat. This can't be undone.`;
+      go.textContent = 'Delete group';
+      go.className = 'btn danger';
+    }
+    if (kind) box.scrollIntoView({ block: 'nearest', behavior: motionOff() ? 'auto' : 'smooth' });
+  }
+  function runDanger() {
+    const kind = dangerKind;
+    const btn = $('danger-go');
+    const title = state.settings.title || 'the group';
+    if (kind === 'leave' && Math.abs(myNet()) >= DUST_PAISE) {
+      paintDanger('');
+      closeLayer($('sheet-settings'));
+      return openSettle();
+    }
+    clearSheetError('settings-error');
+    mutate(kind === 'delete' ? 'delete_group' : 'leave_group', {}, {
+      button: btn,
+      onError: (msg) => sheetError('settings-error', msg),
+      onSuccess: () => {
+        paintDanger('');
+        if (kind === 'delete') return toast(`Deleted ${title}`);
+        toast(`You left ${title}`);
+        closeLayer($('sheet-settings'));
+        if (hasOtherGroups()) openGroups();
+      }
+    });
   }
 
   function toggleSetting(input) {
@@ -3441,6 +3576,7 @@
         if (what === 'add') openEditor(null);
         else if (what === 'settings') openSettings();
         else if (what === 'balances') openBalances();
+        else if (what === 'settle') openSettle();
         return;
       }
       const bill = t.closest('[data-bill]');
@@ -3462,7 +3598,18 @@
       bindSheetDrag(d);
     });
 
-    $('fab-add').addEventListener('click', () => openEditor(null));
+    const quick = $('quick-add');
+    const paintSend = () => $('composer').classList.toggle('has-text', quick.value.trim() !== '');
+    quick.addEventListener('input', paintSend);
+    $('composer').addEventListener('submit', (e) => {
+      e.preventDefault();
+      haptic('medium');
+      const d = quickDraft(quick.value);
+      quick.value = '';
+      paintSend();
+      quick.blur();
+      openEditor(null, d ? { draft: d } : undefined);
+    });
     $('settings-btn').addEventListener('click', () => state && openSettings());
     $('chip-settle').addEventListener('click', () => state && openSettle());
     $('chip-balances').addEventListener('click', () => state && openBalances());
@@ -3900,6 +4047,11 @@
       if (apiUrl && server && document.visibilityState === 'visible' && navigator.onLine !== false && Date.now() - lastSync > 15000) refresh(true);
     }, 20000);
     $('groups-btn').addEventListener('click', () => openGroups());
+    $('leave-btn').addEventListener('click', () => paintDanger(dangerKind === 'leave' ? '' : 'leave'));
+    $('delete-group-btn').addEventListener('click', () => paintDanger(dangerKind === 'delete' ? '' : 'delete'));
+    $('danger-cancel').addEventListener('click', () => paintDanger(''));
+    $('danger-go').addEventListener('click', runDanger);
+    $('rejoin-btn').addEventListener('click', (e) => mutate('rejoin_group', {}, { button: e.currentTarget, success: 'You are back in the group', toast: true }));
     $('groups-list').addEventListener('click', (e) => {
       const row = e.target.closest('[data-group]');
       if (row) switchGroup(row.dataset.group);

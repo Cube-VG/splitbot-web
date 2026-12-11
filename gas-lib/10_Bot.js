@@ -43,7 +43,7 @@ var Bot = (function () {
     if (!user || user.is_bot || !hasTgId(user.id)) return false;
     var id = String(user.id);
     var m = state.members[id];
-    if (m && !m.left) return false;
+    if (m && (!m.left || m.opted_out)) return false;
     if (m) {
       store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: id, payload: { id: id, left: false } });
       m.left = false;
@@ -2439,6 +2439,7 @@ var Bot = (function () {
     store.listGroupIds().forEach(function (gid) {
       var events = store.listEvents(gid);
       var state = Ledger.reduceGroup(events, gid);
+      if (state.deleted) return;
       var cur = state.settings.base_currency || 'INR';
 
       // 1. Recurring expenses (idempotent by recurring_id + todayStr).

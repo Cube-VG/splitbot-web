@@ -392,7 +392,7 @@ def main():
                 ctx = new_context({"initData": init_riya, "dark": scheme == "dark", "theme": theme})
                 page = track(ctx.new_page(), f"screens-{scheme}")
                 page.goto(app_url)
-                wait_text(page, "#summary", "You are owed ₹6,800 overall")
+                wait_text(page, "#summary", "Overall, you are owed₹6,800")
                 assert page.get_attribute("html", "data-scheme") == scheme
                 assert_no_overflow(page, f"home {scheme}")
                 page.screenshot(path=str(SHOTS / f"home-{scheme}.png"))
@@ -448,8 +448,9 @@ def main():
             ctx = new_context({"initData": init_priya, "theme": LIGHT_THEME})
             page = track(ctx.new_page(), "priya")
             page.goto(f"{page_base}/app.html?api={api}")  # group comes from start_param gn100999
-            wait_text(page, "#summary", "You owe ₹3,600 overall")
-            assert "You owe Riya ₹3,600" in text(page, "#summary")
+            wait_text(page, "#summary", "Overall, you owe₹3,600")
+            row = " ".join(text(page, "#people-row").split())
+            assert "you owe" in row and "Riya ₹3,600" in row, row
             page.click("#chip-settle")
             wait_open(page, "#sheet-settle")
             card = page.locator(".settle-card", has_text="Riya")
@@ -517,10 +518,10 @@ def main():
             post_types = []
             page.on("request", lambda r: post_types.append(r.headers.get("content-type", "")) if r.method == "POST" else None)
             page.goto(app_url)
-            wait_text(page, "#summary", "You are owed ₹6,800 overall")
-            summary = text(page, "#summary")
-            for line in ("Priya owes you ₹3,600", "Rahul owes you ₹1,800", "Amit owes you ₹1,400"):
-                assert line in summary, summary
+            wait_text(page, "#summary", "Overall, you are owed₹6,800")
+            cards = [c.text_content() for c in page.locator("#people-row .p-card:not(.p-all)").all()]
+            for who, amt in (("Priya", "₹3,600"), ("Rahul", "₹1,800"), ("Amit", "₹1,400")):
+                assert any("owes you" in c and who + " " + amt in " ".join(c.split()) for c in cards), cards
             assert text(page, "#group-title") == "Goa 🌴"
             assert "4 people" in text(page, "#member-count")
             assert page.locator(".feed-row").count() == 5
@@ -547,7 +548,7 @@ def main():
             st = api_state(page)
             assert len(st["payments"]) == 2, "double tap recorded the payment twice"
             assert "notify:success" in tg(page)["haptics"]
-            wait_text(page, "#summary", "You are owed ₹5,400 overall")
+            wait_text(page, "#summary", "Overall, you are owed₹5,400")
             page.locator("#settle-list [data-why]").first.click()
             wait_open(page, "#sheet-why")
             assert "Why " in text(page, "#why-body")
@@ -881,14 +882,14 @@ def main():
             assert page.get_attribute("#app", "aria-busy") == "true" and page.is_visible(".sk-row")
             page.screenshot(path=str(STATES / "first-load-skeleton.png"))
             release(page, is_state_get, held)
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             page.wait_for_function("Object.keys(localStorage).some((k) => k.startsWith('splitbot_cache_v1:'))")
 
             page.route(is_state_get, lambda route: route.abort())
             page.reload()
             page.wait_for_selector("#app-error:not([hidden])")
             assert "Couldn't reach SplitBot, showing what you saw at" in text(page, "#app-error-text")
-            assert page.is_visible("#app-error-retry") and "overall" in text(page, "#summary")
+            assert page.is_visible("#app-error-retry") and "Overall" in text(page, "#summary")
             page.screenshot(path=str(STATES / "refresh-failed-cached.png"))
             page.unroute(is_state_get)
             page.click("#app-error-retry")
@@ -940,7 +941,7 @@ def main():
             page.screenshot(path=str(STATES / "unreachable-no-cache.png"))
             page.unroute(is_state_get)
             page.click("#gate-retry")
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             ctx.close()
 
             # No cache + truly offline -> "You're offline", loads by itself when back online.
@@ -954,7 +955,7 @@ def main():
             wait_text(page, "#gate-title", "You're offline")
             page.screenshot(path=str(STATES / "offline-first-load.png"))
             ctx.set_offline(False)
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             ctx.close()
 
             # Apps Script answering with an HTML page (wrong deployment) -> clear explanation + retry.
@@ -969,7 +970,7 @@ def main():
             page.screenshot(path=str(STATES / "server-html-error.png"))
             page.unroute(is_state_get)
             page.click("#gate-retry")
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             ctx.close()
 
             # ---------------- 7. Who-are-you gates ----------------
@@ -1035,7 +1036,7 @@ def main():
             wait_row_saved(page, "Celebration dinner")
             huge = feed_row(page, "Celebration dinner")
             assert "₹12,34,56,789.50" in huge.text_content() and "not involved" in huge.text_content(), huge.text_content()
-            assert "You’re all settled up" in text(page, "#summary")
+            assert "All settled up" in text(page, "#summary")
             assert_no_overflow(page, "long and huge")
             page.screenshot(path=str(STATES / "long-names-huge-amount.png"))
             page.screenshot(path=str(STATES / "settled-not-involved.png"))
@@ -1092,7 +1093,7 @@ def main():
             page = track(ctx.new_page(), "app-demo")
             page.goto(f"{page_base}/app.html?demo=1")
             wait_text(page, "#mode-badge", "Demo")
-            wait_text(page, "#summary", "You owe")
+            wait_text(page, "#summary", "Overall, you owe")
             page.click("#chip-totals")
             wait_open(page, "#sheet-totals")
             wait_text(page, "#total-spent", "₹16,800")
@@ -1123,7 +1124,7 @@ def main():
             page.screenshot(path=str(STATES / "groups-demo.png"))
             page.click('#groups-list .g-row:has-text("Flat 4B")')
             wait_text(page, "#group-title", "Flat 4B")
-            wait_text(page, "#summary", "You are owed")
+            wait_text(page, "#summary", "Overall, you are owed")
             assert "group=flat_demo" in page.url, page.url
             page.click("#groups-btn")
             wait_open(page, "#sheet-groups")
@@ -1145,7 +1146,7 @@ def main():
             ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME}, motion="no-preference")
             page = track(ctx.new_page(), "motion")
             page.goto(app_url)
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             page.click("#chip-settle")
             wait_open(page, "#sheet-settle")
             page.wait_for_timeout(700)
@@ -1182,7 +1183,7 @@ def main():
             ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME, "platform": "ios"}, sw=True)
             page = track(ctx.new_page(), "offline-app", expect_fail=True)
             page.goto(app_url)
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             poll(page, lambda: shell_cached(page), timeout=15)
             ctx.set_offline(True)
             page.click("#fab-add")
@@ -1233,7 +1234,7 @@ def main():
             assert "#install" not in page.url and "k=102." in page.url, page.url
             page.keyboard.press("Escape")
             wait_closed(page, "#sheet-install")
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             assert feed_row(page, "Ferry tickets").count() == 1
             page.click("#fab-add")
             wait_open(page, "#sheet-expense")
@@ -1299,7 +1300,7 @@ def main():
             assert not page.is_visible("#sheet-totals")
             page.click("#groups-btn")
             page.click('#groups-list .g-row:has-text("Goa")')
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             assert not page.is_visible("#sheet-totals")
             ctx.close()
 
@@ -1309,13 +1310,13 @@ def main():
             ctx.add_init_script("Object.defineProperty(navigator, 'standalone', { get: () => true });")
             page = track(ctx.new_page(), "groups-home", expect_fail=True)
             page.goto(home.replace("#install", ""))
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             assert not page.is_visible("#sheet-groups"), "first ever open: the list of groups is not known yet"
             poll(page, lambda: shell_cached(page), timeout=15)
             poll(page, lambda: page.evaluate(has_copy % FLAT_GID), timeout=15)
             # A reload is the same launch (the phone bringing the app back): it stays in the group.
             page.reload()
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             assert not page.is_visible("#sheet-groups")
             # Opened again from the home screen: a new launch starts on Groups.
             page.close()
@@ -1360,7 +1361,7 @@ def main():
             ctx.route("https://telegram.org/js/telegram-web-app.js", lambda route: stuck.append(route))
             page = track(ctx.new_page(), "slow-telegram", expect_fail=True)
             page.goto(app_url, wait_until="domcontentloaded")
-            wait_text(page, "#summary", "overall")
+            wait_text(page, "#summary", "Overall")
             page.click("#fab-add")
             wait_open(page, "#sheet-expense")
             assert page.is_visible("#exp-save"), "own Save button when Telegram's MainButton isn't there"
