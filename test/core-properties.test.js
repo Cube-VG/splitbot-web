@@ -574,7 +574,7 @@ test('crossGroupTotals keeps currencies apart and skips people with no activity'
 
 test('member_link: a placeholder becomes the real account everywhere; undoing the link splits them again', () => {
   const base = [
-    ev('m1', 'member_join', { id: '1', name: 'Shubham' }),
+    ev('m1', 'member_join', { id: '1', name: 'Kabir' }),
     ev('m2', 'member_join', { id: 'tg_rahul_s', name: 'rahul_s', username: 'rahul_s', is_offline: true, in_chat: true }),
     ev('m3', 'member_join', { id: 'off_priya_x1z', name: 'Priya', is_offline: true, in_chat: true }),
     ev('e1', 'expense', { amount_paise: 90000, payer_id: '1', shares: { '1': 30000, tg_rahul_s: 30000, off_priya_x1z: 30000 } })

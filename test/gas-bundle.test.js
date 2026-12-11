@@ -335,21 +335,21 @@ function tagMessage(text, people) {
 
 test('one reply tagging everyone puts the whole group in; nobody else has to write or tap', () => {
   const { w } = connected();
-  const shubham = w.user(111, 'Shubham', 'Shinde');
+  const kabir = w.user(111, 'Kabir', 'Malhotra');
   const rahul = w.user(222, 'Rahul', 'Sharma', 'rahul_s');
   const priya = w.user(333, 'Priya');
   const amit = w.user(444, 'Amit', 'K', 'amitk');
   const neha = w.user(555, 'Neha');
-  const welcome = w.addBotToGroup(GROUP, shubham, [111, 222, 333, 444, 555], { admins: [shubham] })[0];
-  assert.match(welcome.text, /In the splits so far: Shubham Shinde\./);
+  const welcome = w.addBotToGroup(GROUP, kabir, [111, 222, 333, 444, 555], { admins: [kabir] })[0];
+  assert.match(welcome.text, /In the splits so far: Kabir Malhotra\./);
   assert.match(welcome.text, /reply to this message and tag the other 4 people here/);
 
   const tags = tagMessage('', [rahul.from, priya.from, amit.from, neha.from]);
-  const r = shubham.say(GROUP, tags.text, { entities: tags.entities, reply_to_message: welcome });
-  assert.match(texts(r), /Everyone's in the splits: Shubham Shinde, rahul_s, Priya, amitk and Neha\. Nothing for them to do\./, texts(r));
+  const r = kabir.say(GROUP, tags.text, { entities: tags.entities, reply_to_message: welcome });
+  assert.match(texts(r), /Everyone's in the splits: Kabir Malhotra, rahul_s, Priya, amitk and Neha\. Nothing for them to do\./, texts(r));
 
-  // Only Shubham writes, and "I paid" splits among all five.
-  const d = shubham.say(GROUP, '@SplitDemoBot dinner 2500 I paid');
+  // Only Kabir writes, and "I paid" splits among all five.
+  const d = kabir.say(GROUP, '@SplitDemoBot dinner 2500 I paid');
   assert.match(texts(d), /₹500/, texts(d));
   assert.doesNotMatch(texts(d), /Not saved|isn't in/);
 
@@ -359,25 +359,25 @@ test('one reply tagging everyone puts the whole group in; nobody else has to wri
   assert.match(texts(bal), /Rahul Sharma/, texts(bal));
   assert.doesNotMatch(texts(bal), /rahul_s/);
   assert.ok(!w.telegram.chats[GROUP.id].messages.slice(before).some((m) => /🔗/.test(m.text)), 'a @username match needs no announcement');
-  const cab = shubham.say(GROUP, '@SplitDemoBot cab 500 I paid');
+  const cab = kabir.say(GROUP, '@SplitDemoBot cab 500 I paid');
   assert.match(texts(cab), /₹100/, 'still five people: ' + texts(cab));
   // Tagging someone already in changes nothing.
-  const again = shubham.say(GROUP, '@SplitDemoBot add @rahul_s');
-  assert.match(texts(again), /Everyone's in the splits: Shubham Shinde, Rahul Sharma, Priya, amitk and Neha/, texts(again));
+  const again = kabir.say(GROUP, '@SplitDemoBot add @rahul_s');
+  assert.match(texts(again), /Everyone's in the splits: Kabir Malhotra, Rahul Sharma, Priya, amitk and Neha/, texts(again));
   // Chatter under the welcome adds nobody; a list of plain names there is pointed to tagging.
-  assert.doesNotMatch(texts(shubham.say(GROUP, 'Nice 👍', { reply_to_message: welcome })), /in the splits/);
-  assert.match(texts(shubham.say(GROUP, 'Mom, Dad', { reply_to_message: welcome })), /Tag them so I know exactly who they are/);
+  assert.doesNotMatch(texts(kabir.say(GROUP, 'Nice 👍', { reply_to_message: welcome })), /in the splits/);
+  assert.match(texts(kabir.say(GROUP, 'Mom, Dad', { reply_to_message: welcome })), /Tag them so I know exactly who they are/);
   const mixed = tagMessage('', [rahul.from]);
-  const mx = shubham.say(GROUP, mixed.text + ' Mom', { entities: mixed.entities, reply_to_message: welcome });
+  const mx = kabir.say(GROUP, mixed.text + ' Mom', { entities: mixed.entities, reply_to_message: welcome });
   assert.match(texts(mx), /Everyone's in the splits[\s\S]*Tag Mom too so I know exactly who they are/, texts(mx));
   // Amit (tagged as @amitk, never wrote) leaves: he drops out of "everyone".
   w.telegram.chats[GROUP.id].members.delete(444);
   amit.send(GROUP, { left_chat_member: amit.from });
-  const four = shubham.say(GROUP, '@SplitDemoBot water 400 I paid');
+  const four = kabir.say(GROUP, '@SplitDemoBot water 400 I paid');
   assert.match(texts(four), /₹100/, 'four left: ' + texts(four));
   // /start in the group shows the same welcome (it used to crash).
-  assert.match(texts(shubham.say(GROUP, 'balances @SplitDemoBot')), /Amit K → Shubham Shinde/, 'he keeps his balance under his real name');
-  assert.match(texts(shubham.say(GROUP, '/start')), /Everyone's in the splits: Shubham Shinde, Rahul Sharma, Priya and Neha\./);
+  assert.match(texts(kabir.say(GROUP, 'balances @SplitDemoBot')), /Amit K → Kabir Malhotra/, 'he keeps his balance under his real name');
+  assert.match(texts(kabir.say(GROUP, '/start')), /Everyone's in the splits: Kabir Malhotra, Rahul Sharma, Priya and Neha\./);
   assertHealthy(w);
 });
 
