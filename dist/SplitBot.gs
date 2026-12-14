@@ -7057,8 +7057,6 @@ var Api = (function () {
       ok: true,
       group_id: groupId,
       actor_id: actorKey,
-      // So the app can tell the organiser when the Sheet still runs older code than the website.
-      code_version: typeof LIB_VERSION !== 'undefined' ? String(LIB_VERSION) : '',
       settings: state.settings,
       members: state.memberOrder.map(function (id) {
         var m = state.members[id];
@@ -7488,7 +7486,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.15.1-e91573c';
+var LIB_VERSION = '4.15.2-51d7058';
 
 function getVersion() {
   return LIB_VERSION;

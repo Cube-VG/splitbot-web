@@ -3296,25 +3296,29 @@
   // The website updates itself, but the code in the organiser's Sheet only changes when they
   // paste it. When the Sheet is behind, new buttons fail or do nothing, so say so where the
   // organiser looks (Group settings), not to people who only use the app.
-  let latestCode = '';
-  let latestAsked = false;
+  // Both asked once per open, straight from the source: the newest version from the website,
+  // and the Sheet's own (its ping answer). Not from the group copy saved on this phone, which
+  // can date from before the Sheet was updated. Patch releases (4.15.0 → 4.15.1) don't nag.
+  let codeCheck = null;
   function renderCodeNote() {
     const box = $('code-update');
     if (!apiUrl || isDemo || appOnly) { box.hidden = true; return; }
-    if (!latestAsked) {
-      latestAsked = true;
-      fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then((r) => r.json()).then((v) => {
-        latestCode = String((v && v.version) || '');
-        renderCodeNote();
-      }).catch(() => { latestAsked = false; });
+    if (!codeCheck) {
+      box.hidden = true;
+      codeCheck = Promise.all([
+        fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then((r) => r.json()),
+        send(apiUrlWith('ping=1'), { method: 'GET', cache: 'no-store' }, 15000)
+      ]).then(([site, sheet]) => ({ latest: String((site && site.version) || ''), have: String((sheet && sheet.version) || '') }))
+        .catch(() => { codeCheck = null; return null; });
+      codeCheck.then(() => renderCodeNote());
       return;
     }
-    const have = String(state.code_version || '');
-    const short = (v) => v.split('-')[0];
-    box.hidden = !latestCode || have === latestCode;
-    $('code-update-text').textContent = have
-      ? ` Your Sheet has SplitBot ${short(have)}; ${short(latestCode)} is out. Until you update it, some buttons in this app won't work.`
-      : ` Your Sheet has an older SplitBot; ${short(latestCode)} is out. Until you update it, some buttons in this app won't work.`;
+    codeCheck.then((v) => {
+      const line = (x) => x.split('-')[0].split('.').slice(0, 2).join('.');
+      const behind = Boolean(v && v.latest && v.have && line(v.have) !== line(v.latest));
+      box.hidden = !behind;
+      if (behind) $('code-update-text').textContent = ` Your Sheet has SplitBot ${v.have.split('-')[0]}; ${v.latest.split('-')[0]} is out. Until you update it, some buttons in this app won't work.`;
+    });
   }
 
   function renderSettings() {

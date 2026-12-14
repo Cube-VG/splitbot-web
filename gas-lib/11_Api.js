@@ -289,8 +289,6 @@ var Api = (function () {
       ok: true,
       group_id: groupId,
       actor_id: actorKey,
-      // So the app can tell the organiser when the Sheet still runs older code than the website.
-      code_version: typeof LIB_VERSION !== 'undefined' ? String(LIB_VERSION) : '',
       settings: state.settings,
       members: state.memberOrder.map(function (id) {
         var m = state.members[id];

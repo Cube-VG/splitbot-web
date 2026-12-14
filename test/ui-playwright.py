@@ -509,6 +509,28 @@ def main():
             assert text(page, "#exp-title") == "Edit expense"
             ctx.close()
 
+            # A Sheet still on older code: Group settings says which version it has, asked from the
+            # Sheet itself (not the group copy saved on the phone). A current Sheet shows nothing.
+            ctx = new_context({"initData": signed_init_data(102, "Riya", start_param="gn100999")})
+            page = track(ctx.new_page(), "sheet-behind")
+            page.route("**/*ping=1*", lambda route: route.fulfill(status=200, content_type="application/json", body='{"ok":true,"version":"4.12.0-abc1234"}'))
+            page.goto(f"{page_base}/app.html?api={api}")
+            page.wait_for_load_state("networkidle")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            wait_text(page, "#code-update-text", "Your Sheet has SplitBot 4.12.0")
+            ctx.close()
+            ctx = new_context({"initData": signed_init_data(102, "Riya", start_param="gn100999")})
+            page = track(ctx.new_page(), "sheet-current")
+            page.goto(f"{page_base}/app.html?api={api}")
+            page.wait_for_load_state("networkidle")
+            with page.expect_response(lambda r: "ping=1" in r.url):
+                page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            page.wait_for_timeout(500)
+            assert page.is_hidden("#code-update"), "the Sheet runs this version: no update note"
+            ctx.close()
+
             # Start param from the URL hash (report) and query (bill), no start_param in initData.
             ctx = new_context({"initData": init_riya})
             page = track(ctx.new_page(), "deeplink-hash")
@@ -848,7 +870,6 @@ def main():
             wait_text(page, "#member-list", "mom@okhdfc")
             # Someone added by mistake is removed from their page, and is gone from Members.
             count_before = text(page, "#member-count")
-            assert page.is_hidden("#code-update"), "the Sheet runs the latest code: no update note"
             page.fill("#new-member-name", "Random")
             page.click('#member-form button[type="submit"]')
             wait_text(page, "#member-list", "Random")

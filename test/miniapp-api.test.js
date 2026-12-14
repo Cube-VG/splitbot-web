@@ -696,14 +696,3 @@ test('remove member: someone added by name by mistake can be removed once their 
   assert.equal(randoms[0].left, false);
 });
 
-test('the state says which SplitBot code the Sheet runs, so the app can ask the organiser to update', () => {
-  const store = makeStore();
-  const had = global.LIB_VERSION;
-  global.LIB_VERSION = '9.9.9-abc1234';
-  try {
-    const st = Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101) }, store, http);
-    assert.equal(st.body.code_version, '9.9.9-abc1234');
-  } finally {
-    if (had === undefined) delete global.LIB_VERSION; else global.LIB_VERSION = had;
-  }
-});
