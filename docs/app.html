@@ -684,6 +684,22 @@
         </form>
         <p class="hint section-foot">The bot leaves this person out of matching expenses, e.g. “no drinks”.</p>
       </section>
+      <section id="remove-sec" class="group-section" aria-labelledby="remove-h" hidden>
+        <h3 id="remove-h" class="section-title">Remove</h3>
+        <div class="list">
+          <button id="remove-btn" type="button" class="list-row tap danger-row">
+            <span class="row-icon"><svg class="ic"><use href="#i-trash"/></svg></span>
+            <span class="row-main"><span id="remove-title" class="row-title">Remove from group</span><span id="remove-sub" class="row-sub"></span></span>
+          </button>
+        </div>
+        <div id="remove-confirm" class="confirm-box" hidden>
+          <p id="remove-confirm-text"></p>
+          <div class="row gap">
+            <button id="remove-cancel" type="button" class="btn">Cancel</button>
+            <button id="remove-go" type="button" class="btn danger"></button>
+          </div>
+        </div>
+      </section>
     </div>
   </dialog>
 

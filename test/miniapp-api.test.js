@@ -121,7 +121,7 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
   // The edit/add submit picks the action with a ternary: mutate(id ? 'edit_expense' : 'add_expense', ...)
   for (const m of APP_JS.matchAll(/mutate\([a-z]+(?: === '[a-z]+')? \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
   // Leaving needs a zero balance and deleting needs the chat's owner: both have their own tests below.
-  const ownTests = ['leave_group', 'delete_group', 'invite_link', 'person_link'];
+  const ownTests = ['leave_group', 'delete_group', 'invite_link', 'person_link', 'remove_member'];
 
   const store = makeStore();
   const st = Api.buildGroupPayload(store, GID, '101');
@@ -524,15 +524,16 @@ test('group fund: a top-up can be changed or removed, and an expense can move to
   assert.equal(sum(again.body), 0);
 });
 
-test('invite link: a public group shares its @link, a private one gets one link from the bot, kept for next time', () => {
+test('invite link: a public group shares its @link, a private one gets one link from the bot, kept while Telegram says it works', () => {
   const calls = [];
-  const mock = (chat, made) => ({
+  const mock = (chat, made, alive) => ({
     postJson: (url, _h, body) => {
       const m = url.split('/').pop();
       calls.push(m);
       if (m === 'getChatMember') return { ok: true, result: { status: 'member' } };
       if (m === 'getChat') return { ok: true, result: chat };
       if (m === 'createChatInviteLink') return made;
+      if (m === 'editChatInviteLink') return alive === false ? { ok: false, description: 'Bad Request: INVITE_HASH_EXPIRED' } : { ok: true, result: {} };
       return { ok: true, result: {} };
     }
   });
@@ -549,7 +550,16 @@ test('invite link: a public group shares its @link, a private one gets one link 
   calls.length = 0;
   const again = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Other' } }));
   assert.equal(again.body.link, 'https://t.me/+AbC123', 'the same link every time, not a new one per tap');
-  assert.ok(!calls.includes('createChatInviteLink') && !calls.includes('getChat'));
+  assert.ok(!calls.includes('createChatInviteLink') && calls.includes('editChatInviteLink'));
+
+  // Telegram turned the saved link off (group upgraded, link reset, bot was un-admined): a new one.
+  const dead = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Fresh9' } }, false));
+  assert.equal(dead.body.link, 'https://t.me/+Fresh9');
+  assert.equal(ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Other' } })).body.link, 'https://t.me/+Fresh9');
+  // A dead saved link and the bot no longer an admin: the admin steps, never the dead link.
+  const lost = ask(store, mock({ id: GID }, { ok: false, description: 'Bad Request: not enough rights' }, false));
+  assert.equal(lost.status, 409);
+  assert.equal(lost.body.needs_admin, true);
 
   const noAdmin = ask(makeStore(), mock({ id: GID }, { ok: false, description: 'Bad Request: not enough rights to manage chat invite links' }));
   assert.equal(noAdmin.status, 409);
@@ -657,4 +667,38 @@ test('personal app link: one app for all of someone\'s groups, like Splitwise', 
   const legacy = Api.handleGet({ group: GID, key: mom1.id + '.1.' + '0'.repeat(32) }, store, noTelegram);
   assert.equal(legacy.status, 401);
   assert.match(legacy.body.error, /no longer works/);
+});
+
+test('remove member: someone added by name by mistake can be removed once their balance is zero', () => {
+  const store = makeStore();
+  const noTelegram = { postJson: () => ({ ok: true, result: {} }) };
+  const added = post(store, '101', 'add_member', { name: 'Random' });
+  const rnd = added.body.members.find((m) => m.name === 'Random');
+
+  // Owing money: refused with a plain reason, nothing saved.
+  post(store, '101', 'add_expense', { desc: 'Tea', amount: 100, payer_id: '101', split_ids: ['101', rnd.id] });
+  const owes = post(store, '101', 'remove_member', { member_id: rnd.id });
+  assert.equal(owes.status, 409);
+  assert.match(owes.body.error, /Random still owes .*50/);
+  // Telegram members and yourself are not removed here.
+  assert.equal(post(store, '101', 'remove_member', { member_id: '102' }).status, 400);
+  assert.equal(post(store, '101', 'remove_member', { member_id: '101' }).status, 400);
+
+  // Settled: removed, and their app link no longer opens the group.
+  const link = post(store, '101', 'person_link', { member_id: rnd.id }).body.key;
+  post(store, '101', 'confirm_payment', { from_id: rnd.id, to_id: '101', amount: 50 });
+  const gone = post(store, '101', 'remove_member', { member_id: rnd.id });
+  assert.equal(gone.status, 200, JSON.stringify(gone.body.error));
+  assert.equal(gone.body.members.find((m) => m.id === rnd.id).left, true);
+  assert.equal(gone.body.members.find((m) => m.id === rnd.id).app_link, undefined);
+  assert.notEqual(Api.handleGet({ group: GID, key: link }, store, noTelegram).status, 200);
+  // Removing twice is harmless; history keeps the name.
+  assert.equal(post(store, '101', 'remove_member', { member_id: rnd.id }).status, 200);
+
+  // Adding the same name again brings back the same person, not a second one.
+  const back = post(store, '101', 'add_member', { name: 'random' });
+  const randoms = back.body.members.filter((m) => m.name === 'Random');
+  assert.equal(randoms.length, 1);
+  assert.equal(randoms[0].id, rnd.id);
+  assert.equal(randoms[0].left, false);
 });

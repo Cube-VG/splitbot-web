@@ -523,10 +523,23 @@
       if (!m) throw new ApiError('Unknown member', 404);
       if (p.upi_id !== undefined) m.upi_id = String(p.upi_id || '').trim();
       if (Array.isArray(p.rules)) m.rules = p.rules.map((r) => String(r).toLowerCase().trim()).filter(Boolean);
+    } else if (action === 'remove_member') {
+      const m = st.members.find((x) => x.id === String(p.member_id));
+      if (m && !m.left) {
+        if (m.id === String(actor)) throw new ApiError('To leave yourself, use Leave group.', 400);
+        if (/^\d+$/.test(m.id)) throw new ApiError(`${m.name} is on Telegram. Remove them from the Telegram group and they leave here too.`, 400);
+        const t = computeTotals(st)[m.id];
+        const net = t ? Math.round(t.net) : 0;
+        if (Math.abs(net) >= DUST_PAISE) throw new ApiError(`${m.name} ${net < 0 ? 'still owes' : 'is still owed'} ${fmt(Math.abs(net))}. Settle up or delete their expenses first, then you can remove them.`, 409);
+        m.left = true;
+        m.app_link = false;
+      }
     } else if (action === 'add_member') {
       const name = String(p.name || '').trim();
       if (!name) throw new ApiError('Unknown action', 400);
-      st.members.push({ id: tmpId || 'off_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5), name, upi_id: p.upi_id || '', is_offline: true, rules: [] });
+      const back = st.members.find((x) => x.left && !/^\d+$/.test(x.id) && String(x.name || '').trim().toLowerCase() === name.toLowerCase());
+      if (back) back.left = false;
+      else st.members.push({ id: tmpId || 'off_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5), name, upi_id: p.upi_id || '', is_offline: true, rules: [] });
     } else if (action === 'kitty_add') {
       const mid = String(p.member_id || actor);
       const amt = Math.round(Number(p.amount) * 100);
@@ -3277,7 +3290,7 @@
     const mine = me();
     renderPhoneStatus();
     setIfIdle($('title-input'), s.title || '');
-    const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
+    const members = state.members.filter((m) => !(m.left && !/^\d+$/.test(m.id))).map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
       <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? (m.in_chat ? ' · tagged, not seen yet' : m.app_link ? ' · uses the app' : ' · not on Telegram') : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
       <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`).join('');
@@ -3409,6 +3422,7 @@
   function openMember(id) {
     if (!memberOf(id)) return;
     memberId = id;
+    removeOpen = false;
     clearSheetError('member-error');
     $('upi-input').value = memberOf(id).upi_id || '';
     $('rule-text').value = '';
@@ -3423,6 +3437,7 @@
     }
     $('member-title').textContent = m.id === me() ? m.name + ' (you)' : m.name;
     renderAppLink(m);
+    renderRemove(m);
     setIfIdle($('upi-input'), m.upi_id || '');
     const rules = (m.rules || []).map((r) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(r)}</span></span>
       <button type="button" class="btn sm danger-text" data-rule="${esc(r)}" aria-label="Remove rule ${esc(r)}">Remove</button></div>`).join('');
@@ -3432,6 +3447,53 @@
       rl.innerHTML = html;
       rl._html = html;
     }
+  }
+
+  // ---- Remove someone added by name (a typo, the wrong person) once their balance is zero,
+  // as in Splitwise. People on Telegram leave by leaving the Telegram group.
+  let removeOpen = false;
+  const memberNet = (id) => { const t = state.totals[id]; return t ? Math.round(t.net) : 0; };
+  function renderRemove(m) {
+    const can = !appOnly && !/^\d+$/.test(m.id) && !m.left && m.id !== me();
+    $('remove-sec').hidden = !can;
+    if (!can) { removeOpen = false; $('remove-confirm').hidden = true; return; }
+    const net = memberNet(m.id);
+    $('remove-title').textContent = `Remove ${m.name} from group`;
+    $('remove-sub').textContent = Math.abs(net) < DUST_PAISE ? `${m.name}'s balance is zero, so you can remove them`
+      : `Settle up first: ${m.name} ${net < 0 ? 'owes' : 'is owed'} ${fmt(Math.abs(net))}`;
+    const box = $('remove-confirm');
+    const go = $('remove-go');
+    box.hidden = !removeOpen;
+    if (!removeOpen) return;
+    if (Math.abs(net) >= DUST_PAISE) {
+      $('remove-confirm-text').textContent = `${m.name} ${net < 0 ? 'still owes' : 'is still owed'} ${fmt(Math.abs(net))}. Settle up, or delete the expenses ${m.name} is in, then you can remove them.`;
+      go.textContent = 'Settle up';
+      go.className = 'btn primary';
+    } else {
+      $('remove-confirm-text').textContent = `Remove ${m.name}? They won't be in new expenses. Past expenses stay as they are.` +
+        (m.app_link ? ` ${m.name}'s app stops showing this group.` : '') + ` To put ${m.name} back, add the same name again.`;
+      go.textContent = 'Remove';
+      go.className = 'btn danger';
+    }
+  }
+  function runRemove() {
+    const m = memberOf(memberId);
+    if (!m) return;
+    if (Math.abs(memberNet(m.id)) >= DUST_PAISE) {
+      removeOpen = false;
+      closeLayer($('sheet-member'));
+      return openSettle();
+    }
+    clearSheetError('member-error');
+    mutate('remove_member', { member_id: m.id }, {
+      button: $('remove-go'),
+      onError: (msg) => sheetError('member-error', msg),
+      onSuccess: () => {
+        removeOpen = false;
+        toast(`${m.name} removed`);
+        closeLayer($('sheet-member'));
+      }
+    });
   }
 
   // ---- Personal app link: someone added by name uses SplitBot from their home screen,
@@ -4220,7 +4282,7 @@
         haptic('error');
         return input.focus();
       }
-      if (state.members.some((m) => m.name.trim().toLowerCase() === name.toLowerCase())) {
+      if (state.members.some((m) => !m.left && m.name.trim().toLowerCase() === name.toLowerCase())) {
         sheetError('settings-error', `${name} is already in this group.`);
         haptic('error');
         return input.focus();
@@ -4454,6 +4516,13 @@
     $('leave-btn').addEventListener('click', () => paintDanger(dangerKind === 'leave' ? '' : 'leave'));
     $('delete-group-btn').addEventListener('click', () => paintDanger(dangerKind === 'delete' ? '' : 'delete'));
     $('danger-cancel').addEventListener('click', () => paintDanger(''));
+    $('remove-btn').addEventListener('click', () => {
+      removeOpen = true;
+      renderMember();
+      $('remove-confirm').scrollIntoView({ block: 'nearest', behavior: motionOff() ? 'auto' : 'smooth' });
+    });
+    $('remove-cancel').addEventListener('click', () => { removeOpen = false; renderMember(); });
+    $('remove-go').addEventListener('click', runRemove);
     $('danger-go').addEventListener('click', runDanger);
     $('rejoin-btn').addEventListener('click', (e) => mutate('rejoin_group', {}, { button: e.currentTarget, success: 'You are back in the group', toast: true }));
     $('groups-list').addEventListener('click', (e) => {

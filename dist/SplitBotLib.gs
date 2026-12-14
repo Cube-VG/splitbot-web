@@ -4105,6 +4105,11 @@ var Telegram = (function () {
     return apiCall(token, 'createChatInviteLink', { chat_id: chatId, name: name }, http);
   }
 
+  // Changes nothing (same name), but fails once Telegram has turned the link off: a cheap check.
+  function editChatInviteLink(token, chatId, link, name, http) {
+    return apiCall(token, 'editChatInviteLink', { chat_id: chatId, invite_link: link, name: name }, http);
+  }
+
   function leaveChat(token, chatId, http) {
     return apiCall(token, 'leaveChat', { chat_id: chatId }, http);
   }
@@ -4181,6 +4186,7 @@ var Telegram = (function () {
     leaveChat: leaveChat,
     getChat: getChat,
     createChatInviteLink: createChatInviteLink,
+    editChatInviteLink: editChatInviteLink,
     downloadFileBase64: downloadFileBase64,
     verifyInitData: verifyInitData,
     signInitData: signInitData
@@ -7108,6 +7114,34 @@ var Api = (function () {
     return { basePaise: basePaise, origPaise: origPaise, origCur: origCur, fx: fx, payerId: payerId, shares: shares };
   }
 
+  var TG_ID_RE = /^\d+$/;
+  // Remove someone added by name (a typo, a wrong person), once their balance is zero, as in
+  // Splitwise. People on Telegram leave by leaving the Telegram group. Their app link stops
+  // opening this group. Returns an error answer, or nothing when the change was saved.
+  function removeMember(state, gid, data, actorId, store) {
+    var mid = String(data.member_id || '');
+    var m = state.members[mid];
+    if (!m || m.left) return null;
+    if (mid === String(actorId)) return fail('To leave yourself, use Leave group.', 400);
+    if (TG_ID_RE.test(mid)) return fail(m.name + ' is on Telegram. Remove them from the Telegram group and they leave here too.', 400);
+    var net = Math.round((Ledger.totals(state)[mid] || {}).net || 0);
+    if (net !== 0) {
+      var amt = Money.formatPaise(Math.abs(net), state.settings.base_currency || 'INR');
+      return fail(net < 0 ? m.name + ' still owes ' + amt + '. Settle up or delete their expenses first, then you can remove them.'
+        : m.name + ' is still owed ' + amt + '. Settle up or delete their expenses first, then you can remove them.', 409);
+    }
+    store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: mid, left: true, opted_out: true } });
+    var prop = personLinkProp(gid, mid);
+    var pid = store.props.get(prop) || '';
+    var person = loadPerson(store, pid);
+    if (person && person.groups[gid] !== undefined) {
+      delete person.groups[gid];
+      savePerson(store, pid, person);
+    }
+    if (pid) store.props.set(prop, '');
+    return null;
+  }
+
   // Leave: anyone, once their balance is zero (as in Splitwise), so nobody walks off owing.
   // Delete: only the chat's owner; the group is wiped for everyone and the bot leaves the chat.
   // Returns an error answer, or nothing when the change was saved.
@@ -7143,21 +7177,26 @@ var Api = (function () {
   // A link that puts someone in the Telegram group; joining it adds them to the splits (the bot
   // sees the join). A public group's own @link needs nothing; otherwise the bot makes one
   // link once, which needs it to be an admin allowed to invite.
+  // The group's invite link, checked with Telegram every time: a saved link dies when the
+  // group becomes a supergroup, someone resets the link, or the bot stops being an admin.
   function inviteLink(gid, store, http) {
     var key = 'INVITE_' + gid;
-    var saved = store.props.get(key);
-    if (saved) return { status: 200, body: { ok: true, link: saved } };
     var token = store.props.get('BOT_TOKEN');
     var chat = Telegram.getChat(token, gid, http);
     var c = (chat && chat.ok && chat.result) || {};
-    var link = c.username ? 'https://t.me/' + c.username : c.invite_link || '';
+    if (c.username) return { status: 200, body: { ok: true, link: 'https://t.me/' + c.username } };
+    var saved = store.props.get(key);
+    if (saved) {
+      var still = Telegram.editChatInviteLink(token, gid, saved, 'SplitBot', http);
+      if (still && still.ok) return { status: 200, body: { ok: true, link: saved } };
+      store.props.set(key, '');
+    }
+    if (c.invite_link) return { status: 200, body: { ok: true, link: c.invite_link } };
+    var made = Telegram.createChatInviteLink(token, gid, 'SplitBot', http);
+    var link = (made && made.ok && made.result && made.result.invite_link) || '';
     if (!link) {
-      var made = Telegram.createChatInviteLink(token, gid, 'SplitBot', http);
-      link = (made && made.ok && made.result && made.result.invite_link) || '';
-      if (!link) {
-        var why = String((made && made.description) || '');
-        return { status: 409, body: { ok: false, needs_admin: true, error: 'SplitBot has to be an admin of this Telegram group to make an invite link.' + (why ? ' (Telegram: ' + why + ')' : '') } };
-      }
+      var why = String((made && made.description) || '');
+      return { status: 409, body: { ok: false, needs_admin: true, error: 'SplitBot has to be an admin of this Telegram group to make an invite link.' + (why ? ' (Telegram: ' + why + ')' : '') } };
     }
     store.props.set(key, link);
     return { status: 200, body: { ok: true, link: link } };
@@ -7199,7 +7238,7 @@ var Api = (function () {
     if (state.deleted) return fail('This group was deleted, so nothing more can be saved in it.', 410);
     if (auth.via === 'person') {
       if (!personStillIn(store, auth, state)) return fail(NOT_IN_GROUP, 403);
-      if (/^(invite_link|leave_group|rejoin_group|delete_group)$/.test(String(action))) {
+      if (/^(invite_link|leave_group|rejoin_group|delete_group|remove_member)$/.test(String(action))) {
         return fail('Ask someone in the Telegram group to do this.', 403);
       }
     }
@@ -7307,8 +7346,21 @@ var Api = (function () {
         }
       });
     } else if (action === 'add_member' && data.name && String(data.name).trim()) {
-      var offId = 'off_' + String(data.name).toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
-      store.appendEvent({ group_id: gid, type: 'member_join', actor_id: actorId, payload: { id: offId, name: String(data.name).trim(), upi_id: data.upi_id || '', is_offline: true } });
+      var addName = String(data.name).trim();
+      // Someone removed earlier under the same name comes back as the same person, with their history.
+      var back = state.memberOrder.filter(function (id) {
+        var om = state.members[id];
+        return om.left && !TG_ID_RE.test(id) && String(om.name || '').trim().toLowerCase() === addName.toLowerCase();
+      })[0];
+      if (back) {
+        store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: back, left: false } });
+      } else {
+        var offId = 'off_' + addName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+        store.appendEvent({ group_id: gid, type: 'member_join', actor_id: actorId, payload: { id: offId, name: addName, upi_id: data.upi_id || '', is_offline: true } });
+      }
+    } else if (action === 'remove_member') {
+      var rm = removeMember(state, gid, data, actorId, store);
+      if (rm) return rm;
     } else if (action === 'update_member' && data.member_id) {
       if (!isMember(state, data.member_id)) return fail('Unknown member', 404);
       var upd = { id: String(data.member_id) };
@@ -7385,7 +7437,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.12.0-275b243';
+var LIB_VERSION = '4.13.0-64946d9';
 
 function getVersion() {
   return LIB_VERSION;
