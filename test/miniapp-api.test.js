@@ -539,7 +539,7 @@ test('invite link: a public group shares its @link, a private one gets a brand-n
   const ask = (store, h) => Api.handlePost(JSON.stringify({ action: 'invite_link', group: GID, initData: initDataFor(101) }), store, h);
 
   const pub = ask(makeStore(), mock({ id: GID, username: 'goa_trip' }));
-  assert.deepEqual([pub.status, pub.body.link], [200, 'https://t.me/goa_trip']);
+  assert.deepEqual([pub.status, pub.body.link], [200, 'https://telegram.me/goa_trip']);
 
   const store = makeStore();
   calls.length = 0;

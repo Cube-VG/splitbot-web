@@ -7239,7 +7239,7 @@ var Api = (function () {
     var token = store.props.get('BOT_TOKEN');
     var chat = Telegram.getChat(token, gid, http);
     var c = (chat && chat.ok && chat.result) || {};
-    if (c.username) return { status: 200, body: { ok: true, link: 'https://t.me/' + c.username } };
+    if (c.username) return { status: 200, body: { ok: true, link: 'https://telegram.me/' + c.username } };
     var made = Telegram.createChatInviteLink(token, gid, 'SplitBot', http);
     var link = (made && made.ok && made.result && made.result.invite_link) || '';
     if (!link) {
@@ -7481,7 +7481,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.15.0-c9a550b';
+var LIB_VERSION = '4.15.1-e91573c';
 
 function getVersion() {
   return LIB_VERSION;

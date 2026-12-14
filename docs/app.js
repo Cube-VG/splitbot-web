@@ -790,7 +790,7 @@
     return send(apiUrlWith(qs.toString()), { method: 'GET', cache: 'no-store' }, 25000);
   }
   async function apiPost(actionName, payload, gid) {
-    if (!apiUrl && actionName === 'invite_link') return { ok: true, link: 'https://t.me/+SplitBotDemoInvite' };
+    if (!apiUrl && actionName === 'invite_link') return { ok: true, link: 'https://telegram.me/+SplitBotDemoInvite' };
     if (!apiUrl && actionName === 'person_link') return { ok: true, member_id: payload.member_id, key: payload.member_id + '.1.' + '0'.repeat(32) };
     if (!apiUrl) return mutateDemoStore(actionName, payload || {});
     const body = Object.assign({}, payload || {}, { action: actionName }, authFields(gid));
@@ -1649,7 +1649,7 @@
     const add = $('groups-add');
     add.hidden = appOnly || (!bot && !isDemo);
     if (appOnly) $('groups-foot').textContent = 'When someone adds you to another group, it shows up here.';
-    add.href = bot ? `https://t.me/${encodeURIComponent(bot)}?startgroup=add` : 'https://t.me/';
+    add.href = bot ? `https://telegram.me/${encodeURIComponent(bot)}?startgroup=add` : 'https://telegram.me/';
     $('groups-list').classList.toggle('empty', !rows.length);
     const total = groupsTotalHtml(rows);
     const tEl = $('groups-total');
@@ -3891,7 +3891,9 @@
       setBusy(btn, true);
       try {
         const r = await apiPost('invite_link', {});
-        inviteLinks[gid] = r.link;
+        // Some networks block t.me (Chrome shows ERR_SSL_PROTOCOL_ERROR); telegram.me is the same
+        // link on Telegram's other address, and the Telegram app opens both.
+        inviteLinks[gid] = String(r.link || '').replace(/^https?:\/\/t\.me\//i, 'https://telegram.me/');
       } catch (err) {
         if (err.status === 409) {
           btn.setAttribute('aria-expanded', 'true');

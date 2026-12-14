@@ -1442,7 +1442,7 @@ def main():
             page.click("#invite-btn")
             assert page.is_hidden("#invite-admin")
             page.click("#invite-btn")
-            poll(page, lambda: page.input_value("#invite-link") == "https://t.me/+LocalInvite", timeout=10)
+            poll(page, lambda: page.input_value("#invite-link") == "https://telegram.me/+LocalInvite", timeout=10)
             assert page.is_visible("#invite-share") and page.is_hidden("#invite-admin")
             page.screenshot(path=str(STATES / "invite-link.png"))
             page.click("#invite-share")

@@ -115,7 +115,7 @@
             <input id="bot-username" class="inline" type="text" placeholder="@goa_money_bot" autocomplete="off" autocapitalize="none" spellcheck="false">
           </div>
           <div class="step-actions">
-            <a class="btn primary" href="https://t.me/BotFather" target="_blank" rel="noopener">Open @BotFather</a>
+            <a class="btn primary" href="https://telegram.me/BotFather" target="_blank" rel="noopener">Open @BotFather</a>
             <button type="button" class="btn done-btn" aria-pressed="false">Done, next step</button>
           </div>
         </div>
@@ -197,7 +197,7 @@
           <div class="step-actions">
             <a class="btn" href="https://console.groq.com/keys" target="_blank" rel="noopener">Get a free Groq key</a>
             <a class="btn" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free Gemini key</a>
-            <a class="btn personal-bot-link" href="https://t.me/BotFather" target="_blank" rel="noopener" hidden>Open your bot</a>
+            <a class="btn personal-bot-link" href="https://telegram.me/BotFather" target="_blank" rel="noopener" hidden>Open your bot</a>
           </div>
           <div class="note" role="note">No <span class="ui">Split</span> menu? Wait 10 seconds and reload again. Still nothing? Open <span class="ui">Extensions → Apps Script</span> and check the SplitBot code is there and saved.</div>
           <div class="step-actions">
@@ -360,7 +360,7 @@
         document.querySelectorAll('.personal-bot').forEach(function (el) { el.textContent = ok ? tag : 'your bot'; });
         document.querySelectorAll('.personal-example').forEach(function (el) { el.textContent = tag + ' dinner 2400 I paid'; });
         document.querySelectorAll('.personal-help').forEach(function (el) { el.textContent = '/help'; });
-        document.querySelectorAll('.personal-bot-link').forEach(function (a) { a.hidden = !ok; if (ok) a.href = 'https://t.me/' + raw; a.textContent = 'Open ' + tag; });
+        document.querySelectorAll('.personal-bot-link').forEach(function (a) { a.hidden = !ok; if (ok) a.href = 'https://telegram.me/' + raw; a.textContent = 'Open ' + tag; });
       }
       botInput.value = saved.bot || '';
       botInput.addEventListener('input', function () { saved.bot = botInput.value; persist(); applyBot(); });
