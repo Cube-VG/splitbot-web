@@ -57,7 +57,9 @@
   const isDemo = !apiUrl && (!inTelegram || isDemoQuery);
   const groupId = params.get('group') || (start && start.group) || (isDemo ? 'goa_demo' : '');
   // Outside Telegram (the home-screen app) the person is known from their device key.
-  const urlKey = /^\d+\.[0-9a-z]+\.[0-9a-f]{32}$/.test(params.get('k') || '') ? params.get('k') : '';
+  // A personal link (someone added by name, not on Telegram) carries their member id instead.
+  const urlKey = /^(\d+|[A-Za-z][A-Za-z0-9_]{0,63})\.[0-9a-z]+\.[0-9a-f]{32}$/.test(params.get('k') || '') ? params.get('k') : '';
+  const appOnly = !inTelegram && /^[A-Za-z]/.test(urlKey);
   const tgUserId = (tgUser && tgUser.id) || (urlKey && urlKey.split('.')[0]) || 'anon';
 
   function routeFromUrl() {
@@ -723,7 +725,7 @@
   // home-screen app) or older than a day (expenses that waited offline). The server hands
   // out a fresh one whenever the app is opened from Telegram, and renews old ones.
   const KEY_STORE = 'splitbot_key_v1:' + apiUrl + '|' + tgUserId;
-  const keyTime = (k) => { const m = /^\d+\.([0-9a-z]+)\./.exec(k || ''); return m ? parseInt(m[1], 36) : 0; };
+  const keyTime = (k) => { const m = /^[^.]+\.([0-9a-z]+)\./.exec(k || ''); return m ? parseInt(m[1], 36) : 0; };
   function deviceKey() {
     let saved = '';
     try { saved = localStorage.getItem(KEY_STORE) || ''; } catch (err) { /* storage blocked */ }
@@ -776,6 +778,7 @@
   }
   async function apiPost(actionName, payload, gid) {
     if (!apiUrl && actionName === 'invite_link') return { ok: true, link: 'https://t.me/+SplitBotDemoInvite' };
+    if (!apiUrl && actionName === 'person_link') return { ok: true, member_id: payload.member_id, key: payload.member_id + '.1.' + '0'.repeat(32) };
     if (!apiUrl) return mutateDemoStore(actionName, payload || {});
     const body = Object.assign({}, payload || {}, { action: actionName }, authFields(gid));
     return send(apiUrlWith('api=1'), {
@@ -857,7 +860,6 @@
       if (!tg) return;
       bindTelegram();
       setupTelegram();
-      if (telegramThemed()) applyScheme();
       chromeNow.back = chromeNow.main = chromeNow.header = null;
       syncChrome();
     };
@@ -873,15 +875,6 @@
     } catch (err) { /* old client */ }
   }
 
-  // Telegram's own light/dark choice wins; outside Telegram the inline script in app.html
-  // already picked one from the URL theme or the system setting.
-  const telegramThemed = () => Boolean(tg && tg.colorScheme && (inTelegram || (tg.themeParams && tg.themeParams.bg_color)));
-  function applyScheme() {
-    let scheme = '';
-    if (telegramThemed()) scheme = tg.colorScheme;
-    else if (!launch.tgWebAppThemeParams) scheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    if (scheme) document.documentElement.setAttribute('data-scheme', scheme);
-  }
 
   // Only talks to Telegram when something actually changed (this runs on every keystroke in the editor).
   const chromeNow = { back: null, main: null, header: null };
@@ -897,21 +890,20 @@
     if (hasMain && chromeNow.main !== main) {
       chromeNow.main = main;
       try {
-        if (main) tg.MainButton.setParams({ text: main, is_visible: true, is_active: true, color: tealHex(), text_color: canvasHex() === '#0a0a0a' ? '#0a0a0a' : '#ffffff' });
+        if (main) tg.MainButton.setParams({ text: main, is_visible: true, is_active: true, color: TEAL_HEX, text_color: '#ffffff' });
         else tg.MainButton.hide();
       } catch (err) { /* ignore */ }
     }
-    const header = tgAt('6.9') ? canvasHex() : 'bg_color';
+    const header = tgAt('6.9') ? CANVAS_HEX : 'bg_color';
     if (inTelegram && tgAt('6.1') && typeof tg.setHeaderColor === 'function' && chromeNow.header !== header) {
       chromeNow.header = header;
       try { tg.setHeaderColor(header); } catch (err) { /* ignore */ }
     }
   }
 
-  // The app's own palette (app.css), not Telegram's: near-black or white canvas, one teal accent.
-  const darkNow = () => document.documentElement.getAttribute('data-scheme') === 'dark';
-  const canvasHex = () => (darkNow() ? '#0a0a0a' : '#ffffff');
-  const tealHex = () => (darkNow() ? '#20b8cd' : '#1591a3');
+  // The app's own palette (app.css), not Telegram's: always light (easier to read), one teal accent.
+  const CANVAS_HEX = '#ffffff';
+  const TEAL_HEX = '#1591a3';
 
   function setupTelegram() {
     const root = document.documentElement;
@@ -923,12 +915,12 @@
     if (!inTelegram) return;
     try { if (tgAt('7.7') && tg.disableVerticalSwipes) tg.disableVerticalSwipes(); } catch (err) { /* ignore */ }
     const paintTg = () => {
-      try { if (tgAt('6.1') && tg.setBackgroundColor) tg.setBackgroundColor(tgAt('6.9') ? canvasHex() : 'bg_color'); } catch (err) { /* ignore */ }
-      try { if (tgAt('7.10') && tg.setBottomBarColor) tg.setBottomBarColor(canvasHex()); } catch (err) { /* ignore */ }
+      try { if (tgAt('6.1') && tg.setBackgroundColor) tg.setBackgroundColor(tgAt('6.9') ? CANVAS_HEX : 'bg_color'); } catch (err) { /* ignore */ }
+      try { if (tgAt('7.10') && tg.setBottomBarColor) tg.setBottomBarColor(CANVAS_HEX); } catch (err) { /* ignore */ }
     };
     paintTg();
     if (typeof tg.onEvent === 'function') {
-      tg.onEvent('themeChanged', () => { applyScheme(); paintTg(); chromeNow.main = null; syncChrome(); });
+      tg.onEvent('themeChanged', () => { paintTg(); chromeNow.main = null; syncChrome(); });
       tg.onEvent('viewportChanged', (e) => {
         const a = document.activeElement;
         if (a && a.matches && a.matches('input, textarea') && !(e && e.isStateStable === false && motionOff())) {
@@ -1224,7 +1216,8 @@
     return m || 'Something went wrong. Please try again.';
   }
   const isConflict = (err) => err && (err.status === 404 || /no longer exists|Unknown (bill|member)|not a member of this group|Unknown member in split/i.test(err.message || ''));
-  const reopenText = () => (inTelegram
+  const LINK_GONE = 'This SplitBot link no longer works. Ask someone in the group to send you a new one.';
+  const reopenText = () => (appOnly ? LINK_GONE : inTelegram
     ? 'Your Telegram login has expired. Close SplitBot and open it again from the group.'
     : 'Open SplitBot once from your Telegram group. That signs this phone in again.');
   const offlineText = (when) => (navigator.onLine === false
@@ -1739,12 +1732,14 @@
       delete groups.have[groupId];
       saveGroups();
       const next = groups.list[0];
+      if (appOnly) return showGate('This link no longer works', LINK_GONE, '', null);
       return showGate("You're not in this group", 'Only members of this Telegram group can see its expenses. Ask someone to add you to the group, then open SplitBot again from there.', err.message,
         next && { label: 'See your other groups', run: () => switchGroup(String(next.group_id), true) });
     }
     if (s === 400 && /Missing group/i.test(err.message)) return gateNoGroup();
     if (!server) {
       if (s === 401) {
+        if (appOnly) return showGate('This link no longer works', LINK_GONE, '', null);
         return showGate('Please reopen SplitBot', inTelegram ? 'Your Telegram login has expired or was not sent. Close this window and open SplitBot again from your group.' : reopenText(), err.message,
           inTelegram && tg && typeof tg.close === 'function' ? { label: 'Close', run: () => tg.close() } : { label: 'Try again', run: retryBoot });
       }
@@ -1896,7 +1891,7 @@
     });
     if (fresh.some((o) => o.opts.success)) {
       haptic('success');
-      toast(why === 'auth' ? 'Saved on this phone. Open SplitBot from your Telegram group once to send it.'
+      toast(why === 'auth' ? (appOnly ? 'Saved on this phone. ' + LINK_GONE : 'Saved on this phone. Open SplitBot from your Telegram group once to send it.')
         : why === 'offline' ? "Saved on this phone. It's sent when you're back online."
           : "Saved on this phone. It's sent once the connection works.");
     }
@@ -2062,16 +2057,16 @@
     if (amt) tweenMoney(amt, firstRender ? null : lastNet == null ? null : Math.abs(lastNet), Math.abs(net), (v) => fmt(v));
     lastNet = net;
     const row = $('people-row');
-    const cards = lines.map((p, i) => {
+    // One plain row per person, like Splitwise: "Priya owes you ₹3,600" / "You owe Rahul ₹800".
+    const rows = lines.map((p) => {
       const owesMe = p.to === mine;
       const who = owesMe ? p.from : p.to;
-      return `<button type="button" class="p-card" data-open="settle">
-        <span class="p-top">${avatar(who, 'xs')}<span class="p-what">${owesMe ? 'owes you' : 'you owe'}</span><span class="p-num" aria-hidden="true">${i + 1}</span></span>
-        <span class="p-name">${esc(nameOf(who))}</span>
+      return `<button type="button" class="p-row" data-open="settle">${avatar(who, 'sm')}
+        <span class="p-text"><span class="p-name">${esc(nameOf(who))}</span><span class="p-what">${owesMe ? 'owes you' : 'you owe them'}</span></span>
         <span class="p-amt ${owesMe ? 'pos' : 'neg'}">${fmtR(p.amount)}</span>
       </button>`;
     }).join('');
-    const html = cards ? cards + (lines.length > 1 ? `<button type="button" class="p-card p-all" data-open="balances"><span class="p-name">All balances</span><svg class="ic sm" aria-hidden="true"><use href="#i-chev"/></svg></button>` : '') : '';
+    const html = rows ? rows + (others > 0 ? `<button type="button" class="p-row p-all" data-open="balances"><span>See everyone's balances</span><svg class="ic sm" aria-hidden="true"><use href="#i-chev"/></svg></button>` : '') : '';
     if (row._html !== html) { row.innerHTML = html; row._html = html; }
     row.hidden = !html;
   }
@@ -2095,7 +2090,7 @@
     });
     const waiting = waitingOps().length;
     if (waiting) {
-      const sub = holdWhy === 'auth' ? 'Open SplitBot from your Telegram group once to send ' + (waiting === 1 ? 'it' : 'them')
+      const sub = holdWhy === 'auth' ? (appOnly ? LINK_GONE : 'Open SplitBot from your Telegram group once to send ' + (waiting === 1 ? 'it' : 'them'))
         : navigator.onLine === false ? `${waiting === 1 ? "It's" : "They're"} sent when you're back online`
           : pumping ? 'Sending…' : 'Sent once the connection works · Tap to try now';
       out.push(`<button type="button" class="bill-banner note-wait" data-sync-now>
@@ -2537,22 +2532,6 @@
     }
     if (!total) return { error: 'Give at least one person a share', status: '0 shares', sum: 0, base };
     return { shares: splitWeighted(base, w), sum: total, base, status: plural(Math.round(total * 100) / 100, 'share') };
-  }
-
-  // "Dinner 2400", "₹850 cab", "rs 120.50 chai" -> a filled-in editor. Nothing is saved until Save.
-  function quickDraft(text) {
-    const t = String(text || '').trim();
-    if (!t) return null;
-    const d = newDraft(null);
-    const m = t.match(/(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(?:₹|rs\.?|inr|rupees?)?/i);
-    let desc = t;
-    if (m) {
-      d.amount = m[1].replace(/,/g, '');
-      desc = (t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length)).replace(/\s+/g, ' ').trim();
-    }
-    d.desc = desc.replace(/^./, (c) => c.toUpperCase()).slice(0, 80);
-    d.category = guessCategory(d.desc);
-    return d;
   }
 
   function openEditor(ex, o) {
@@ -3296,7 +3275,7 @@
     setIfIdle($('title-input'), s.title || '');
     const members = state.members.map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
-      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? (m.in_chat ? ' · tagged, not seen yet' : ' · not on Telegram') : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
+      <span class="row-sub">${m.upi_id ? esc(m.upi_id) : 'No UPI ID'}${m.is_offline ? (m.in_chat ? ' · tagged, not seen yet' : m.app_link ? ' · uses the app' : ' · not on Telegram') : ''}${m.left ? ' · left the group' : ''}${(m.rules || []).length ? ' · ' + esc(m.rules.join(', ')) : ''}</span></span>
       <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`).join('');
     const ml = $('member-list');
     const mhtml = members || '<p class="list-row row-sub-only">Nobody yet. People join when they message the group.</p>';
@@ -3304,6 +3283,8 @@
       ml.innerHTML = mhtml;
       ml._html = mhtml;
     }
+    $('invite-btn').hidden = appOnly;
+    if (appOnly) $('invite-panel').hidden = true;
     $('trip-switch').checked = Boolean(s.trip_mode);
     $('nightly-switch').checked = s.nightly_summary !== false;
     $('settings-simplify-switch').checked = s.simplify !== false;
@@ -3350,7 +3331,8 @@
   function renderDanger() {
     const mine = memberOf(me());
     const net = myNet();
-    $('leave-btn').hidden = !mine || mine.left;
+    $('leave-btn').hidden = appOnly || !mine || mine.left;
+    $('set-danger-sec').hidden = appOnly;
     $('leave-sub').textContent = Math.abs(net) < DUST_PAISE ? 'Your balance is zero, so you can leave'
       : net < 0 ? `Settle up first: you owe ${fmt(-net)}` : `Settle up first: you are owed ${fmt(net)}`;
     $('delete-group-btn').hidden = !state.can_delete;
@@ -3436,6 +3418,7 @@
       return;
     }
     $('member-title').textContent = m.id === me() ? m.name + ' (you)' : m.name;
+    renderAppLink(m);
     setIfIdle($('upi-input'), m.upi_id || '');
     const rules = (m.rules || []).map((r) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(r)}</span></span>
       <button type="button" class="btn sm danger-text" data-rule="${esc(r)}" aria-label="Remove rule ${esc(r)}">Remove</button></div>`).join('');
@@ -3445,6 +3428,83 @@
       rl.innerHTML = html;
       rl._html = html;
     }
+  }
+
+  // ---- Personal app link: someone added by name uses SplitBot from their home screen,
+  // without Telegram. A new link turns their old one off.
+  const linkable = (m) => Boolean(m) && !appOnly && !/^\d+$/.test(m.id) && !m.left && m.id !== me();
+  let appLinkFor = '';
+  function renderAppLink(m) {
+    const sec = $('applink-sec');
+    sec.hidden = !linkable(m);
+    if (sec.hidden) return;
+    if (appLinkFor !== m.id) {
+      appLinkFor = m.id;
+      $('applink-panel').hidden = true;
+      $('applink-input').value = '';
+    }
+    $('applink-status').textContent = m.app_link ? `${m.name} has an app link.` : `${m.name} can use SplitBot without Telegram.`;
+    $('applink-btn-text').textContent = m.app_link ? 'Make a new link' : `Send ${m.name} the app link`;
+    $('applink-share').textContent = inTelegram || !navigator.share ? 'Copy link' : 'Share';
+    $('applink-foot').textContent = `${m.name} opens it on their phone in Safari or Chrome and adds SplitBot to the home screen. Anyone with the link can see and add expenses as ${m.name}, so send it only to them.` +
+      (m.app_link ? ' A new link turns the old one off.' : '');
+  }
+  function appLinkText(m, link) {
+    return `Hi ${m.name}, here is your link to our "${state.settings.title || 'group'}" expenses in SplitBot. ` +
+      `Open it, then tap Share and "Add to Home Screen". ${link}`;
+  }
+  async function makeAppLink() {
+    const m = memberOf(memberId);
+    if (!linkable(m)) return;
+    clearSheetError('member-error');
+    if (apiUrl && navigator.onLine === false) return sheetError('member-error', 'Connect to the internet to make the link.');
+    const btn = $('applink-btn');
+    setBusy(btn, true);
+    let r;
+    try {
+      r = await apiPost('person_link', { member_id: m.id });
+    } catch (err) {
+      return sheetError('member-error', err.status === 0 ? "Couldn't reach SplitBot. Try again." : err.message);
+    } finally {
+      setBusy(btn, false);
+    }
+    const q = new URLSearchParams({ api: apiUrl, group: state.group_id || groupId, k: r.key });
+    $('applink-input').value = location.origin + location.pathname + '?' + q.toString() + '#install';
+    const sm = server && server.members.find((x) => x.id === m.id);
+    if (sm) sm.app_link = true;
+    rebuildView();
+    render();
+    $('applink-panel').hidden = false;
+    haptic('success');
+  }
+  function sendAppLinkWhatsApp() {
+    const m = memberOf(memberId);
+    const link = $('applink-input').value;
+    if (!m || !link) return;
+    const url = 'https://wa.me/?text=' + encodeURIComponent(appLinkText(m, link));
+    if (tg && typeof tg.openLink === 'function' && inTelegram) tg.openLink(url);
+    else window.open(url, '_blank');
+  }
+  async function shareAppLink() {
+    const m = memberOf(memberId);
+    const link = $('applink-input').value;
+    if (!m || !link) return;
+    if (navigator.share && !inTelegram) {
+      try {
+        return await navigator.share({ text: appLinkText(m, link) });
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    const box = $('applink-input');
+    try {
+      await navigator.clipboard.writeText(link);
+      haptic('light');
+      return toast('Link copied');
+    } catch (err) { /* no clipboard access here */ }
+    box.focus();
+    box.select();
+    toast('Press and hold the link to copy it.');
   }
 
   let billId = '';
@@ -3598,7 +3658,7 @@
     return location.origin + location.pathname + '?' + q.toString();
   }
   function installTip() {
-    if (!apiUrl || !inTelegram || standalone || !onPhone || !deviceKey()) return false;
+    if (!apiUrl || !(inTelegram || appOnly) || standalone || !onPhone || !deviceKey()) return false;
     try { return !localStorage.getItem(TIP_KEY); } catch (err) { return false; }
   }
   function hideInstallTip() {
@@ -3633,7 +3693,11 @@
       copy.hidden = false;
       steps.push('Opens inside Telegram instead? Tap <b>Copy link</b> and paste it into ' + (isIOS ? 'Safari' : 'Chrome') + '.');
     } else if (isIOS) {
-      if (isIOSSafari) steps.push(share);
+      if (isIOSSafari) {
+        // WhatsApp shows links in its own window, which can't add to the home screen.
+        if (appOnly) steps.push('Opened it from WhatsApp? First tap <b>Open in Safari</b> (the compass at the bottom right).');
+        steps.push(share);
+      }
       else {
         steps.push('Tap <b>Share</b>, then <b>Add to Home Screen</b>.');
         steps.push("Don't see it? Tap <b>Copy link</b>, open Safari and paste it there.");
@@ -3824,23 +3888,22 @@
       bindSheetDrag(d);
     });
 
-    const quick = $('quick-add');
-    const paintSend = () => $('composer').classList.toggle('has-text', quick.value.trim() !== '');
-    quick.addEventListener('input', paintSend);
-    $('composer').addEventListener('submit', (e) => {
-      e.preventDefault();
+    $('fab-add').addEventListener('click', () => {
       haptic('medium');
-      const d = quickDraft(quick.value);
-      quick.value = '';
-      paintSend();
-      quick.blur();
-      openEditor(null, d ? { draft: d } : undefined);
+      openEditor(null);
     });
     $('settings-btn').addEventListener('click', () => state && openSettings());
     $('chip-settle').addEventListener('click', () => state && openSettle());
-    $('chip-balances').addEventListener('click', () => state && openBalances());
-    $('chip-totals').addEventListener('click', () => state && openTotals());
-    $('chip-activity').addEventListener('click', () => state && openActivity());
+    $('more-btn').addEventListener('click', () => state && openLayer($('sheet-more')));
+    // Each item in More replaces More, so Back leads straight home.
+    const fromMore = (fn) => (e) => {
+      if (!state) return;
+      closeLayer($('sheet-more'), { instant: true });
+      fn(e);
+    };
+    $('chip-balances').addEventListener('click', fromMore(openBalances));
+    $('chip-totals').addEventListener('click', fromMore(openTotals));
+    $('chip-activity').addEventListener('click', fromMore(openActivity));
     $('activity-more').addEventListener('click', () => { activityLimit += 150; renderActivity(); });
     $('chip-export').addEventListener('click', (e) => exportCsv(e.currentTarget));
     $('export-csv-btn').addEventListener('click', (e) => exportCsv(e.currentTarget));
@@ -3851,16 +3914,18 @@
     // Search (debounced so typing stays smooth with hundreds of rows)
     const sb = $('search-btn');
     sb.addEventListener('click', () => {
-      const bar = $('search-bar');
-      const show = bar.hidden;
-      bar.hidden = !show;
-      sb.setAttribute('aria-expanded', String(show));
-      if (show) $('feed-search').focus();
-      else if (searchQuery) {
-        searchQuery = '';
-        $('feed-search').value = '';
-        renderFeed();
-      }
+      closeLayer($('sheet-more'), { instant: true });
+      $('search-bar').hidden = false;
+      sb.setAttribute('aria-expanded', 'true');
+      $('feed-search').focus();
+    });
+    $('search-close').addEventListener('click', () => {
+      $('search-bar').hidden = true;
+      sb.setAttribute('aria-expanded', 'false');
+      if (!searchQuery && !$('feed-search').value) return;
+      searchQuery = '';
+      $('feed-search').value = '';
+      renderFeed();
     });
     let searchTimer = 0;
     $('feed-search').addEventListener('input', (e) => {
@@ -4085,6 +4150,9 @@
       $('title-input').blur();
       mutate('update_settings', { settings: { title: v } }, { optimistic: true, success: 'Group renamed', toast: true });
     });
+    $('applink-btn').addEventListener('click', makeAppLink);
+    $('applink-wa').addEventListener('click', sendAppLinkWhatsApp);
+    $('applink-share').addEventListener('click', shareAppLink);
     $('member-list').addEventListener('click', (e) => {
       const b = e.target.closest('[data-member]');
       if (b) openMember(b.dataset.member);
@@ -4328,6 +4396,8 @@
       if (apiUrl && server && document.visibilityState === 'visible' && navigator.onLine !== false && Date.now() - lastSync > 15000) refresh(true);
     }, 20000);
     $('groups-btn').addEventListener('click', () => openGroups());
+    // A personal link is for one group: no Groups screen to go back to.
+    $('groups-btn').hidden = appOnly;
     $('leave-btn').addEventListener('click', () => paintDanger(dangerKind === 'leave' ? '' : 'leave'));
     $('delete-group-btn').addEventListener('click', () => paintDanger(dangerKind === 'delete' ? '' : 'delete'));
     $('danger-cancel').addEventListener('click', () => paintDanger(''));
@@ -4348,8 +4418,6 @@
         }
       });
     }
-    const schemeMQ = window.matchMedia('(prefers-color-scheme: dark)');
-    if (schemeMQ.addEventListener) schemeMQ.addEventListener('change', () => { if (!telegramThemed()) applyScheme(); });
   }
 
   // ---------------------------------------------------------------- Boot
@@ -4368,7 +4436,6 @@
       tgPost('web_app_expand');
     }
     setupTelegram();
-    if (telegramThemed()) applyScheme();
     wire();
     if (document.readyState === 'complete') loadTelegramScript();
     else window.addEventListener('load', loadTelegramScript);

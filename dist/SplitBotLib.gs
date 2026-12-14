@@ -6760,6 +6760,45 @@ var Api = (function () {
     return { ok: true, user: { id: Number(m[1]) }, issued: issued };
   }
 
+  // ---- Personal app links
+  // Someone added by name (not on Telegram) uses SplitBot through a link made for them in one
+  // group: "<member id>.<generation, base36>.<HMAC of group, member and generation>". Making a
+  // new link raises the generation kept in the script properties, which turns the old one off.
+  var PERSON_KEY_RE = /^([A-Za-z][A-Za-z0-9_]{0,63})\.([0-9a-z]{1,8})\.([0-9a-f]{32})$/;
+  var LINKABLE_ID_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+  var LINK_GONE = 'This SplitBot link no longer works. Ask someone in the group to send you a new one.';
+
+  function personKeySig(groupId, memberId, gen36, botToken) {
+    var secret = Hmac.hmacSha256Bytes(Hmac.utf8Bytes('SplitBotPersonLink'), Hmac.utf8Bytes(botToken));
+    return Hmac.bytesToHex(Hmac.hmacSha256Bytes(secret, Hmac.utf8Bytes('person|' + groupId + '|' + memberId + '|' + gen36))).slice(0, 32);
+  }
+
+  function personLinkProp(groupId, memberId) {
+    return 'PLINK_' + groupId + '_' + memberId;
+  }
+
+  function verifyPersonKey(key, groupId, store) {
+    var m = PERSON_KEY_RE.exec(String(key || ''));
+    var botToken = store.props.get('BOT_TOKEN');
+    if (!m || !botToken || personKeySig(groupId, m[1], m[2], botToken) !== m[3]) return null;
+    if (store.props.get(personLinkProp(groupId, m[1])) !== m[2]) return { ok: false, reason: LINK_GONE };
+    return { ok: true, user: { id: m[1], first_name: '' } };
+  }
+
+  // A new link for someone not on Telegram; their previous link stops working.
+  function personLink(state, gid, data, auth, store) {
+    if (auth.via === 'person') return fail('Only people in the Telegram group can make app links.', 403);
+    var mid = String(data.member_id || '');
+    var m = state.members[mid];
+    if (!m || !LINKABLE_ID_RE.test(mid)) return fail('Only someone added by name can get an app link.', 400);
+    if (m.left) return fail(m.name + ' left this group. Put them back first.', 409);
+    var token = store.props.get('BOT_TOKEN');
+    var prop = personLinkProp(gid, mid);
+    var gen = (parseInt(store.props.get(prop) || '0', 36) + 1).toString(36);
+    store.props.set(prop, gen);
+    return { status: 200, body: { ok: true, member_id: mid, key: mid + '.' + gen + '.' + personKeySig(gid, mid, gen, token) } };
+  }
+
   // Sent back with the group so the app always holds a fresh key.
   function deviceKeyFor(auth, botToken) {
     if (!botToken || !auth || !auth.via || !/^\d+$/.test(String(auth.user && auth.user.id))) return '';
@@ -6784,6 +6823,13 @@ var Api = (function () {
     }
 
     var initData = params.initData || '';
+    if (!initData && params.key && PERSON_KEY_RE.test(String(params.key))) {
+      var person = verifyPersonKey(params.key, groupId, store);
+      if (!person) return { ok: false, status: 401, error: LINK_GONE };
+      if (!person.ok) return { ok: false, status: 401, error: person.reason };
+      // Whether they are still in the group is checked against the group's rows by the caller.
+      return { ok: true, groupId: groupId, user: person.user, via: 'person', keyIssued: 0, tgStatus: '' };
+    }
     var verified = initData ? Telegram.verifyInitData(initData, botToken, 86400) : null;
     var via = 'tg';
     if (!verified || !verified.ok || !verified.user) {
@@ -6862,7 +6908,12 @@ var Api = (function () {
       group_id: groupId,
       actor_id: actorKey,
       settings: state.settings,
-      members: state.memberOrder.map(function (id) { return state.members[id]; }),
+      members: state.memberOrder.map(function (id) {
+        var m = state.members[id];
+        return store.props.get(personLinkProp(groupId, id)) ? Object.assign({}, m, { app_link: true }) : m;
+      }),
+      // Signed in with a personal link, not through Telegram.
+      app_only: Boolean(auth && auth.via === 'person'),
       expenses: Ledger.activeExpenses(state).reverse(),
       payments: Ledger.activePayments(state).reverse(),
       activity: state.activity.slice().reverse(),
@@ -6889,6 +6940,7 @@ var Api = (function () {
     var auth = authenticate(queryParams || {}, store, http);
     if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error, moved_to: auth.moved_to } };
 
+    if (auth.via === 'person' && !personStillIn(store, auth)) return fail(LINK_GONE, 403);
     var action = (queryParams && queryParams.action) || 'state';
     if (action === 'export_csv') {
       var st = Ledger.reduceGroup(store.listEvents(auth.groupId), auth.groupId);
@@ -6902,6 +6954,18 @@ var Api = (function () {
       return { status: 200, body: withDeviceKey({ ok: true, same: true, version: since, can_delete: Boolean(auth.tgStatus === 'creator') }, auth, store) };
     }
     return { status: 200, body: withDeviceKey(buildGroupPayload(store, auth.groupId, auth.user.id, auth), auth, store) };
+  }
+
+  // Someone signed in with a personal link must still be in the group as that person (not
+  // since merged into a Telegram account, and the group not deleted). Without a state at hand
+  // the answer is remembered for 10 minutes, so "anything new?" stays a tiny answer.
+  function personStillIn(store, auth, state) {
+    var memo = 'pin_' + auth.groupId + '_' + auth.user.id;
+    if (!state && store.cache && store.cache.get(memo)) return true;
+    var st = state || Ledger.reduceGroup(store.listEvents(auth.groupId), auth.groupId);
+    var inIt = !st.deleted && Object.prototype.hasOwnProperty.call(st.members, String(auth.user.id));
+    if (inIt && store.cache) store.cache.put(memo, '1', 600);
+    return inIt;
   }
 
   var OP_ACTIONS = { add_expense: true, edit_expense: true, undo: true, confirm_payment: true, kitty_edit: true };
@@ -7048,6 +7112,13 @@ var Api = (function () {
 
     // A deleted group takes nothing more, not even changes that waited offline on a phone.
     if (state.deleted) return fail('This group was deleted, so nothing more can be saved in it.', 410);
+    if (auth.via === 'person') {
+      if (!personStillIn(store, auth, state)) return fail(LINK_GONE, 403);
+      if (/^(invite_link|leave_group|rejoin_group|delete_group)$/.test(String(action))) {
+        return fail('Ask someone in the Telegram group to do this.', 403);
+      }
+    }
+    if (action === 'person_link') return personLink(state, gid, data, auth, store);
 
     if (action === 'invite_link') return inviteLink(gid, store, http);
 
@@ -7229,7 +7300,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.10.0-d04cb36';
+var LIB_VERSION = '4.11.0-d1af39a';
 
 function getVersion() {
   return LIB_VERSION;

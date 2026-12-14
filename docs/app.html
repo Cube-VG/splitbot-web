@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
   <title>SplitBot</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
@@ -14,32 +14,13 @@
   <meta name="apple-mobile-web-app-title" content="SplitBot">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: dark)">
   <link rel="preload" href="fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preconnect" href="https://script.google.com" crossorigin>
   <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
   <script>
-    // Paint the first frame in Telegram's colours: read the theme from the launch hash
-    // (what telegram-web-app.js does later) so dark mode never flashes white.
     (function () {
-      var d = document.documentElement, scheme = 'light';
-      try {
-        var m = /[#&]tgWebAppThemeParams=([^&]*)/.exec(location.hash);
-        var raw = m ? decodeURIComponent(m[1]) : '';
-        if (!raw) {
-          // Reopened, or the app changed the URL: Telegram's launch data is kept here.
-          try { raw = (JSON.parse(sessionStorage.getItem('__telegram__initParams') || 'null') || {}).tgWebAppThemeParams || ''; } catch (e) {}
-        }
-        if (raw) {
-          var t = typeof raw === 'string' ? JSON.parse(raw) : raw;
-          for (var k in t) d.style.setProperty('--tg-theme-' + k.replace(/_/g, '-'), t[k]);
-          var n = /^#[0-9a-f]{6}$/i.test(t.bg_color || '') ? parseInt(t.bg_color.slice(1), 16) : 0xffffff;
-          scheme = ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 < 128 ? 'dark' : 'light';
-        } else if (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) {
-          scheme = 'dark';
-        }
-      } catch (e) {}
-      d.setAttribute('data-scheme', scheme);
+      var d = document.documentElement;
       try {
         // Arriving from the Groups screen: the group slides in instead of cutting in.
         if (sessionStorage.getItem('splitbot_arrive')) {
@@ -117,13 +98,12 @@
 
   <main id="app" class="app" aria-busy="true">
     <header class="topbar">
-      <button id="groups-btn" type="button" class="icon-btn" aria-label="All groups"><svg class="ic"><use href="#i-menu"/></svg></button>
+      <button id="groups-btn" type="button" class="top-back" aria-label="All groups"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>Groups</span></button>
       <div class="top-id">
         <span id="group-tile" class="group-tile sk" aria-hidden="true"></span>
         <h1 id="group-title" class="top-title"><span class="sk sk-line w60"></span></h1>
       </div>
-      <button id="search-btn" type="button" class="icon-btn" aria-label="Search expenses" aria-expanded="false" aria-controls="search-bar"><svg class="ic"><use href="#i-search"/></svg></button>
-      <button id="settings-btn" type="button" class="icon-btn" aria-label="Group settings"><svg class="ic"><use href="#i-more"/></svg></button>
+      <button id="settings-btn" type="button" class="icon-btn" aria-label="Group settings"><svg class="ic"><use href="#i-gear"/></svg></button>
     </header>
 
     <section class="hero" aria-label="Your balance">
@@ -137,13 +117,10 @@
         <span class="sk sk-line w70 tall"></span>
         <span class="sk sk-line w50"></span>
       </div>
-      <div id="people-row" class="people-row" hidden></div>
-      <nav class="chips" aria-label="Group actions">
-        <button id="chip-settle" type="button" class="chip primary">Settle up</button>
-        <button id="chip-balances" type="button" class="chip">Balances</button>
-        <button id="chip-totals" type="button" class="chip">Totals</button>
-        <button id="chip-activity" type="button" class="chip" hidden>Activity</button>
-        <button id="chip-export" type="button" class="chip"><svg class="ic sm"><use href="#i-download"/></svg>Export</button>
+      <div id="people-row" class="people-list" hidden></div>
+      <nav class="home-actions" aria-label="Group actions">
+        <button id="chip-settle" type="button" class="btn primary">Settle up</button>
+        <button id="more-btn" type="button" class="btn tonal" aria-haspopup="dialog">More</button>
       </nav>
     </section>
 
@@ -164,6 +141,7 @@
       <label for="feed-search" class="visually-hidden">Search expenses</label>
       <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
       <input id="feed-search" type="search" placeholder="Search expenses" autocomplete="off" enterkeyhint="search">
+      <button id="search-close" type="button" class="btn sm ghost">Cancel</button>
     </div>
 
     <div id="bill-banners"></div>
@@ -176,11 +154,9 @@
       <div class="sk-row"><span class="sk sk-date"></span><span class="sk sk-tile"></span><span class="sk-col"><span class="sk sk-line w40"></span><span class="sk sk-line w30"></span></span></div>
     </section>
 
-    <form id="composer" class="composer" hidden novalidate>
-      <label for="quick-add" class="visually-hidden">Add an expense</label>
-      <input id="quick-add" type="text" placeholder="Add an expense…" autocomplete="off" enterkeyhint="send" maxlength="80">
-      <button id="fab-add" type="submit" class="send" aria-label="Add expense"><svg class="ic"><use href="#i-arrow-up"/></svg></button>
-    </form>
+    <div id="composer" class="composer" hidden>
+      <button id="fab-add" type="button" class="add-big"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>Add expense</button>
+    </div>
   </main>
 
   <div id="toast" class="toast" popover="manual" aria-hidden="true" hidden></div>
@@ -191,7 +167,7 @@
       <header class="sheet-head">
         <button type="button" class="icon-btn sheet-back" data-close aria-label="Cancel"><svg class="ic"><use href="#i-close"/></svg></button>
         <h2 id="exp-title" tabindex="-1" autofocus>Add expense</h2>
-        <button id="exp-save" type="submit" class="btn text-btn main-fallback">Save</button>
+        <span class="head-spacer"></span>
       </header>
       <div class="sheet-body">
         <div class="with-row">
@@ -225,6 +201,7 @@
         <p class="sentence">Paid by <button id="exp-payer-btn" type="button" class="word-btn"></button> and split <button id="exp-split-btn" type="button" class="word-btn"></button>.</p>
         <p id="exp-split-summary" class="hint center"></p>
         <p id="exp-form-error" class="form-error sheet-error" role="alert" hidden></p>
+        <button id="exp-save" type="submit" class="btn primary block big-save main-fallback">Save</button>
       </div>
     </form>
   </dialog>
@@ -240,6 +217,32 @@
     </header></div>
       <div class="panel-body">
     <div id="payer-list" class="list flush" role="radiogroup" aria-labelledby="payer-title"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MORE -->
+  <dialog id="sheet-more" class="sheet" aria-labelledby="more-title">
+    <div class="scrim" data-close></div>
+    <div class="panel">
+      <div class="drag-zone"><div class="grab" aria-hidden="true"></div>
+      <header class="sheet-head">
+      <h2 id="more-title" tabindex="-1" autofocus>More</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header></div>
+      <div class="panel-body">
+        <div class="list flush">
+          <button id="chip-balances" type="button" class="list-row tap"><span class="row-icon"><svg class="ic"><use href="#i-users"/></svg></span>
+            <span class="row-main"><span class="row-title">Balances</span><span class="row-sub">Who owes whom in the group</span></span></button>
+          <button id="search-btn" type="button" class="list-row tap" aria-controls="search-bar" aria-expanded="false"><span class="row-icon"><svg class="ic"><use href="#i-search"/></svg></span>
+            <span class="row-main"><span class="row-title">Search expenses</span><span class="row-sub">Find an expense by name or amount</span></span></button>
+          <button id="chip-totals" type="button" class="list-row tap"><span class="row-icon"><svg class="ic"><use href="#i-chart"/></svg></span>
+            <span class="row-main"><span class="row-title">Totals</span><span class="row-sub">What the group spent, by category</span></span></button>
+          <button id="chip-activity" type="button" class="list-row tap" hidden><span class="row-icon"><svg class="ic"><use href="#i-clock"/></svg></span>
+            <span class="row-main"><span class="row-title">Activity</span><span class="row-sub">Who added or changed what</span></span></button>
+          <button id="chip-export" type="button" class="list-row tap"><span class="row-icon"><svg class="ic"><use href="#i-download"/></svg></span>
+            <span class="row-main"><span class="row-title">Download as a spreadsheet</span><span class="row-sub">Every expense, as a CSV file</span></span></button>
+        </div>
       </div>
     </div>
   </dialog>
@@ -607,7 +610,7 @@
         </div>
       </section>
 
-      <section class="group-section" aria-labelledby="set-danger-h">
+      <section id="set-danger-sec" class="group-section" aria-labelledby="set-danger-h">
         <h3 id="set-danger-h" class="section-title">Leave or delete</h3>
         <div class="list">
           <button id="leave-btn" type="button" class="list-row tap danger-row">
@@ -641,6 +644,26 @@
     </header>
     <div class="sheet-body">
       <p id="member-error" class="form-error sheet-error" role="alert" hidden></p>
+      <section id="applink-sec" class="group-section" aria-labelledby="applink-h" hidden>
+        <h3 id="applink-h" class="section-title">SplitBot without Telegram</h3>
+        <div class="list">
+          <p id="applink-status" class="list-row row-sub-only"></p>
+        </div>
+        <div class="pad-x applink-actions">
+          <button id="applink-btn" type="button" class="btn primary block"><svg class="ic sm"><use href="#i-phone"/></svg><span id="applink-btn-text">Send the app link</span></button>
+        </div>
+        <div id="applink-panel" class="list" hidden>
+          <div class="list-row invite-panel">
+            <label for="applink-input" class="visually-hidden">App link</label>
+            <input id="applink-input" class="install-link" readonly>
+            <div class="row gap">
+              <button id="applink-wa" type="button" class="btn sm primary"><svg class="ic sm"><use href="#i-send"/></svg>Send on WhatsApp</button>
+              <button id="applink-share" type="button" class="btn sm">Copy link</button>
+            </div>
+          </div>
+        </div>
+        <p id="applink-foot" class="hint section-foot"></p>
+      </section>
       <section class="group-section" aria-labelledby="upi-h">
         <h3 id="upi-h" class="section-title">UPI ID</h3>
         <form id="upi-form" class="list inline-form" novalidate>

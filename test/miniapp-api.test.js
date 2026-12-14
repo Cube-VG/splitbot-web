@@ -121,7 +121,7 @@ test('every action docs/app.js posts is handled by Api.handlePost', () => {
   // The edit/add submit picks the action with a ternary: mutate(id ? 'edit_expense' : 'add_expense', ...)
   for (const m of APP_JS.matchAll(/mutate\([a-z]+(?: === '[a-z]+')? \? '([a-z_]+)' : '([a-z_]+)'/g)) { used.add(m[1]); used.add(m[2]); }
   // Leaving needs a zero balance and deleting needs the chat's owner: both have their own tests below.
-  const ownTests = ['leave_group', 'delete_group', 'invite_link'];
+  const ownTests = ['leave_group', 'delete_group', 'invite_link', 'person_link'];
 
   const store = makeStore();
   const st = Api.buildGroupPayload(store, GID, '101');
@@ -559,4 +559,55 @@ test('invite link: a public group shares its @link, a private one gets one link 
   // Someone outside the Telegram group gets no link.
   const outsider = Api.handlePost(JSON.stringify({ action: 'invite_link', group: GID, initData: initDataFor(555) }), makeStore(), http);
   assert.equal(outsider.status, 403);
+});
+
+test('personal app link: someone added by name signs in without Telegram, and a new link turns off the old one', () => {
+  const store = makeStore();
+  const noTelegram = { postJson: (url) => { if (/getChatMember$/.test(url)) throw new Error('a personal link must not ask Telegram'); return { ok: true, result: {} }; } };
+  const added = post(store, '101', 'add_member', { name: 'Mom' });
+  const mom = added.body.members.find((m) => m.name === 'Mom');
+  assert.ok(mom && !/^\d+$/.test(mom.id));
+
+  // Only people added by name get one, and only from someone in the Telegram group.
+  assert.equal(post(store, '101', 'person_link', { member_id: '102' }).status, 400);
+  assert.equal(post(store, '101', 'person_link', { member_id: 'nobody' }).status, 400);
+  const made = post(store, '101', 'person_link', { member_id: mom.id });
+  assert.equal(made.status, 200);
+  const key = made.body.key;
+  assert.match(key, new RegExp('^' + mom.id + '\\.1\\.[0-9a-f]{32}$'));
+
+  const get = (k, gid) => Api.handleGet({ group: gid || GID, key: k }, store, noTelegram);
+  const asMom = (action, fields) => Api.handlePost(JSON.stringify(Object.assign({ action, group: GID, key }, fields || {})), store, noTelegram);
+  const seen = get(key);
+  assert.equal(seen.status, 200);
+  assert.equal(seen.body.actor_id, mom.id);
+  assert.equal(seen.body.app_only, true);
+  assert.equal(seen.body.can_delete, false);
+  assert.equal(seen.body.device_key, undefined, 'a personal link is not swapped for a device key');
+  assert.equal(seen.body.members.find((m) => m.id === mom.id).app_link, true);
+  assert.equal(seen.body.my_groups.length, 1);
+
+  // Mom adds an expense she paid; it lands under her name and moves the balances.
+  const saved = asMom('add_expense', { desc: 'Milk', amount: 300, split_ids: [mom.id, '101', '102'] });
+  assert.equal(saved.status, 200);
+  const milk = saved.body.expenses.find((e) => e.desc === 'Milk');
+  assert.equal(milk.payer_id, mom.id);
+  assert.equal(milk.actor_id, mom.id);
+  assert.equal(saved.body.totals[mom.id].net, 20000);
+
+  // Things only Telegram members can do.
+  ['invite_link', 'leave_group', 'delete_group'].forEach((a) => assert.equal(asMom(a).status, 403, a));
+  assert.equal(asMom('person_link', { member_id: mom.id }).status, 403);
+
+  // The link is for this group only, and can't be forged.
+  assert.equal(get(key, '-100123').status, 401);
+  assert.equal(get(key.replace(/.$/, (c) => (c === '0' ? '1' : '0'))).status, 401);
+
+  // A new link turns the old one off.
+  const again = post(store, '101', 'person_link', { member_id: mom.id });
+  assert.notEqual(again.body.key, key);
+  const old = get(key);
+  assert.equal(old.status, 401);
+  assert.match(old.body.error, /no longer works/);
+  assert.equal(get(again.body.key).status, 200);
 });

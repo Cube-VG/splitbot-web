@@ -8,7 +8,7 @@ hermetic: it injects signed initData and themes, and records MainButton,
 BackButton, haptics and tg.openLink calls.
 
 Run: python3 test/ui-playwright.py
-Screenshots: /tmp/miniapp-shots (screens, light and dark) and
+Screenshots: /tmp/miniapp-shots (screens; the app is always light) and
 /tmp/miniapp-shots/states (one per implicit state). Override with SHOTS_DIR.
 """
 import json
@@ -164,6 +164,14 @@ def tg(page):
 
 def tg_main(page):
     page.evaluate("window.__tgMain()")
+
+
+def more(page, sel):
+    """Balances, Totals, Activity and Search sit in the More menu."""
+    page.click("#more-btn")
+    wait_open(page, "#sheet-more")
+    page.click(sel)
+    wait_closed(page, "#sheet-more")
 
 
 def tg_back(page):
@@ -397,20 +405,20 @@ def main():
             assert page.get_attribute("#btn-upi", "href").startswith("upi://pay?pa=rahul@okicici&")
             ctx.close()
 
-            # ---------------- 3. Screens, light and dark (Riya inside Telegram, read-only) ----------------
+            # ---------------- 3. Screens (Riya inside Telegram, read-only). The app is always light,
+            # whatever Telegram's theme, so older eyes get the same clear screen. ----------------
             app_url = f"{page_base}/app.html?api={urllib.parse.quote(api, safe=':/')}&group={GID}"
             for scheme, theme in (("light", LIGHT_THEME), ("dark", DARK_THEME)):
                 ctx = new_context({"initData": init_riya, "dark": scheme == "dark", "theme": theme})
                 page = track(ctx.new_page(), f"screens-{scheme}")
                 page.goto(app_url)
                 wait_text(page, "#summary", "Overall, you are owed₹6,800")
-                assert page.get_attribute("html", "data-scheme") == scheme
                 assert_no_overflow(page, f"home {scheme}")
                 page.screenshot(path=str(SHOTS / f"home-{scheme}.png"))
                 assert contrast(page, ".sum-head") >= 4.5, "summary text contrast"
-                # The primary chip uses Telegram's own button colours, like the MainButton:
-                # 4.1:1 in the default light theme, 3.7:1 in the default dark theme.
-                assert contrast(page, "#chip-settle") >= 3.0, "Settle up chip contrast"
+                assert contrast(page, "#chip-settle") >= 4.5, "Settle up button contrast"
+                assert contrast(page, "#fab-add") >= 4.5, "Add expense button contrast"
+                assert contrast(page, ".p-row .p-what") >= 4.5, "people list text contrast"
 
                 page.click("#fab-add")
                 wait_open(page, "#sheet-expense")
@@ -425,13 +433,13 @@ def main():
                 page.screenshot(path=str(SHOTS / f"settle-up-{scheme}.png"))
                 tg_back(page)
 
-                page.click("#chip-balances")
+                more(page, "#chip-balances")
                 wait_open(page, "#sheet-balances")
                 page.locator(".bal-row").nth(1).click()
                 page.screenshot(path=str(SHOTS / f"balances-{scheme}.png"))
                 tg_back(page)
 
-                page.click("#chip-totals")
+                more(page, "#chip-totals")
                 wait_open(page, "#sheet-totals")
                 wait_text(page, "#total-spent", "₹16,000")
                 page.screenshot(path=str(SHOTS / f"totals-{scheme}.png"))
@@ -461,7 +469,7 @@ def main():
             page.goto(f"{page_base}/app.html?api={api}")  # group comes from start_param gn100999
             wait_text(page, "#summary", "Overall, you owe₹3,600")
             row = " ".join(text(page, "#people-row").split())
-            assert "you owe" in row and "Riya ₹3,600" in row, row
+            assert "Riya" in row and "you owe them ₹3,600" in row, row
             page.click("#chip-settle")
             wait_open(page, "#sheet-settle")
             card = page.locator(".settle-card", has_text="Riya")
@@ -530,9 +538,9 @@ def main():
             page.on("request", lambda r: post_types.append(r.headers.get("content-type", "")) if r.method == "POST" else None)
             page.goto(app_url)
             wait_text(page, "#summary", "Overall, you are owed₹6,800")
-            cards = [c.text_content() for c in page.locator("#people-row .p-card:not(.p-all)").all()]
+            rows = [" ".join(c.text_content().split()) for c in page.locator("#people-row .p-row:not(.p-all)").all()]
             for who, amt in (("Priya", "₹3,600"), ("Rahul", "₹1,800"), ("Amit", "₹1,400")):
-                assert any("owes you" in c and who + " " + amt in " ".join(c.split()) for c in cards), cards
+                assert any(who in r and f"owes you {amt}" in r for r in rows), rows
             assert text(page, "#group-title") == "Goa 🌴"
             assert "4 people" in text(page, "#member-count")
             assert page.locator(".feed-row").count() == 5
@@ -542,9 +550,9 @@ def main():
             assert "you lent" in villa and "₹9,000" in villa, villa
             assert "you borrowed" in feed_row(page, "Dinner").text_content()
 
-            # themeChanged from Telegram flips the scheme live.
+            # Telegram switching to dark keeps the app light.
             page.evaluate("Telegram.WebApp.colorScheme = 'dark'; window.__tgEmit('themeChanged')")
-            assert page.get_attribute("html", "data-scheme") == "dark"
+            assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(255, 255, 255)"
             page.evaluate("Telegram.WebApp.colorScheme = 'light'; window.__tgEmit('themeChanged')")
 
             # Settle up: mark Amit's ₹1,400 as received (a double tap records it once).
@@ -569,7 +577,7 @@ def main():
             wait_closed(page, "#sheet-settle")
 
             # Balances: expand a person, turn simplify off and on again.
-            page.click("#chip-balances")
+            more(page, "#chip-balances")
             wait_open(page, "#sheet-balances")
             assert page.locator(".bal-row").count() == 4
             first = page.locator(".bal-row").first
@@ -586,7 +594,7 @@ def main():
             tg_back(page)
 
             # Totals: summary card downloads as PNG.
-            page.click("#chip-totals")
+            more(page, "#chip-totals")
             wait_open(page, "#sheet-totals")
             wait_text(page, "#total-spent", "₹16,000")
             assert "of ₹40,000" in text(page, "#budget-summary")
@@ -703,7 +711,7 @@ def main():
             assert not any(e["desc"] == "Scooter rental" for e in api_state(page)["expenses"])
 
             # Activity keeps the delete on record, with who did it.
-            page.click("#chip-activity")
+            more(page, "#chip-activity")
             wait_open(page, "#sheet-activity")
             act = page.text_content("#activity-list")
             assert "You deleted “Scooter rental”" in act, act[:400]
@@ -1061,7 +1069,7 @@ def main():
             wait_text(page, "#settle-list", "Everyone is settled up")
             page.screenshot(path=str(STATES / "settle-everyone-settled.png"))
             tg_back(page)
-            page.click("#chip-totals")
+            more(page, "#chip-totals")
             wait_open(page, "#sheet-totals")
             wait_text(page, "#total-spent", "₹12,34,56,789.50")
             assert_no_overflow(page, "totals huge")
@@ -1080,7 +1088,7 @@ def main():
             assert "+20" in text(page, "#member-stack")
             page.click("#feed-more")
             assert page.locator(".feed-row").count() == 160
-            page.click("#search-btn")
+            more(page, "#search-btn")
             page.fill("#feed-search", "expense 17 tickets")
             page.wait_for_function("document.querySelectorAll('.feed-row').length === 1")
             page.fill("#feed-search", "nothing-like-this")
@@ -1089,7 +1097,7 @@ def main():
             page.wait_for_function("document.querySelectorAll('.feed-row').length === 80")
             assert_no_overflow(page, "big group")
             page.screenshot(path=str(STATES / "many-members-expenses.png"))
-            page.click("#chip-balances")
+            more(page, "#chip-balances")
             wait_open(page, "#sheet-balances")
             assert page.locator(".bal-row").count() == 24
             page.screenshot(path=str(STATES / "many-members-balances.png"))
@@ -1105,7 +1113,7 @@ def main():
             page.goto(f"{page_base}/app.html?demo=1")
             wait_text(page, "#mode-badge", "Demo")
             wait_text(page, "#summary", "Overall, you owe")
-            page.click("#chip-totals")
+            more(page, "#chip-totals")
             wait_open(page, "#sheet-totals")
             wait_text(page, "#total-spent", "₹16,800")
             page.click("#sheet-totals .sheet-back")
@@ -1457,6 +1465,54 @@ def main():
             wait_text(page, "#toast", "Group photo removed")
             poll(page, lambda: page.locator("#group-tile img").count() == 0)
             poll(page, lambda: not api_state(page)["settings"].get("photo"), timeout=10)
+            ctx.close()
+
+            # Personal app link: Riya sends Mom (added by name) her own link; Mom opens it in
+            # iPhone Safari with no Telegram, gets the install steps, and adds an expense.
+            ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME})
+            page = track(ctx.new_page(), "applink-riya")
+            page.goto(app_url)
+            wait_text(page, "#summary", "Overall")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            page.fill("#new-member-name", "Mom")
+            page.click('#member-form button[type="submit"]')
+            wait_text(page, "#member-list", "Mom")
+            page.click('#member-list [data-member]:has-text("Mom")')
+            wait_open(page, "#sheet-member")
+            assert "Send Mom the app link" in text(page, "#applink-btn")
+            page.click("#applink-btn")
+            page.wait_for_selector("#applink-panel:not([hidden])")
+            link = page.input_value("#applink-input")
+            assert "&k=off_" in link and link.endswith("#install"), link
+            page.click("#applink-wa")
+            assert any(u.startswith("https://wa.me/?text=") for u in tg(page)["opened"]), tg(page)["opened"]
+            assert "Make a new link" in text(page, "#applink-btn")
+            ctx.close()
+
+            iphone = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+                      "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+            ctx = browser.new_context(viewport=MOBILE, reduced_motion="reduce", service_workers="block", user_agent=iphone)
+            page = track(ctx.new_page(), "applink-mom")
+            page.goto(link)
+            wait_text(page, "#summary", "Overall")
+            wait_open(page, "#sheet-install")
+            steps = text(page, "#install-steps")
+            assert "Open in Safari" in steps and "Add to Home Screen" in steps, steps
+            page.screenshot(path=str(STATES / "applink-install.png"))
+            page.keyboard.press("Escape")
+            wait_closed(page, "#sheet-install")
+            assert page.is_hidden("#groups-btn")
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.fill("#exp-desc", "Vegetables")
+            page.fill("#exp-amount", "600")
+            page.click("#exp-save")
+            wait_row_saved(page, "Vegetables")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            assert page.is_hidden("#invite-btn") and page.is_hidden("#set-danger-sec")
+            page.screenshot(path=str(STATES / "applink-mom-settings.png"))
             ctx.close()
 
             # telegram.org never answers: the app still opens (it no longer waits for that script).
