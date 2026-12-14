@@ -466,14 +466,14 @@
         }
         if (!Object.keys(shares).length || sum !== base) throw new ApiError('Shares must add up to the amount', 400);
       } else {
-        const ids = Array.isArray(p.split_ids) ? p.split_ids.map(String) : st.members.map((m) => m.id);
+        const ids = Array.isArray(p.split_ids) ? p.split_ids.map(String) : st.members.filter((m) => !m.left).map((m) => m.id);
         if (!ids.length) throw new ApiError('Pick at least one person to split with', 400);
         if (!ids.every(isMem)) throw new ApiError('Unknown member in split', 400);
         shares = splitEqual(base, ids);
       }
       return {
         amount_paise: base, orig_amount_paise: orig, orig_currency: oc, fx_rate: fx, shares,
-        split_mode: p.split_mode || (Object.keys(shares).length === st.members.length ? 'equal' : 'custom'),
+        split_mode: p.split_mode || (Object.keys(shares).length === st.members.filter((m) => !m.left).length ? 'equal' : 'custom'),
         payer_id: payer
       };
     };

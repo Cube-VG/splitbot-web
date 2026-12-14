@@ -989,6 +989,30 @@ var Ledger = (function () {
     return map;
   }
 
+  // Everyone a message can name: removed people (and those who left on their own from the app)
+  // are gone, so "dinner with Gigi" never quietly puts them back in a split. People who left
+  // the Telegram chat still owing stay nameable, so they can settle up.
+  function namedMembers(state) {
+    return state.memberOrder.map(function (id) { return state.members[id]; })
+      .filter(function (m) { return !(m.left && m.opted_out); });
+  }
+
+  // Someone added by name and later removed, found by that name: adding the name again brings
+  // back this same person (with their history) instead of a second one beside them.
+  function removedByName(state, name) {
+    var low = String(name || '').trim().toLowerCase();
+    if (!low) return '';
+    return state.memberOrder.filter(function (id) {
+      var m = state.members[id];
+      return m.left && !/^-?\d+$/.test(id) && String(m.name || '').trim().toLowerCase() === low;
+    })[0] || '';
+  }
+
+  // Everyone still in the group.
+  function currentMemberIds(state) {
+    return state.memberOrder.filter(function (id) { return !state.members[id].left; });
+  }
+
   function activeMembersForDay(state, tripDay) {
     var day = tripDay || state.settings.trip_day || 1;
     var out = [];
@@ -1149,6 +1173,9 @@ var Ledger = (function () {
     totalSpentPaise: totalSpentPaise,
     totals: totals,
     activeMembersForDay: activeMembersForDay,
+    namedMembers: namedMembers,
+    currentMemberIds: currentMemberIds,
+    removedByName: removedByName,
     linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
     crossGroupTotals: crossGroupTotals,
@@ -1776,7 +1803,7 @@ var Parser = (function () {
   function parseOwe(clean, state, actorId) {
     var m = /^(.+?)\s+owes?\s+(.+)$/i.exec(clean);
     if (!m) return null;
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var tail = m[2];
     var desc = '';
     var forIdx = tail.search(/\bfor\b/i);
@@ -1860,6 +1887,16 @@ var Parser = (function () {
     return ok && known > 0;
   }
 
+  // "with Zoya" / "with @zoya" / "with gigi" (someone removed): one person, not a side dish.
+  // "biryani 300 with raita" stays a description, since raita is lower-case and nobody's name.
+  function oneNameAfterWith(text, state) {
+    var part = String(text || '').replace(/[.!?]+$/, '').trim();
+    if (!part || /\s*(?:,|\band\b|&)\s*/i.test(part)) return false;
+    if (/^@[A-Za-z0-9_]+$/.test(part) || /^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?$/.test(part)) return true;
+    var low = part.toLowerCase();
+    return state.memberOrder.some(function (id) { return String(state.members[id].name || '').trim().toLowerCase() === low; });
+  }
+
   // The person a percentage belongs to, without the words around it:
   // "mine is only" → "me", "Riya's share" → "riya", "split among grp mine is" → "me".
   var PCT_FILLER = /^(?:only|just|will|would|be|pay|pays|paying|take|takes|taking|gets|has|share|shares|part|portion|mine|my|myself)$/;
@@ -1873,7 +1910,7 @@ var Parser = (function () {
 
   function parseSplitSpec(splitText, totalPaise, state, actorId, payerId) {
     var membersList = Ledger.activeMembersForDay(state);
-    var allMembersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var allMembersList = Ledger.namedMembers(state);
     var raw = String(splitText || '').trim();
     var unresolved = [];
 
@@ -2096,7 +2133,7 @@ var Parser = (function () {
   }
 
   function parseExpense(clean, state, actorId) {
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var fromKitty = /\bkitty\b|\b(?:group|common|the) fund\b|\bfrom fund\b/i.test(clean);
 
     // Split text into main clause and split clause around explicit split markers or comma.
@@ -2113,9 +2150,18 @@ var Parser = (function () {
     // "dinner, drinks 2400": a comma before the amount is part of the description.
     if (splitMarker && !extractTotalAndCurrency(working.slice(0, splitMarker.index)).amount_paise) splitMarker = null;
     var forNames = working.match(/^(.*\S)\s+for\s+((?:(?!\bfor\b).)+)$/i);
+    // "dinner 600 with Riya and Zoya": you and them, as in Splitwise. Only names after the amount,
+    // so "coffee with friends 300" stays a description.
+    var withNames = working.match(/^(.*\S)\s+with\s+((?:(?!\bwith\b).)+)$/i);
     if (only) {
       mainPart = only.mainPart;
       splitPart = only.splitPart;
+    } else if (!splitMarker && withNames &&
+        (isMemberList(withNames[2], membersList, actorId) || looksLikeNameList(withNames[2], membersList, actorId) ||
+          oneNameAfterWith(withNames[2], state)) &&
+        extractTotalAndCurrency(withNames[1]).amount_paise) {
+      mainPart = withNames[1].trim();
+      splitPart = 'for me and ' + withNames[2].trim().replace(/^(?:me|myself)\s+and\s+/i, '');
     } else if (!splitMarker && forNames &&
         (isMemberList(forNames[2], membersList, actorId) || looksLikeNameList(forNames[2], membersList, actorId)) &&
         extractTotalAndCurrency(forNames[1]).amount_paise) {
@@ -2308,7 +2354,7 @@ var Parser = (function () {
       return w.replace(/^[^a-z0-9@]+|[^a-z0-9]+$/g, '');
     }).filter(Boolean);
     if (words.length > 3) return true;
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     return words.some(function (w) { return NOT_PLAIN.test(w) || (!ME_WORDS[w] && exactPerson(w, membersList, actorId)); });
   }
 
@@ -2319,7 +2365,7 @@ var Parser = (function () {
     var q = parseQuery(clean, botUsername);
     if (q) return q;
 
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var pay = parsePayment(clean, membersList, actorId);
     if (pay) return pay;
 
@@ -2906,8 +2952,7 @@ var AI = (function () {
   }
 
   function buildPrompt(state, actorId, userText, mode, webNote) {
-    var members = state.memberOrder.map(function (id) {
-      var m = state.members[id];
+    var members = Ledger.namedMembers(state).map(function (m) {
       return {
         name: m.name,
         rules: m.rules || [],
@@ -3344,7 +3389,7 @@ var AI = (function () {
     if (!raw || typeof raw !== 'object') return { status: 'error', message: 'Could not read AI response.' };
     if (raw.kind === 'unknown') return { status: 'unknown', message: raw.reason || 'Could not understand.' };
 
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var activeDayList = Ledger.activeMembersForDay(state);
     var baseCurrency = state.settings.base_currency || 'INR';
 
@@ -4491,6 +4536,16 @@ var Bot = (function () {
         return !m.left && (full === low || full.split(/\s+/)[0] === low || sameUsername(m, low));
       });
       if (have) return;
+      // Someone removed earlier under this name comes back as the same person (as in the app),
+      // not as a second "Gigi" beside the old one.
+      var back = Ledger.removedByName(state, name);
+      if (back) {
+        store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: actorId, payload: { id: back, left: false } });
+        state.members[back].left = false;
+        state.members[back].opted_out = false;
+        added.push(state.members[back].name);
+        return;
+      }
       var oid = 'off_' + low.replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
       var payload = { id: oid, name: name, is_offline: true };
       if (inChat) payload.in_chat = true;
@@ -5533,7 +5588,7 @@ var Bot = (function () {
     // days Priya 2-5
     var memDaysMatch = cleanText.match(/^\/?days\s+([A-Za-z@][A-Za-z0-9_.\s]{0,20}?)\s+(\d+)\s*-\s*(\d+)$/i);
     if (memDaysMatch) {
-      var mList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var mList = Ledger.namedMembers(state);
       var rDay = Parser.resolveName(memDaysMatch[1], mList, actorId);
       if (rDay.status !== 'exact') {
         Telegram.sendMessage(token, chatId, 'Could not find member "' + memDaysMatch[1] + '".', {}, http);
@@ -5553,7 +5608,7 @@ var Bot = (function () {
     // rule Amit no drinks  |  rule Amit clear
     var ruleMatch = cleanText.match(/^\/?rule\s+([A-Za-z@][A-Za-z0-9_.]{0,20})\s+(.+)$/i);
     if (ruleMatch) {
-      var rList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var rList = Ledger.namedMembers(state);
       var rm = Parser.resolveName(ruleMatch[1], rList, actorId);
       if (rm.status !== 'exact') {
         Telegram.sendMessage(token, chatId, 'Could not find member "' + ruleMatch[1] + '".', {}, http);
@@ -5579,7 +5634,7 @@ var Bot = (function () {
       if (kittyAdd[2]) {
         kMemIds = Ledger.activeMembersForDay(state).map(function (m) { return String(m.id); });
       } else if (kittyAdd[3]) {
-        var kr = Parser.resolveName(kittyAdd[3], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        var kr = Parser.resolveName(kittyAdd[3], Ledger.namedMembers(state), actorId);
         if (kr.status !== 'exact') {
           Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' For a friend without Telegram, write ' + botTag(store.props) + ' add ' + kittyAdd[3] + '.', {}, http);
           return true;
@@ -5706,7 +5761,7 @@ var Bot = (function () {
       var allCg = Ledger.crossGroupTotals(store.listEvents());
       var targetId = String(actorId);
       if (frMatch[1]) {
-        var fr = Parser.resolveName(frMatch[1], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        var fr = Parser.resolveName(frMatch[1], Ledger.namedMembers(state), actorId);
         if (fr.status === 'exact') targetId = fr.member.id;
       }
       var person = allCg[targetId];
@@ -6013,8 +6068,13 @@ var Bot = (function () {
       var chosenId = parts[2];
       if (data.indexOf('newmem:') === 0) {
         var qName = String(pend.query || 'Friend').trim();
-        chosenId = 'off_' + qName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
-        store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: chosenId, name: qName, is_offline: true } });
+        chosenId = Ledger.removedByName(state, qName);
+        if (chosenId) {
+          store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: actorId, payload: { id: chosenId, left: false } });
+        } else {
+          chosenId = 'off_' + qName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+          store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: chosenId, name: qName, is_offline: true } });
+        }
         state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
       }
       var draft = pend.draft;
@@ -6637,7 +6697,7 @@ var Bot = (function () {
 
         var shares = r.shares_spec && r.shares_spec.shares
           ? r.shares_spec.shares
-          : Money.splitEqual(r.amount_paise, state.memberOrder);
+          : Money.splitEqual(r.amount_paise, Ledger.currentMemberIds(state));
         var ev = store.appendEvent({
           group_id: gid,
           type: 'expense',
@@ -7252,7 +7312,7 @@ var Api = (function () {
           fx_rate: add.fx,
           payer_id: add.payerId,
           shares: add.shares,
-          split_mode: data.split_mode || (Object.keys(add.shares).length === state.memberOrder.length ? 'equal' : 'custom'),
+          split_mode: data.split_mode || (Object.keys(add.shares).length === Ledger.currentMemberIds(state).length ? 'equal' : 'custom'),
           from_kitty: Boolean(data.from_kitty),
           source: 'miniapp'
         }
@@ -7269,7 +7329,7 @@ var Api = (function () {
         orig_currency: ed.origCur,
         fx_rate: ed.fx,
         shares: ed.shares,
-        split_mode: data.split_mode || (Object.keys(ed.shares).length === state.memberOrder.length ? 'equal' : 'custom')
+        split_mode: data.split_mode || (Object.keys(ed.shares).length === Ledger.currentMemberIds(state).length ? 'equal' : 'custom')
       };
       if (data.desc !== undefined && String(data.desc).trim()) editPayload.desc = String(data.desc).trim();
       if (data.category !== undefined && String(data.category).trim()) editPayload.category = String(data.category).toLowerCase();
@@ -7335,10 +7395,7 @@ var Api = (function () {
     } else if (action === 'add_member' && data.name && String(data.name).trim()) {
       var addName = String(data.name).trim();
       // Someone removed earlier under the same name comes back as the same person, with their history.
-      var back = state.memberOrder.filter(function (id) {
-        var om = state.members[id];
-        return om.left && !TG_ID_RE.test(id) && String(om.name || '').trim().toLowerCase() === addName.toLowerCase();
-      })[0];
+      var back = Ledger.removedByName(state, addName);
       if (back) {
         store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: back, left: false } });
       } else {
@@ -7424,7 +7481,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.14.0-f2240ef';
+var LIB_VERSION = '4.15.0-c9a550b';
 
 function getVersion() {
   return LIB_VERSION;

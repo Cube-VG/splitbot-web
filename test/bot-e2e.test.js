@@ -260,3 +260,61 @@ test('the Open button is pinned once in a group the bot was already in, asks to 
   const help = sent(mark).find((c) => /Add an expense/.test(c.body.text || ''));
   assert.equal(help.body.reply_markup.inline_keyboard[0][0].text, '📊 Open SplitBot');
 });
+
+test('someone removed stays gone: not in equal splits, repeating expenses, named splits, the AI, or the app state counts', () => {
+  const { store, calls, http } = createHarness();
+  const gid = -100555;
+  let upd = 1;
+  const rahul = { id: 101, first_name: 'Rahul' };
+  const riya = { id: 102, first_name: 'Riya' };
+  const send = (text, from) => Bot.handleWebhook({ update_id: upd++, message: { message_id: upd, chat: { id: gid, type: 'supergroup' }, from: from || rahul, text } }, { k: 'sec123' }, store, http);
+  Bot.handleWebhook({ update_id: upd++, my_chat_member: { chat: { id: gid, title: 'Flat', type: 'supergroup' }, from: rahul, new_chat_member: { status: 'member' } } }, { k: 'sec123' }, store, http);
+  Bot.handleWebhook({ update_id: upd++, message: { message_id: 1, chat: { id: gid, type: 'supergroup' }, from: rahul, new_chat_members: [riya, { id: 103, first_name: 'Priya' }] } }, { k: 'sec123' }, store, http);
+  const init = Telegram.signInitData({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify(rahul) }, '999:TEST_BOT_TOKEN');
+  const post = (action, data) => Api.handlePost(JSON.stringify(Object.assign({ action, group: String(gid), initData: init }, data)), store, http);
+  const st = () => Ledger.reduceGroup(store.listEvents(String(gid)), String(gid));
+
+  assert.equal(post('add_member', { name: 'Gigi' }).status, 200);
+  const gigi = st().memberOrder.find((id) => st().members[id].name === 'Gigi');
+  assert.ok(gigi);
+  assert.equal(post('remove_member', { member_id: gigi }).status, 200);
+  assert.equal(st().members[gigi].left, true);
+
+  const lastExpense = () => { const s = st(); return s.expensesById[s.expenseOrder[s.expenseOrder.length - 1]]; };
+  // "split equally" and plain expenses: everyone still here, not Gigi.
+  send('@splitbot taxi 300 paid me');
+  assert.ok(lastExpense() && !(gigi in lastExpense().shares), JSON.stringify(lastExpense() && lastExpense().shares));
+  // Repeating expenses (rent, WiFi) skip removed people.
+  send('@splitbot recurring 900 Rent daily paid me');
+  const before = st().expenseOrder.length;
+  Bot.runDailyTasks(store, http, new Date(Date.now() + 3 * 86400 * 1000));
+  assert.ok(st().expenseOrder.length > before, 'the repeating expense was posted');
+  assert.ok(!(gigi in lastExpense().shares), JSON.stringify(lastExpense().shares));
+  // The AI is not told about removed people.
+  calls.length = 0;
+  Bot.handleWebhook({ update_id: upd++, message: { message_id: 99, chat: { id: gid, type: 'supergroup' }, from: rahul, reply_to_message: { from: { is_bot: true } }, voice: { file_id: 'vf9', duration: 3 } } }, { k: 'sec123' }, store, http);
+  const prompt = calls.find((c) => c.url.includes('generativelanguage'));
+  assert.ok(prompt, 'voice went to the AI');
+  assert.ok(!/Gigi/.test(JSON.stringify(prompt.body)), 'removed names are not in the AI prompt');
+  // Naming the removed Gigi asks first (nothing saved on a guess); tapping Add brings back the
+  // same Gigi, never a second one, and the expense includes her.
+  const count = st().expenseOrder.length;
+  calls.length = 0;
+  send('@splitbot dinner 600 with Gigi');
+  const ask = calls.find((c) => c.body && /I don't see "Gigi"/.test(c.body.text || ''));
+  assert.ok(ask, 'asks about Gigi');
+  assert.equal(st().expenseOrder.length, count, 'nothing saved yet');
+  const addBtn = ask.body.reply_markup.inline_keyboard.flat().find((k) => /^Add/.test(k.text));
+  Bot.handleWebhook({ update_id: upd++, callback_query: { id: 'cq_gigi', from: rahul, data: addBtn.callback_data, message: { message_id: 77, chat: { id: gid, type: 'supergroup' } } } }, { k: 'sec123' }, store, http);
+  const gigis = st().memberOrder.filter((id) => st().members[id].name === 'Gigi');
+  assert.deepEqual(gigis, [gigi], 'one Gigi, the same person as before');
+  assert.equal(st().members[gigi].left, false);
+  assert.equal(st().expenseOrder.length, count + 1);
+  assert.deepEqual(Object.keys(lastExpense().shares).sort(), ['101', gigi].sort(), 'you and Gigi');
+  // Plain "with Riya" splits with just you and Riya; "with raita" is still food.
+  send('@splitbot lunch 400 with Riya');
+  assert.deepEqual([lastExpense().desc, Object.keys(lastExpense().shares).sort()], ['Lunch', ['101', '102']]);
+  send('@splitbot biryani 300 with raita');
+  assert.match(lastExpense().desc, /raita/i);
+  void riya;
+});

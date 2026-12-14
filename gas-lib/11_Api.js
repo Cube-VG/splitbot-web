@@ -551,7 +551,7 @@ var Api = (function () {
           fx_rate: add.fx,
           payer_id: add.payerId,
           shares: add.shares,
-          split_mode: data.split_mode || (Object.keys(add.shares).length === state.memberOrder.length ? 'equal' : 'custom'),
+          split_mode: data.split_mode || (Object.keys(add.shares).length === Ledger.currentMemberIds(state).length ? 'equal' : 'custom'),
           from_kitty: Boolean(data.from_kitty),
           source: 'miniapp'
         }
@@ -568,7 +568,7 @@ var Api = (function () {
         orig_currency: ed.origCur,
         fx_rate: ed.fx,
         shares: ed.shares,
-        split_mode: data.split_mode || (Object.keys(ed.shares).length === state.memberOrder.length ? 'equal' : 'custom')
+        split_mode: data.split_mode || (Object.keys(ed.shares).length === Ledger.currentMemberIds(state).length ? 'equal' : 'custom')
       };
       if (data.desc !== undefined && String(data.desc).trim()) editPayload.desc = String(data.desc).trim();
       if (data.category !== undefined && String(data.category).trim()) editPayload.category = String(data.category).toLowerCase();
@@ -634,10 +634,7 @@ var Api = (function () {
     } else if (action === 'add_member' && data.name && String(data.name).trim()) {
       var addName = String(data.name).trim();
       // Someone removed earlier under the same name comes back as the same person, with their history.
-      var back = state.memberOrder.filter(function (id) {
-        var om = state.members[id];
-        return om.left && !TG_ID_RE.test(id) && String(om.name || '').trim().toLowerCase() === addName.toLowerCase();
-      })[0];
+      var back = Ledger.removedByName(state, addName);
       if (back) {
         store.appendEvent({ group_id: gid, type: 'member_update', actor_id: actorId, payload: { id: back, left: false } });
       } else {

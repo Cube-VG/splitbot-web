@@ -312,6 +312,16 @@ var Bot = (function () {
         return !m.left && (full === low || full.split(/\s+/)[0] === low || sameUsername(m, low));
       });
       if (have) return;
+      // Someone removed earlier under this name comes back as the same person (as in the app),
+      // not as a second "Gigi" beside the old one.
+      var back = Ledger.removedByName(state, name);
+      if (back) {
+        store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: actorId, payload: { id: back, left: false } });
+        state.members[back].left = false;
+        state.members[back].opted_out = false;
+        added.push(state.members[back].name);
+        return;
+      }
       var oid = 'off_' + low.replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
       var payload = { id: oid, name: name, is_offline: true };
       if (inChat) payload.in_chat = true;
@@ -1354,7 +1364,7 @@ var Bot = (function () {
     // days Priya 2-5
     var memDaysMatch = cleanText.match(/^\/?days\s+([A-Za-z@][A-Za-z0-9_.\s]{0,20}?)\s+(\d+)\s*-\s*(\d+)$/i);
     if (memDaysMatch) {
-      var mList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var mList = Ledger.namedMembers(state);
       var rDay = Parser.resolveName(memDaysMatch[1], mList, actorId);
       if (rDay.status !== 'exact') {
         Telegram.sendMessage(token, chatId, 'Could not find member "' + memDaysMatch[1] + '".', {}, http);
@@ -1374,7 +1384,7 @@ var Bot = (function () {
     // rule Amit no drinks  |  rule Amit clear
     var ruleMatch = cleanText.match(/^\/?rule\s+([A-Za-z@][A-Za-z0-9_.]{0,20})\s+(.+)$/i);
     if (ruleMatch) {
-      var rList = state.memberOrder.map(function (id) { return state.members[id]; });
+      var rList = Ledger.namedMembers(state);
       var rm = Parser.resolveName(ruleMatch[1], rList, actorId);
       if (rm.status !== 'exact') {
         Telegram.sendMessage(token, chatId, 'Could not find member "' + ruleMatch[1] + '".', {}, http);
@@ -1400,7 +1410,7 @@ var Bot = (function () {
       if (kittyAdd[2]) {
         kMemIds = Ledger.activeMembersForDay(state).map(function (m) { return String(m.id); });
       } else if (kittyAdd[3]) {
-        var kr = Parser.resolveName(kittyAdd[3], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        var kr = Parser.resolveName(kittyAdd[3], Ledger.namedMembers(state), actorId);
         if (kr.status !== 'exact') {
           Telegram.sendMessage(token, chatId, 'I don\'t see "' + kittyAdd[3] + '" in this group yet. ' + notSeenHint(store, state, chatId, token, http) + ' For a friend without Telegram, write ' + botTag(store.props) + ' add ' + kittyAdd[3] + '.', {}, http);
           return true;
@@ -1527,7 +1537,7 @@ var Bot = (function () {
       var allCg = Ledger.crossGroupTotals(store.listEvents());
       var targetId = String(actorId);
       if (frMatch[1]) {
-        var fr = Parser.resolveName(frMatch[1], state.memberOrder.map(function (id) { return state.members[id]; }), actorId);
+        var fr = Parser.resolveName(frMatch[1], Ledger.namedMembers(state), actorId);
         if (fr.status === 'exact') targetId = fr.member.id;
       }
       var person = allCg[targetId];
@@ -1834,8 +1844,13 @@ var Bot = (function () {
       var chosenId = parts[2];
       if (data.indexOf('newmem:') === 0) {
         var qName = String(pend.query || 'Friend').trim();
-        chosenId = 'off_' + qName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
-        store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: chosenId, name: qName, is_offline: true } });
+        chosenId = Ledger.removedByName(state, qName);
+        if (chosenId) {
+          store.appendEvent({ group_id: groupId, type: 'member_update', actor_id: actorId, payload: { id: chosenId, left: false } });
+        } else {
+          chosenId = 'off_' + qName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Math.random().toString(36).slice(2, 5);
+          store.appendEvent({ group_id: groupId, type: 'member_join', actor_id: actorId, payload: { id: chosenId, name: qName, is_offline: true } });
+        }
         state = Ledger.reduceGroup(store.listEvents(groupId), groupId);
       }
       var draft = pend.draft;
@@ -2458,7 +2473,7 @@ var Bot = (function () {
 
         var shares = r.shares_spec && r.shares_spec.shares
           ? r.shares_spec.shares
-          : Money.splitEqual(r.amount_paise, state.memberOrder);
+          : Money.splitEqual(r.amount_paise, Ledger.currentMemberIds(state));
         var ev = store.appendEvent({
           group_id: gid,
           type: 'expense',

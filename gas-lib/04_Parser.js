@@ -277,7 +277,7 @@ var Parser = (function () {
   function parseOwe(clean, state, actorId) {
     var m = /^(.+?)\s+owes?\s+(.+)$/i.exec(clean);
     if (!m) return null;
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var tail = m[2];
     var desc = '';
     var forIdx = tail.search(/\bfor\b/i);
@@ -361,6 +361,16 @@ var Parser = (function () {
     return ok && known > 0;
   }
 
+  // "with Zoya" / "with @zoya" / "with gigi" (someone removed): one person, not a side dish.
+  // "biryani 300 with raita" stays a description, since raita is lower-case and nobody's name.
+  function oneNameAfterWith(text, state) {
+    var part = String(text || '').replace(/[.!?]+$/, '').trim();
+    if (!part || /\s*(?:,|\band\b|&)\s*/i.test(part)) return false;
+    if (/^@[A-Za-z0-9_]+$/.test(part) || /^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?$/.test(part)) return true;
+    var low = part.toLowerCase();
+    return state.memberOrder.some(function (id) { return String(state.members[id].name || '').trim().toLowerCase() === low; });
+  }
+
   // The person a percentage belongs to, without the words around it:
   // "mine is only" → "me", "Riya's share" → "riya", "split among grp mine is" → "me".
   var PCT_FILLER = /^(?:only|just|will|would|be|pay|pays|paying|take|takes|taking|gets|has|share|shares|part|portion|mine|my|myself)$/;
@@ -374,7 +384,7 @@ var Parser = (function () {
 
   function parseSplitSpec(splitText, totalPaise, state, actorId, payerId) {
     var membersList = Ledger.activeMembersForDay(state);
-    var allMembersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var allMembersList = Ledger.namedMembers(state);
     var raw = String(splitText || '').trim();
     var unresolved = [];
 
@@ -597,7 +607,7 @@ var Parser = (function () {
   }
 
   function parseExpense(clean, state, actorId) {
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var fromKitty = /\bkitty\b|\b(?:group|common|the) fund\b|\bfrom fund\b/i.test(clean);
 
     // Split text into main clause and split clause around explicit split markers or comma.
@@ -614,9 +624,18 @@ var Parser = (function () {
     // "dinner, drinks 2400": a comma before the amount is part of the description.
     if (splitMarker && !extractTotalAndCurrency(working.slice(0, splitMarker.index)).amount_paise) splitMarker = null;
     var forNames = working.match(/^(.*\S)\s+for\s+((?:(?!\bfor\b).)+)$/i);
+    // "dinner 600 with Riya and Zoya": you and them, as in Splitwise. Only names after the amount,
+    // so "coffee with friends 300" stays a description.
+    var withNames = working.match(/^(.*\S)\s+with\s+((?:(?!\bwith\b).)+)$/i);
     if (only) {
       mainPart = only.mainPart;
       splitPart = only.splitPart;
+    } else if (!splitMarker && withNames &&
+        (isMemberList(withNames[2], membersList, actorId) || looksLikeNameList(withNames[2], membersList, actorId) ||
+          oneNameAfterWith(withNames[2], state)) &&
+        extractTotalAndCurrency(withNames[1]).amount_paise) {
+      mainPart = withNames[1].trim();
+      splitPart = 'for me and ' + withNames[2].trim().replace(/^(?:me|myself)\s+and\s+/i, '');
     } else if (!splitMarker && forNames &&
         (isMemberList(forNames[2], membersList, actorId) || looksLikeNameList(forNames[2], membersList, actorId)) &&
         extractTotalAndCurrency(forNames[1]).amount_paise) {
@@ -809,7 +828,7 @@ var Parser = (function () {
       return w.replace(/^[^a-z0-9@]+|[^a-z0-9]+$/g, '');
     }).filter(Boolean);
     if (words.length > 3) return true;
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     return words.some(function (w) { return NOT_PLAIN.test(w) || (!ME_WORDS[w] && exactPerson(w, membersList, actorId)); });
   }
 
@@ -820,7 +839,7 @@ var Parser = (function () {
     var q = parseQuery(clean, botUsername);
     if (q) return q;
 
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var pay = parsePayment(clean, membersList, actorId);
     if (pay) return pay;
 

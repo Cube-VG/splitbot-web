@@ -727,6 +727,30 @@ var Ledger = (function () {
     return map;
   }
 
+  // Everyone a message can name: removed people (and those who left on their own from the app)
+  // are gone, so "dinner with Gigi" never quietly puts them back in a split. People who left
+  // the Telegram chat still owing stay nameable, so they can settle up.
+  function namedMembers(state) {
+    return state.memberOrder.map(function (id) { return state.members[id]; })
+      .filter(function (m) { return !(m.left && m.opted_out); });
+  }
+
+  // Someone added by name and later removed, found by that name: adding the name again brings
+  // back this same person (with their history) instead of a second one beside them.
+  function removedByName(state, name) {
+    var low = String(name || '').trim().toLowerCase();
+    if (!low) return '';
+    return state.memberOrder.filter(function (id) {
+      var m = state.members[id];
+      return m.left && !/^-?\d+$/.test(id) && String(m.name || '').trim().toLowerCase() === low;
+    })[0] || '';
+  }
+
+  // Everyone still in the group.
+  function currentMemberIds(state) {
+    return state.memberOrder.filter(function (id) { return !state.members[id].left; });
+  }
+
   function activeMembersForDay(state, tripDay) {
     var day = tripDay || state.settings.trip_day || 1;
     var out = [];
@@ -887,6 +911,9 @@ var Ledger = (function () {
     totalSpentPaise: totalSpentPaise,
     totals: totals,
     activeMembersForDay: activeMembersForDay,
+    namedMembers: namedMembers,
+    currentMemberIds: currentMemberIds,
+    removedByName: removedByName,
     linkCandidates: linkCandidates,
     computeBillShares: computeBillShares,
     crossGroupTotals: crossGroupTotals,

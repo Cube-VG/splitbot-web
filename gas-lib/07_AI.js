@@ -39,8 +39,7 @@ var AI = (function () {
   }
 
   function buildPrompt(state, actorId, userText, mode, webNote) {
-    var members = state.memberOrder.map(function (id) {
-      var m = state.members[id];
+    var members = Ledger.namedMembers(state).map(function (m) {
       return {
         name: m.name,
         rules: m.rules || [],
@@ -477,7 +476,7 @@ var AI = (function () {
     if (!raw || typeof raw !== 'object') return { status: 'error', message: 'Could not read AI response.' };
     if (raw.kind === 'unknown') return { status: 'unknown', message: raw.reason || 'Could not understand.' };
 
-    var membersList = state.memberOrder.map(function (id) { return state.members[id]; });
+    var membersList = Ledger.namedMembers(state);
     var activeDayList = Ledger.activeMembersForDay(state);
     var baseCurrency = state.settings.base_currency || 'INR';
 
