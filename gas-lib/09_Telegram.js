@@ -47,11 +47,6 @@ var Telegram = (function () {
     return apiCall(token, 'createChatInviteLink', { chat_id: chatId, name: name }, http);
   }
 
-  // Changes nothing (same name), but fails once Telegram has turned the link off: a cheap check.
-  function editChatInviteLink(token, chatId, link, name, http) {
-    return apiCall(token, 'editChatInviteLink', { chat_id: chatId, invite_link: link, name: name }, http);
-  }
-
   function leaveChat(token, chatId, http) {
     return apiCall(token, 'leaveChat', { chat_id: chatId }, http);
   }
@@ -128,7 +123,6 @@ var Telegram = (function () {
     leaveChat: leaveChat,
     getChat: getChat,
     createChatInviteLink: createChatInviteLink,
-    editChatInviteLink: editChatInviteLink,
     downloadFileBase64: downloadFileBase64,
     verifyInitData: verifyInitData,
     signInitData: signInitData

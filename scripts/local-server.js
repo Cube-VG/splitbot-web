@@ -24,6 +24,12 @@ const path = require('path');
 const Storage = require('../gas-lib/08_Storage.js');
 const Entry = require('../gas-lib/12_Entry.js');
 
+// In Apps Script every file shares one scope, so the API reads LIB_VERSION directly. Here it
+// is the built version, as a Sheet with the latest code would report it.
+try {
+  global.LIB_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'docs', 'version.json'), 'utf8')).version;
+} catch (e) { /* no build yet: the app then asks for an update, as with an old Sheet */ }
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',

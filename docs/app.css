@@ -582,6 +582,8 @@ html.tg-main .main-fallback { visibility: hidden; }
   background: var(--canvas);
   border-block-start: 1px solid var(--line);
 }
+.code-update { margin: 12px 16px 0; padding: 12px 14px; border-radius: 12px; background: var(--teal-soft); font-size: 15px; display: grid; gap: 10px; justify-items: start; }
+.code-update strong { display: block; }
 .sheet-error { margin: 12px 16px 0; padding: 10px 14px; border-radius: 8px; background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); font-size: 14px; }
 .sheet .sheet-error { margin: 0; }
 .head-spacer { inline-size: 44px; }

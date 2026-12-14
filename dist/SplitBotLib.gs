@@ -4105,11 +4105,6 @@ var Telegram = (function () {
     return apiCall(token, 'createChatInviteLink', { chat_id: chatId, name: name }, http);
   }
 
-  // Changes nothing (same name), but fails once Telegram has turned the link off: a cheap check.
-  function editChatInviteLink(token, chatId, link, name, http) {
-    return apiCall(token, 'editChatInviteLink', { chat_id: chatId, invite_link: link, name: name }, http);
-  }
-
   function leaveChat(token, chatId, http) {
     return apiCall(token, 'leaveChat', { chat_id: chatId }, http);
   }
@@ -4186,7 +4181,6 @@ var Telegram = (function () {
     leaveChat: leaveChat,
     getChat: getChat,
     createChatInviteLink: createChatInviteLink,
-    editChatInviteLink: editChatInviteLink,
     downloadFileBase64: downloadFileBase64,
     verifyInitData: verifyInitData,
     signInitData: signInitData
@@ -6996,6 +6990,8 @@ var Api = (function () {
       ok: true,
       group_id: groupId,
       actor_id: actorKey,
+      // So the app can tell the organiser when the Sheet still runs older code than the website.
+      code_version: typeof LIB_VERSION !== 'undefined' ? String(LIB_VERSION) : '',
       settings: state.settings,
       members: state.memberOrder.map(function (id) {
         var m = state.members[id];
@@ -7175,30 +7171,21 @@ var Api = (function () {
   }
 
   // A link that puts someone in the Telegram group; joining it adds them to the splits (the bot
-  // sees the join). A public group's own @link needs nothing; otherwise the bot makes one
-  // link once, which needs it to be an admin allowed to invite.
-  // The group's invite link, checked with Telegram every time: a saved link dies when the
-  // group becomes a supergroup, someone resets the link, or the bot stops being an admin.
+  // sees the join). A public group's own @link needs nothing; otherwise the bot makes a new link
+  // every time, which needs it to be an admin allowed to invite. A saved or primary link can die
+  // without notice (group upgraded, link reset, bot un-admined), and a brand-new one cannot.
+  // Links made earlier keep working, so nobody's half-used invite breaks.
   function inviteLink(gid, store, http) {
-    var key = 'INVITE_' + gid;
     var token = store.props.get('BOT_TOKEN');
     var chat = Telegram.getChat(token, gid, http);
     var c = (chat && chat.ok && chat.result) || {};
     if (c.username) return { status: 200, body: { ok: true, link: 'https://t.me/' + c.username } };
-    var saved = store.props.get(key);
-    if (saved) {
-      var still = Telegram.editChatInviteLink(token, gid, saved, 'SplitBot', http);
-      if (still && still.ok) return { status: 200, body: { ok: true, link: saved } };
-      store.props.set(key, '');
-    }
-    if (c.invite_link) return { status: 200, body: { ok: true, link: c.invite_link } };
     var made = Telegram.createChatInviteLink(token, gid, 'SplitBot', http);
     var link = (made && made.ok && made.result && made.result.invite_link) || '';
     if (!link) {
-      var why = String((made && made.description) || '');
-      return { status: 409, body: { ok: false, needs_admin: true, error: 'SplitBot has to be an admin of this Telegram group to make an invite link.' + (why ? ' (Telegram: ' + why + ')' : '') } };
+      var why = String((made && made.description) || (chat && !chat.ok && chat.description) || '');
+      return { status: 409, body: { ok: false, needs_admin: true, error: 'SplitBot has to be an admin of this Telegram group, allowed to invite people, to make an invite link.' + (why ? ' (Telegram: ' + why + ')' : '') } };
     }
-    store.props.set(key, link);
     return { status: 200, body: { ok: true, link: link } };
   }
 
@@ -7437,7 +7424,7 @@ var Api = (function () {
  * Public entrypoints exported by the SplitBotLib Google Apps Script Library.
  * Customer sheets call these thin wrappers so updates only bump the library version.
  */
-var LIB_VERSION = '4.13.0-64946d9';
+var LIB_VERSION = '4.14.0-f2240ef';
 
 function getVersion() {
   return LIB_VERSION;

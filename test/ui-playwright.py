@@ -847,6 +847,8 @@ def main():
             assert is_open(page, "#sheet-settings")
             wait_text(page, "#member-list", "mom@okhdfc")
             # Someone added by mistake is removed from their page, and is gone from Members.
+            count_before = text(page, "#member-count")
+            assert page.is_hidden("#code-update"), "the Sheet runs the latest code: no update note"
             page.fill("#new-member-name", "Random")
             page.click('#member-form button[type="submit"]')
             wait_text(page, "#member-list", "Random")
@@ -860,6 +862,21 @@ def main():
             wait_text(page, "#live-status", "Random removed")
             wait_closed(page, "#sheet-member")
             poll(page, lambda: "Random" not in text(page, "#member-list"))
+            # ...and from the people count and the Equally list of a new expense.
+            poll(page, lambda: text(page, "#member-count") == count_before)
+            tg_back(page)
+            wait_closed(page, "#sheet-settings")
+            page.click("#fab-add")
+            wait_open(page, "#sheet-expense")
+            page.click("#exp-split-btn")
+            wait_open(page, "#sheet-split")
+            assert "Random" not in text(page, "#split-list"), text(page, "#split-list")
+            tg_main(page)
+            wait_closed(page, "#sheet-split")
+            tg_back(page)
+            wait_closed(page, "#sheet-expense")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
             # Members on Telegram and yourself have no Remove.
             page.locator("#member-list [data-member]").first.click()
             wait_open(page, "#sheet-member")

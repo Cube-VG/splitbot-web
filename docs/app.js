@@ -2043,7 +2043,7 @@
     const h = $('group-title');
     if (h.textContent !== title) h.textContent = title;
     paintTile($('group-tile'), state.group_id || groupId, title, state.settings.photo || '');
-    const members = state.members;
+    const members = state.members.filter((m) => !m.left);
     const shown = members.slice(0, 4).map((m) => avatar(m.id, 'xs')).join('');
     $('member-stack').innerHTML = shown + (members.length > 4 ? `<span class="av xs more" aria-hidden="true">+${members.length - 4}</span>` : '');
     $('member-count').textContent = members.length ? plural(members.length, 'person', 'people') : 'No members yet';
@@ -2126,8 +2126,9 @@
         <span class="grow"><span class="t">${esc(b.merchant)} bill</span><span class="s">Tap what you had${open ? ' · ' + plural(open, 'item') + ' unclaimed' : ''}</span></span>
         <svg class="ic row-chev" aria-hidden="true"><use href="#i-chev"/></svg></button>`;
     }));
-    if (state.members.length === 1) {
-      const only = isMemberMe() ? 'you' : rawName(state.members[0].id);
+    const inGroup = everyoneIds();
+    if (inGroup.length === 1) {
+      const only = isMemberMe() ? 'you' : rawName(inGroup[0]);
       parts.push(`<button type="button" class="bill-banner" data-open="settings">
         <svg class="ic" aria-hidden="true"><use href="#i-user-plus"/></svg>
         <span class="grow"><span class="t">Only ${esc(only)} here so far</span><span class="s">People appear when they message the group, or add them yourself</span></span>
@@ -2439,13 +2440,19 @@
     return state.members.filter((m) => !m.left).map((m) => m.id);
   }
 
+  // Who to show in a picker: everyone still in the group, plus anyone this expense already
+  // names (a removed person stays on the old expenses they were part of).
+  function pickable(keep) {
+    return state.members.filter((m) => !m.left || (keep || []).indexOf(m.id) !== -1);
+  }
+
   function newDraft(ex) {
     const ids = memberIds();
     const mine = me();
     if (!ex) {
       return {
         id: '', desc: '', category: 'general', catAuto: true, currency: baseCur(), amount: '',
-        payer: isMemberMe() ? mine : ids[0] || '', fromKitty: false, mode: 'equal',
+        payer: isMemberMe() ? mine : everyoneIds()[0] || '', fromKitty: false, mode: 'equal',
         included: everyoneIds(), values: {}
       };
     }
@@ -2472,7 +2479,7 @@
     return {
       id: ex.event_id, desc: ex.desc, category: ex.category || 'general', catAuto: false, currency: cur,
       amount: toInput(amountPaise), payer: ex.payer_id, fromKitty: Boolean(ex.from_kitty), mode,
-      included: shareIds.length ? shareIds : ids.slice(), values
+      included: shareIds.length ? shareIds : everyoneIds(), values, keep: shareIds.concat([ex.payer_id])
     };
   }
 
@@ -2592,7 +2599,8 @@
     const withLabel = $('exp-with-label');
     withLabel.innerHTML = isMemberMe() ? 'With <strong>you</strong> and:' : 'Split between:';
     const others = d.included.filter((id) => id !== mine);
-    const all = ids.length && ids.every((id) => d.included.indexOf(id) !== -1);
+    const everyone = everyoneIds();
+    const all = everyone.length && everyone.every((id) => d.included.indexOf(id) !== -1);
     $('exp-with').textContent = d.mode !== 'equal' ? 'Custom split' : all ? `All of ${state.settings.title || 'the group'}` :
       others.length ? listNames(others.slice(0, 3).map((id) => rawName(id))) + (others.length > 3 ? ` +${others.length - 3}` : '') : 'Just you';
     const cat = $('exp-cat-btn');
@@ -2700,7 +2708,7 @@
       ? `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${draft.fromKitty}" data-payer="${FUND_ID}">
       ${FUND_AV}<span class="row-main"><span class="row-title">Group fund</span><span class="row-sub">${fmt(k.balance_paise || 0)} left${k.holder_id ? ' · ' + esc(nameOf(k.holder_id, false)) + ' holds it' : ''}</span></span>
       <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>` : '';
-    $('payer-list').innerHTML = state.members.map((m) => `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${!draft.fromKitty && m.id === draft.payer}" data-payer="${esc(m.id)}">
+    $('payer-list').innerHTML = pickable((draft.keep || []).concat([draft.payer])).map((m) => `<button type="button" class="list-row tap pick-row" role="radio" aria-checked="${!draft.fromKitty && m.id === draft.payer}" data-payer="${esc(m.id)}">
       ${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span></span>
       <svg class="ic pick-check" aria-hidden="true"><use href="#i-check"/></svg></button>`).join('') + fund;
     openLayer($('sheet-payer'));
@@ -2739,7 +2747,7 @@
       : 'Give people shares, like 2 for a couple and 1 for everyone else.';
     const list = $('split-list');
     if (rebuild) {
-      list.innerHTML = state.members.map((m) => {
+      list.innerHTML = pickable((d.keep || []).concat(d.included)).map((m) => {
         const name = esc(m.id === me() ? m.name + ' (you)' : m.name);
         if (d.mode === 'equal' || foreign) {
           return `<label class="list-row split-row">${avatar(m.id, 'sm')}<span class="row-main"><span class="row-title">${name}</span><span class="row-sub" data-each="${esc(m.id)}"></span></span>
@@ -2978,7 +2986,7 @@
     const plan = currentPlan();
     const t = state.totals;
     const mine = me();
-    const ids = state.members.map((m) => m.id);
+    const ids = state.members.filter((m) => !m.left || Math.abs(Math.round((t[m.id] || {}).net || 0)) >= DUST_PAISE).map((m) => m.id);
     const html = ids.map((id, i) => {
       const r = t[id] || { net: 0, paid: 0, share: 0 };
       const net = Math.round(r.net);
@@ -3285,10 +3293,35 @@
   function setIfIdle(el, value) {
     if (document.activeElement !== el && el.value !== value) el.value = value;
   }
+  // The website updates itself, but the code in the organiser's Sheet only changes when they
+  // paste it. When the Sheet is behind, new buttons fail or do nothing, so say so where the
+  // organiser looks (Group settings), not to people who only use the app.
+  let latestCode = '';
+  let latestAsked = false;
+  function renderCodeNote() {
+    const box = $('code-update');
+    if (!apiUrl || isDemo || appOnly) { box.hidden = true; return; }
+    if (!latestAsked) {
+      latestAsked = true;
+      fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then((r) => r.json()).then((v) => {
+        latestCode = String((v && v.version) || '');
+        renderCodeNote();
+      }).catch(() => { latestAsked = false; });
+      return;
+    }
+    const have = String(state.code_version || '');
+    const short = (v) => v.split('-')[0];
+    box.hidden = !latestCode || have === latestCode;
+    $('code-update-text').textContent = have
+      ? ` Your Sheet has SplitBot ${short(have)}; ${short(latestCode)} is out. Until you update it, some buttons in this app won't work.`
+      : ` Your Sheet has an older SplitBot; ${short(latestCode)} is out. Until you update it, some buttons in this app won't work.`;
+  }
+
   function renderSettings() {
     const s = state.settings;
     const mine = me();
     renderPhoneStatus();
+    renderCodeNote();
     setIfIdle($('title-input'), s.title || '');
     const members = state.members.filter((m) => !(m.left && !/^\d+$/.test(m.id))).map((m) => `<button type="button" class="list-row tap" data-member="${esc(m.id)}">${avatar(m.id, 'sm')}
       <span class="row-main"><span class="row-title">${esc(m.id === mine ? m.name + ' (you)' : m.name)}</span>
@@ -3314,12 +3347,12 @@
     renderFund();
     const ks = $('kitty-member');
     const prev = ks.value;
-    const opts = state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('');
+    const opts = pickable([prev]).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('');
     if (ks._html !== opts) {
       ks.innerHTML = opts;
       ks._html = opts;
     }
-    ks.value = prev && memberOf(prev) ? prev : isMemberMe() ? mine : (state.members[0] || {}).id || '';
+    ks.value = prev && memberOf(prev) ? prev : isMemberMe() ? mine : (pickable()[0] || {}).id || '';
     const bills = state.bills.map((b) => {
       const items = b.items || [];
       const claimed = items.filter((it) => (it.claimed_by || []).length).length;
@@ -3638,12 +3671,12 @@
     $('bill-meta').textContent = `Paid by ${nameOf(b.payer_id, false)} · ${fmt(b.total_paise)}${b.tax_paise ? ' incl. ' + fmt(b.tax_paise) + ' tax' : ''}`;
     const sel = $('bill-claimer');
     const prev = sel.value;
-    const opts = state.members.map((m) => `<option value="${esc(m.id)}">${esc(m.id === me() ? m.name + ' (you)' : m.name)}</option>`).join('');
+    const opts = pickable([prev]).map((m) => `<option value="${esc(m.id)}">${esc(m.id === me() ? m.name + ' (you)' : m.name)}</option>`).join('');
     if (sel._html !== opts) {
       sel.innerHTML = opts;
       sel._html = opts;
     }
-    sel.value = prev && memberOf(prev) ? prev : isMemberMe() ? me() : (state.members[0] || {}).id || '';
+    sel.value = prev && memberOf(prev) ? prev : isMemberMe() ? me() : (pickable()[0] || {}).id || '';
     const claimer = sel.value;
     const done = Boolean(b.finalized_event_id);
     const items = (b.items || []).map((it) => {
@@ -4131,7 +4164,7 @@
       if (!b) return;
       draft.fromKitty = b.dataset.payer === FUND_ID;
       if (!draft.fromKitty) draft.payer = b.dataset.payer;
-      else if (!memberOf(draft.payer)) draft.payer = me() || (state.members[0] || {}).id || '';
+      else if (!memberOf(draft.payer)) draft.payer = me() || (pickable()[0] || {}).id || '';
       haptic('select');
       document.querySelectorAll('#payer-list [data-payer]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
       paintEditor();

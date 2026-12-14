@@ -524,16 +524,15 @@ test('group fund: a top-up can be changed or removed, and an expense can move to
   assert.equal(sum(again.body), 0);
 });
 
-test('invite link: a public group shares its @link, a private one gets one link from the bot, kept while Telegram says it works', () => {
+test('invite link: a public group shares its @link, a private one gets a brand-new link from the bot on every tap', () => {
   const calls = [];
-  const mock = (chat, made, alive) => ({
+  const mock = (chat, made) => ({
     postJson: (url, _h, body) => {
       const m = url.split('/').pop();
       calls.push(m);
       if (m === 'getChatMember') return { ok: true, result: { status: 'member' } };
       if (m === 'getChat') return { ok: true, result: chat };
       if (m === 'createChatInviteLink') return made;
-      if (m === 'editChatInviteLink') return alive === false ? { ok: false, description: 'Bad Request: INVITE_HASH_EXPIRED' } : { ok: true, result: {} };
       return { ok: true, result: {} };
     }
   });
@@ -544,20 +543,14 @@ test('invite link: a public group shares its @link, a private one gets one link 
 
   const store = makeStore();
   calls.length = 0;
-  const made = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+AbC123' } }));
-  assert.deepEqual([made.status, made.body.link], [200, 'https://t.me/+AbC123']);
+  const made = ask(store, mock({ id: GID, invite_link: 'https://t.me/+OldPrimary' }, { ok: true, result: { invite_link: 'https://t.me/+AbC123' } }));
+  assert.deepEqual([made.status, made.body.link], [200, 'https://t.me/+AbC123'], 'a fresh link, never a saved or primary one that may be dead');
   assert.ok(calls.includes('createChatInviteLink'));
-  calls.length = 0;
-  const again = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Other' } }));
-  assert.equal(again.body.link, 'https://t.me/+AbC123', 'the same link every time, not a new one per tap');
-  assert.ok(!calls.includes('createChatInviteLink') && calls.includes('editChatInviteLink'));
-
-  // Telegram turned the saved link off (group upgraded, link reset, bot was un-admined): a new one.
-  const dead = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Fresh9' } }, false));
-  assert.equal(dead.body.link, 'https://t.me/+Fresh9');
-  assert.equal(ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Other' } })).body.link, 'https://t.me/+Fresh9');
-  // A dead saved link and the bot no longer an admin: the admin steps, never the dead link.
-  const lost = ask(store, mock({ id: GID }, { ok: false, description: 'Bad Request: not enough rights' }, false));
+  // Next tap: another fresh link (a link saved earlier can be turned off by Telegram without notice).
+  const again = ask(store, mock({ id: GID }, { ok: true, result: { invite_link: 'https://t.me/+Fresh9' } }));
+  assert.equal(again.body.link, 'https://t.me/+Fresh9');
+  // The bot is no longer an admin: the admin steps, never an old link.
+  const lost = ask(store, mock({ id: GID, invite_link: 'https://t.me/+OldPrimary' }, { ok: false, description: 'Bad Request: not enough rights' }));
   assert.equal(lost.status, 409);
   assert.equal(lost.body.needs_admin, true);
 
@@ -701,4 +694,16 @@ test('remove member: someone added by name by mistake can be removed once their 
   assert.equal(randoms.length, 1);
   assert.equal(randoms[0].id, rnd.id);
   assert.equal(randoms[0].left, false);
+});
+
+test('the state says which SplitBot code the Sheet runs, so the app can ask the organiser to update', () => {
+  const store = makeStore();
+  const had = global.LIB_VERSION;
+  global.LIB_VERSION = '9.9.9-abc1234';
+  try {
+    const st = Api.handleGet({ action: 'state', group: GID, initData: initDataFor(101) }, store, http);
+    assert.equal(st.body.code_version, '9.9.9-abc1234');
+  } finally {
+    if (had === undefined) delete global.LIB_VERSION; else global.LIB_VERSION = had;
+  }
 });
