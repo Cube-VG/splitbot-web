@@ -971,3 +971,8 @@ html.fresh .app, html.fresh .composer { visibility: hidden; }
 .invite-panel .steps { margin: 0; padding-inline-start: 20px; display: grid; gap: 6px; }
 .row-icon.teal { background: var(--teal-soft); color: var(--teal); }
 #invite-btn[aria-expanded="true"] .row-chev { transform: rotate(90deg); }
+
+/* "Add to Mom's app": one button per person who already has the app from another group. */
+.applink-same { display: grid; gap: 10px; margin-block-end: 10px; }
+.applink-same .btn { flex-direction: column; gap: 2px; min-block-size: 64px; padding-block: 10px; }
+.applink-same small { font-size: 14px; font-weight: 400; opacity: 0.92; }

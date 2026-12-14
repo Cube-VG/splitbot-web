@@ -457,7 +457,7 @@
       <a id="groups-add" class="new-group" href="https://t.me/" target="_blank" rel="noopener"><svg class="ic sm" aria-hidden="true"><use href="#i-plus"/></svg>Add SplitBot to another group</a>
       <h3 class="group-label">Your groups</h3>
       <div id="groups-list" class="groups-list"></div>
-      <p class="hint foot-note">A group shows up here once SplitBot is in it.</p>
+      <p id="groups-foot" class="hint foot-note">A group shows up here once SplitBot is in it.</p>
     </div>
   </dialog>
 
@@ -650,6 +650,7 @@
           <p id="applink-status" class="list-row row-sub-only"></p>
         </div>
         <div class="pad-x applink-actions">
+          <div id="applink-same" class="applink-same" hidden></div>
           <button id="applink-btn" type="button" class="btn primary block"><svg class="ic sm"><use href="#i-phone"/></svg><span id="applink-btn-text">Send the app link</span></button>
         </div>
         <div id="applink-panel" class="list" hidden>

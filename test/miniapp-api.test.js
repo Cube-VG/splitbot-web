@@ -574,7 +574,7 @@ test('personal app link: someone added by name signs in without Telegram, and a 
   const made = post(store, '101', 'person_link', { member_id: mom.id });
   assert.equal(made.status, 200);
   const key = made.body.key;
-  assert.match(key, new RegExp('^' + mom.id + '\\.1\\.[0-9a-f]{32}$'));
+  assert.match(key, /^P[0-9a-z]{10}\.1\.[0-9a-f]{32}$/);
 
   const get = (k, gid) => Api.handleGet({ group: gid || GID, key: k }, store, noTelegram);
   const asMom = (action, fields) => Api.handlePost(JSON.stringify(Object.assign({ action, group: GID, key }, fields || {})), store, noTelegram);
@@ -599,8 +599,8 @@ test('personal app link: someone added by name signs in without Telegram, and a 
   ['invite_link', 'leave_group', 'delete_group'].forEach((a) => assert.equal(asMom(a).status, 403, a));
   assert.equal(asMom('person_link', { member_id: mom.id }).status, 403);
 
-  // The link is for this group only, and can't be forged.
-  assert.equal(get(key, '-100123').status, 401);
+  // The link opens only the groups Mom was linked in, and can't be forged.
+  assert.equal(get(key, '-100123').status, 403);
   assert.equal(get(key.replace(/.$/, (c) => (c === '0' ? '1' : '0'))).status, 401);
 
   // A new link turns the old one off.
@@ -610,4 +610,51 @@ test('personal app link: someone added by name signs in without Telegram, and a 
   assert.equal(old.status, 401);
   assert.match(old.body.error, /no longer works/);
   assert.equal(get(again.body.key).status, 200);
+});
+
+test('personal app link: one app for all of someone\'s groups, like Splitwise', () => {
+  const store = makeStore();
+  const G2 = '-100777';
+  const noTelegram = { postJson: () => { throw new Error('a personal link must not ask Telegram'); } };
+  const momIn = (body) => body.members.find((m) => m.name === 'Mom');
+  const mom1 = momIn(post(store, '101', 'add_member', { name: 'Mom' }).body);
+  const key = post(store, '101', 'person_link', { member_id: mom1.id }).body.key;
+
+  // In a second group, the person who linked Mom is offered "add to Mom's app".
+  const mom2 = momIn(post(store, '101', 'add_member', { name: 'Mom', group: G2 }).body);
+  assert.notEqual(mom2.id, mom1.id, 'Mom has a different member id in each group');
+  const offered = Api.handleGet({ group: G2, initData: initDataFor('101') }, store, http).body.app_people;
+  assert.equal(offered.length, 1);
+  assert.equal(offered[0].name, 'Mom');
+  assert.deepEqual(offered[0].group_ids, [GID]);
+  assert.equal(Api.handleGet({ group: GID, initData: initDataFor('102') }, store, http).body.app_people.length, 0, 'only to whoever linked her');
+  assert.equal(post(store, '102', 'person_link', { member_id: mom2.id, person_id: offered[0].id, group: G2 }).status, 404, 'only whoever linked her can add groups');
+
+  assert.equal(Api.handleGet({ group: G2, key }, store, noTelegram).status, 403, 'not before she is added');
+  const joined = post(store, '101', 'person_link', { member_id: mom2.id, person_id: offered[0].id, group: G2 });
+  assert.equal(joined.status, 200);
+  assert.equal(joined.body.joined, true);
+  assert.equal(joined.body.key, undefined, 'nothing new to send');
+
+  // Her one link now opens both groups, as the right member in each, and lists both.
+  const g1 = Api.handleGet({ group: GID, key }, store, noTelegram).body;
+  const g2 = Api.handleGet({ group: G2, key }, store, noTelegram).body;
+  assert.equal(g1.actor_id, mom1.id);
+  assert.equal(g2.actor_id, mom2.id);
+  assert.deepEqual(g2.my_groups.map((g) => g.group_id).sort(), [G2, GID].sort());
+  assert.equal(g2.members.find((m) => m.id === mom2.id).app_link, true);
+  const paid = Api.handlePost(JSON.stringify({ action: 'add_expense', group: G2, key, desc: 'Tea', amount: 100, split_ids: [mom2.id, '101'] }), store, noTelegram);
+  assert.equal(paid.status, 200);
+  assert.equal(paid.body.expenses.find((e) => e.desc === 'Tea').payer_id, mom2.id);
+
+  // A new link from either group turns the old one off for both.
+  const fresh = post(store, '101', 'person_link', { member_id: mom2.id, group: G2 }).body.key;
+  assert.equal(Api.handleGet({ group: GID, key }, store, noTelegram).status, 401);
+  assert.equal(Api.handleGet({ group: GID, key: fresh }, store, noTelegram).status, 200);
+  assert.equal(Api.handleGet({ group: G2, key: fresh }, store, noTelegram).status, 200);
+
+  // An old-style link (4.11.0) gets the plain "no longer works" note.
+  const legacy = Api.handleGet({ group: GID, key: mom1.id + '.1.' + '0'.repeat(32) }, store, noTelegram);
+  assert.equal(legacy.status, 401);
+  assert.match(legacy.body.error, /no longer works/);
 });

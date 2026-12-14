@@ -64,42 +64,120 @@ var Api = (function () {
   }
 
   // ---- Personal app links
-  // Someone added by name (not on Telegram) uses SplitBot through a link made for them in one
-  // group: "<member id>.<generation, base36>.<HMAC of group, member and generation>". Making a
-  // new link raises the generation kept in the script properties, which turns the old one off.
-  var PERSON_KEY_RE = /^([A-Za-z][A-Za-z0-9_]{0,63})\.([0-9a-z]{1,8})\.([0-9a-f]{32})$/;
+  // Someone added by name (not on Telegram) uses SplitBot through one link of their own that
+  // opens every group they were linked in, like one Splitwise app:
+  // "<person id>.<generation, base36>.<HMAC of person and generation>". The person is kept in the
+  // script properties as PERSON_<id> = { name, gen, by: [Telegram ids who linked them],
+  // groups: { group id: member id } }, and PLINK_<group>_<member> points back to them. A new link
+  // raises gen, which turns the old one off. PERSONS_BY_<Telegram id> lists the people someone
+  // linked, so a second group can be added to the app a person already has.
+  var PERSON_KEY_RE = /^(P[0-9a-z]{10})\.([0-9a-z]{1,8})\.([0-9a-f]{32})$/;
+  var PERSON_ID_RE = /^P[0-9a-z]{10}$/;
   var LINKABLE_ID_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
   var LINK_GONE = 'This SplitBot link no longer works. Ask someone in the group to send you a new one.';
+  var NOT_IN_GROUP = "You're not in this group any more.";
 
-  function personKeySig(groupId, memberId, gen36, botToken) {
+  function personKeySig(personId, gen36, botToken) {
     var secret = Hmac.hmacSha256Bytes(Hmac.utf8Bytes('SplitBotPersonLink'), Hmac.utf8Bytes(botToken));
-    return Hmac.bytesToHex(Hmac.hmacSha256Bytes(secret, Hmac.utf8Bytes('person|' + groupId + '|' + memberId + '|' + gen36))).slice(0, 32);
+    return Hmac.bytesToHex(Hmac.hmacSha256Bytes(secret, Hmac.utf8Bytes('person|' + personId + '|' + gen36))).slice(0, 32);
   }
 
   function personLinkProp(groupId, memberId) {
     return 'PLINK_' + groupId + '_' + memberId;
   }
 
+  function loadPerson(store, personId) {
+    if (!PERSON_ID_RE.test(String(personId || ''))) return null;
+    try {
+      var p = JSON.parse(store.props.get('PERSON_' + personId) || 'null');
+      return p && p.groups ? p : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function savePerson(store, personId, p) {
+    store.props.set('PERSON_' + personId, JSON.stringify(p));
+  }
+
+  function linkedBy(store, tgId) {
+    try {
+      var list = JSON.parse(store.props.get('PERSONS_BY_' + tgId) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
   function verifyPersonKey(key, groupId, store) {
     var m = PERSON_KEY_RE.exec(String(key || ''));
     var botToken = store.props.get('BOT_TOKEN');
-    if (!m || !botToken || personKeySig(groupId, m[1], m[2], botToken) !== m[3]) return null;
-    if (store.props.get(personLinkProp(groupId, m[1])) !== m[2]) return { ok: false, reason: LINK_GONE };
-    return { ok: true, user: { id: m[1], first_name: '' } };
+    if (!m || !botToken || personKeySig(m[1], m[2], botToken) !== m[3]) return { ok: false, status: 401, reason: LINK_GONE };
+    var p = loadPerson(store, m[1]);
+    if (!p || p.gen !== m[2]) return { ok: false, status: 401, reason: LINK_GONE };
+    var mid = p.groups[groupId];
+    if (!mid) return { ok: false, status: 403, reason: NOT_IN_GROUP };
+    return { ok: true, user: { id: mid, first_name: '' }, personId: m[1], groups: p.groups };
   }
 
-  // A new link for someone not on Telegram; their previous link stops working.
+  // A link for someone not on Telegram. With person_id, this group joins the app that person
+  // already has (nothing new to send); otherwise a new link, and their previous one stops working.
   function personLink(state, gid, data, auth, store) {
     if (auth.via === 'person') return fail('Only people in the Telegram group can make app links.', 403);
     var mid = String(data.member_id || '');
     var m = state.members[mid];
     if (!m || !LINKABLE_ID_RE.test(mid)) return fail('Only someone added by name can get an app link.', 400);
     if (m.left) return fail(m.name + ' left this group. Put them back first.', 409);
-    var token = store.props.get('BOT_TOKEN');
+    var actor = String(auth.user.id);
     var prop = personLinkProp(gid, mid);
-    var gen = (parseInt(store.props.get(prop) || '0', 36) + 1).toString(36);
-    store.props.set(prop, gen);
-    return { status: 200, body: { ok: true, member_id: mid, key: mid + '.' + gen + '.' + personKeySig(gid, mid, gen, token) } };
+    var pid = store.props.get(prop) || '';
+    var p = loadPerson(store, pid);
+    var join = String(data.person_id || '');
+    if (join && join !== pid) {
+      var into = loadPerson(store, join);
+      if (!into || (into.by || []).indexOf(actor) < 0) return fail('That app was not found. Send ' + m.name + ' a new link instead.', 404);
+      Object.keys(into.groups).forEach(function (g) {
+        if (g === gid) store.props.set(personLinkProp(g, into.groups[g]), '');
+      });
+      if (p) {
+        delete p.groups[gid];
+        savePerson(store, pid, p);
+      }
+      into.groups[gid] = mid;
+      savePerson(store, join, into);
+      store.props.set(prop, join);
+      return { status: 200, body: { ok: true, member_id: mid, person_id: join, joined: true } };
+    }
+    if (!p) {
+      pid = 'P';
+      while (pid.length < 11) pid += Math.random().toString(36).slice(2);
+      pid = pid.slice(0, 11);
+      p = { name: m.name, gen: '0', by: [], groups: {} };
+      p.groups[gid] = mid;
+      store.props.set(prop, pid);
+    }
+    p.gen = (parseInt(p.gen || '0', 36) + 1).toString(36);
+    p.name = m.name;
+    if (p.by.indexOf(actor) < 0) p.by.push(actor);
+    savePerson(store, pid, p);
+    var mine = linkedBy(store, actor);
+    if (mine.indexOf(pid) < 0) store.props.set('PERSONS_BY_' + actor, JSON.stringify(mine.concat([pid]).slice(-50)));
+    var key = pid + '.' + p.gen + '.' + personKeySig(pid, p.gen, store.props.get('BOT_TOKEN'));
+    return { status: 200, body: { ok: true, member_id: mid, person_id: pid, key: key } };
+  }
+
+  // The people this Telegram user gave the app to, so the app can offer "Mom already has the
+  // app: add this group to it".
+  function appPeople(store, actorId, groups) {
+    if (!/^\d+$/.test(String(actorId))) return [];
+    var titles = {};
+    groups.forEach(function (g) { titles[g.group_id] = g.title; });
+    return linkedBy(store, actorId).map(function (pid) {
+      var p = loadPerson(store, pid);
+      if (!p) return null;
+      var gids = Object.keys(p.groups);
+      return { id: pid, name: p.name, group_ids: gids, groups: gids.map(function (g) { return titles[g] || ''; }).filter(Boolean) };
+    }).filter(Boolean);
   }
 
   // Sent back with the group so the app always holds a fresh key.
@@ -126,12 +204,11 @@ var Api = (function () {
     }
 
     var initData = params.initData || '';
-    if (!initData && params.key && PERSON_KEY_RE.test(String(params.key))) {
+    if (!initData && /^[A-Za-z]/.test(String(params.key || ''))) {
       var person = verifyPersonKey(params.key, groupId, store);
-      if (!person) return { ok: false, status: 401, error: LINK_GONE };
-      if (!person.ok) return { ok: false, status: 401, error: person.reason };
+      if (!person.ok) return { ok: false, status: person.status, error: person.reason };
       // Whether they are still in the group is checked against the group's rows by the caller.
-      return { ok: true, groupId: groupId, user: person.user, via: 'person', keyIssued: 0, tgStatus: '' };
+      return { ok: true, groupId: groupId, user: person.user, via: 'person', personGroups: person.groups, keyIssued: 0, tgStatus: '' };
     }
     var verified = initData ? Telegram.verifyInitData(initData, botToken, 86400) : null;
     var via = 'tg';
@@ -205,6 +282,8 @@ var Api = (function () {
     });
 
     var actorKey = String(actorId || '');
+    // Someone with a personal link has a different member id in each of their groups.
+    var myList = myGroups(store, allEvents, auth && auth.personGroups ? auth.personGroups : actorKey, state);
 
     return {
       ok: true,
@@ -229,7 +308,9 @@ var Api = (function () {
       recurring: Object.keys(state.recurringById).map(function (id) { return state.recurringById[id]; }),
       report: ImportExport.buildSummaryReport(state),
       // The caller's own groups and their own balance in each, nothing about other people.
-      my_groups: myGroups(store, allEvents, actorKey, state),
+      my_groups: myList,
+      // Telegram users: the people they gave the app to.
+      app_people: auth && auth.via === 'person' ? [] : appPeople(store, actorKey, myList),
       // Who may leave or delete: the owner of the Telegram chat is the group's creator.
       can_delete: Boolean(auth && auth.tgStatus === 'creator'),
       deleted: state.deleted,
@@ -243,7 +324,7 @@ var Api = (function () {
     var auth = authenticate(queryParams || {}, store, http);
     if (!auth.ok) return { status: auth.status, body: { ok: false, error: auth.error, moved_to: auth.moved_to } };
 
-    if (auth.via === 'person' && !personStillIn(store, auth)) return fail(LINK_GONE, 403);
+    if (auth.via === 'person' && !personStillIn(store, auth)) return fail(NOT_IN_GROUP, 403);
     var action = (queryParams && queryParams.action) || 'state';
     if (action === 'export_csv') {
       var st = Ledger.reduceGroup(store.listEvents(auth.groupId), auth.groupId);
@@ -416,7 +497,7 @@ var Api = (function () {
     // A deleted group takes nothing more, not even changes that waited offline on a phone.
     if (state.deleted) return fail('This group was deleted, so nothing more can be saved in it.', 410);
     if (auth.via === 'person') {
-      if (!personStillIn(store, auth, state)) return fail(LINK_GONE, 403);
+      if (!personStillIn(store, auth, state)) return fail(NOT_IN_GROUP, 403);
       if (/^(invite_link|leave_group|rejoin_group|delete_group)$/.test(String(action))) {
         return fail('Ask someone in the Telegram group to do this.', 403);
       }

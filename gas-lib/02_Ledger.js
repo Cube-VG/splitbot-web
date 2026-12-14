@@ -830,10 +830,12 @@ var Ledger = (function () {
   // `rev` changes whenever the group gets a new row, so a phone knows which of its saved
   // groups to fetch again. `current` is an already-reduced state, so the open group is
   // not folded twice.
+  // personId may also be { group id: member id }, for someone with a different id in each group.
   function myGroups(events, personId, current) {
-    var pid = String(personId || '');
+    var ids = personId && typeof personId === 'object' ? personId : null;
+    var pid = ids ? '' : String(personId || '');
     var out = [];
-    if (!pid) return out;
+    if (!pid && !ids) return out;
     var rows = {};
     var order = [];
     for (var i = 0; i < events.length; i++) {
@@ -848,6 +850,8 @@ var Ledger = (function () {
     }
     for (var g = 0; g < order.length; g++) {
       var gid = order[g];
+      if (ids && !ids[gid]) continue;
+      if (ids) pid = String(ids[gid]);
       var st = current && current.group_id === gid ? current : reduceGroup(events, gid);
       var mem = st.members[pid];
       if (!mem || st.deleted) continue;

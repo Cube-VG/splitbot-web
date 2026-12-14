@@ -1484,7 +1484,7 @@ def main():
             page.click("#applink-btn")
             page.wait_for_selector("#applink-panel:not([hidden])")
             link = page.input_value("#applink-input")
-            assert "&k=off_" in link and link.endswith("#install"), link
+            assert "&k=P" in link and link.endswith("#install"), link
             page.click("#applink-wa")
             assert any(u.startswith("https://wa.me/?text=") for u in tg(page)["opened"]), tg(page)["opened"]
             assert "Make a new link" in text(page, "#applink-btn")
@@ -1502,7 +1502,7 @@ def main():
             page.screenshot(path=str(STATES / "applink-install.png"))
             page.keyboard.press("Escape")
             wait_closed(page, "#sheet-install")
-            assert page.is_hidden("#groups-btn")
+            assert page.is_visible("#groups-btn"), "app-only people have a Groups list too"
             page.click("#fab-add")
             wait_open(page, "#sheet-expense")
             page.fill("#exp-desc", "Vegetables")
@@ -1513,7 +1513,42 @@ def main():
             wait_open(page, "#sheet-settings")
             assert page.is_hidden("#invite-btn") and page.is_hidden("#set-danger-sec")
             page.screenshot(path=str(STATES / "applink-mom-settings.png"))
+            mom_ctx, mom = ctx, page
+
+            # Mom is in a second group too: Riya adds it to the app Mom already has. No new link.
+            G2 = "-100777"
+            ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME})
+            page = track(ctx.new_page(), "applink-second-group")
+            page.goto(app_url)
+            wait_text(page, "#summary", "Overall")
+            assert api_post(page, {"action": "add_member", "name": "Mom"}, gid=G2)["ok"]
+            page.goto(app_url.replace(f"group={GID}", f"group={G2}"))
+            wait_text(page, "#summary", "Overall")
+            page.click("#settings-btn")
+            wait_open(page, "#sheet-settings")
+            page.click('#member-list [data-member]:has-text("Mom")')
+            wait_open(page, "#sheet-member")
+            assert "already have SplitBot" in text(page, "#applink-status"), text(page, "#applink-status")
+            assert "Add to Mom's app" in text(page, "#applink-same")
+            page.screenshot(path=str(STATES / "applink-same-person.png"))
+            page.click("#applink-same [data-person]")
+            wait_text(page, "#toast", "will see this group")
+            assert page.is_hidden("#applink-same") and page.is_hidden("#applink-panel")
             ctx.close()
+
+            # Mom's one app now lists both groups and opens the new one.
+            mom.reload()
+            wait_text(mom, "#summary", "Overall")
+            mom.click("#groups-btn")
+            wait_open(mom, "#sheet-groups")
+            poll(mom, lambda: mom.locator("#groups-list .g-row").count() == 2)
+            assert mom.is_hidden("#groups-add"), "no Telegram button for app-only people"
+            mom.screenshot(path=str(STATES / "applink-mom-groups.png"))
+            mom.click(f'#groups-list .g-row[data-group="{G2}"]')
+            mom.wait_for_url(f"**group={G2}**")
+            wait_text(mom, "#summary", "Overall")
+            assert mom.is_visible("#fab-add")
+            mom_ctx.close()
 
             # telegram.org never answers: the app still opens (it no longer waits for that script).
             ctx = new_context({"initData": init_riya, "theme": LIGHT_THEME})

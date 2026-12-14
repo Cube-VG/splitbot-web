@@ -1634,7 +1634,8 @@
     const bot = state && state.bot_username;
     $('groups-close').hidden = !state || !!state.deleted;
     const add = $('groups-add');
-    add.hidden = !bot && !isDemo;
+    add.hidden = appOnly || (!bot && !isDemo);
+    if (appOnly) $('groups-foot').textContent = 'When someone adds you to another group, it shows up here.';
     add.href = bot ? `https://t.me/${encodeURIComponent(bot)}?startgroup=add` : 'https://t.me/';
     $('groups-list').classList.toggle('empty', !rows.length);
     const total = groupsTotalHtml(rows);
@@ -1732,7 +1733,10 @@
       delete groups.have[groupId];
       saveGroups();
       const next = groups.list[0];
-      if (appOnly) return showGate('This link no longer works', LINK_GONE, '', null);
+      if (appOnly) {
+        return next ? showGate("You're not in this group any more", 'Your other groups are still in SplitBot.', '', { label: 'See your groups', run: () => switchGroup(String(next.group_id), true) })
+          : showGate('This link no longer works', LINK_GONE, '', null);
+      }
       return showGate("You're not in this group", 'Only members of this Telegram group can see its expenses. Ask someone to add you to the group, then open SplitBot again from there.', err.message,
         next && { label: 'See your other groups', run: () => switchGroup(String(next.group_id), true) });
     }
@@ -3443,11 +3447,57 @@
       $('applink-panel').hidden = true;
       $('applink-input').value = '';
     }
-    $('applink-status').textContent = m.app_link ? `${m.name} has an app link.` : `${m.name} can use SplitBot without Telegram.`;
-    $('applink-btn-text').textContent = m.app_link ? 'Make a new link' : `Send ${m.name} the app link`;
+    // Someone who already has the app from another group gets this group added to it: one
+    // app for all their groups, nothing new to send.
+    const same = m.app_link ? [] : appPeopleFor(m);
+    const box = $('applink-same');
+    box.hidden = !same.length;
+    const html = same.map((p) => `<button type="button" class="btn primary block" data-person="${esc(p.id)}">` +
+      `Add to ${esc(p.name)}'s app<small>${esc(p.name)} already uses it for ${esc(p.groups.join(', ') || 'another group')}</small></button>`).join('');
+    if (box._html !== html) { box.innerHTML = html; box._html = html; }
+    $('applink-btn').classList.toggle('primary', !same.length);
+    $('applink-btn').classList.toggle('tonal', !!same.length);
+    $('applink-status').textContent = m.app_link ? `${m.name} has SplitBot on their phone. This group is in it.`
+      : same.length ? `Does ${m.name} already have SplitBot on their phone?` : `${m.name} can use SplitBot without Telegram.`;
+    $('applink-btn-text').textContent = m.app_link ? 'Make a new link' : same.length ? 'Someone else: send a new link' : `Send ${m.name} the app link`;
     $('applink-share').textContent = inTelegram || !navigator.share ? 'Copy link' : 'Share';
     $('applink-foot').textContent = `${m.name} opens it on their phone in Safari or Chrome and adds SplitBot to the home screen. Anyone with the link can see and add expenses as ${m.name}, so send it only to them.` +
-      (m.app_link ? ' A new link turns the old one off.' : '');
+      (m.app_link ? ' A new link turns the old one off, and opens all their groups.' : '');
+  }
+  // The people this user gave the app to who aren't in this group's app yet, the same name first.
+  function appPeopleFor(m) {
+    const gid = String(state.group_id || groupId);
+    const name = String(m.name || '').trim().toLowerCase();
+    return (Array.isArray(state.app_people) ? state.app_people : [])
+      .filter((p) => !(p.group_ids || []).includes(gid))
+      .sort((a, b) => (String(b.name).trim().toLowerCase() === name) - (String(a.name).trim().toLowerCase() === name))
+      .slice(0, 3);
+  }
+  async function joinAppPerson(pid) {
+    const m = memberOf(memberId);
+    if (!linkable(m)) return;
+    clearSheetError('member-error');
+    if (apiUrl && navigator.onLine === false) return sheetError('member-error', 'Connect to the internet to do this.');
+    const btn = $('applink-same').querySelector(`[data-person="${CSS.escape(pid)}"]`);
+    setBusy(btn, true);
+    try {
+      await apiPost('person_link', { member_id: m.id, person_id: pid });
+    } catch (err) {
+      return sheetError('member-error', err.status === 0 ? "Couldn't reach SplitBot. Try again." : err.message);
+    } finally {
+      setBusy(btn, false);
+    }
+    const sm = server && server.members.find((x) => x.id === m.id);
+    if (sm) sm.app_link = true;
+    const gid = String(state.group_id || groupId);
+    (server && server.app_people || []).forEach((p) => {
+      p.group_ids = (p.group_ids || []).filter((g) => g !== gid);
+      if (p.id === pid) p.group_ids.push(gid);
+    });
+    rebuildView();
+    render();
+    haptic('success');
+    toast(`Done. ${m.name} will see this group in their SplitBot app.`);
   }
   function appLinkText(m, link) {
     return `Hi ${m.name}, here is your link to our "${state.settings.title || 'group'}" expenses in SplitBot. ` +
@@ -4153,6 +4203,10 @@
     $('applink-btn').addEventListener('click', makeAppLink);
     $('applink-wa').addEventListener('click', sendAppLinkWhatsApp);
     $('applink-share').addEventListener('click', shareAppLink);
+    $('applink-same').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-person]');
+      if (b) joinAppPerson(b.dataset.person);
+    });
     $('member-list').addEventListener('click', (e) => {
       const b = e.target.closest('[data-member]');
       if (b) openMember(b.dataset.member);
@@ -4397,7 +4451,6 @@
     }, 20000);
     $('groups-btn').addEventListener('click', () => openGroups());
     // A personal link is for one group: no Groups screen to go back to.
-    $('groups-btn').hidden = appOnly;
     $('leave-btn').addEventListener('click', () => paintDanger(dangerKind === 'leave' ? '' : 'leave'));
     $('delete-group-btn').addEventListener('click', () => paintDanger(dangerKind === 'delete' ? '' : 'delete'));
     $('danger-cancel').addEventListener('click', () => paintDanger(''));
